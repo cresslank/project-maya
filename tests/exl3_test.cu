@@ -2406,7 +2406,8 @@ void bench_mv() {
                             {"wo_a", 4096, 1024, 8},   {"wo_b", 8192, 5120, 1},  {"sh_w1", 5120, 2304, 2},
                             {"sh_w2", 2304, 5120, 1}};
     const char* only = std::getenv("BENCH_MV_ONLY");
-    const int k2 = 12, cb = 2, iters = std::getenv("BENCH_MV_ITERS") ? std::atoi(std::getenv("BENCH_MV_ITERS")) : 100;
+    const int k2 = std::getenv("BENCH_MV_K2") ? std::atoi(std::getenv("BENCH_MV_K2")) : 12, cb = 2,
+              iters = std::getenv("BENCH_MV_ITERS") ? std::atoi(std::getenv("BENCH_MV_ITERS")) : 100;
     double tot_us = 0;
     for (const Shape& s : shapes) {
         if (only != nullptr && std::string(only) != s.name) continue;
@@ -2683,6 +2684,9 @@ int main(int argc, char** argv) {
     for (int nc : {2, 4, 7, 16}) test_mv_n(4096, 512, 6, 2, false, nc);   // occupancy split
     test_mv_n(12288, 256, 12, 2, false, 6);                                 // k > 4096
     test_mv_n(2048, 4096, 10, 2, true, 8);                                  // q8_1 input
+    test_mv_n(512, 256, 10, 2, false, 12);                                   // mv_kernel_v2<10,2,16,4,false,3> (blocks < 300)
+    test_mv_n(256, 40960, 10, 2, false, 12);                                 // mv_kernel_v2<10,2,16,2,true,3> (blocks >= 300)
+    test_mv_n(256, 40960, 10, 2, false, 16);                                 // mv_kernel_v2<10,2,16,4,false,3> (blocks >= 300, max_nc=16; kMaxMvCols=16)
     for (int k2 : {4, 6, 8, 10, 16}) test_win(k2, 2, 7);
     test_win(6, 1, 2);
     test_win(6, 2, 16);
