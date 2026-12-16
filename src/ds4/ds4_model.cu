@@ -2057,7 +2057,8 @@ struct Model::Impl {
     struct Swap {
         int layer = 0, in = -1, out = -1;
         int ram = -1;   // (copy_mode, `in` held in RAM) the spare slot `out` is copied into from VRAM
-        bool ready = true;   // failed GGUF copies are retired without publishing the spare
+        int rc_src = -1;   // DS4_RC_PROMOTE: recent-slot index holding `in` for direct D2D promotion
+        bool ready = true;   // failed copies are retired without publishing the spare
         unsigned win = 0;   // (win_now at the tick that queued it)
     };
     static constexpr int kMaxSwaps = 8;
@@ -2067,6 +2068,20 @@ struct Model::Impl {
     const float c_margin = env_f("DS4_CACHE_MARGIN", 1.25f), c_bonus = env_f("DS4_CACHE_BONUS", 1.0f),
                 c_decay = env_f("DS4_CACHE_DECAY", 0.9f);
     const int c_inflight = std::max(1, (int) env_f("DS4_CACHE_INFLIGHT", (float) kMaxSwaps));
+    const bool direct_1gpu = env_f("DS4_EXL3_DIRECT_1GPU", 1.0f) != 0.0f;
+    const bool rc_promote = env_f("DS4_RC_PROMOTE", 1.0f) != 0.0f;
+    bool exl3_direct_1gpu_ok(const Layer& l) const {
+        if (!direct_1gpu || NH != 1 || l.nm != 1 || !host_pinned || file_experts || l.packed_host ||
+            l.lay.fmt == gg::kFmtMXFP4 || l.n_cls > 1 || l.hl.bytes == 0 || l.hl.bytes != l.blob)
+            return false;
+        for (int r = 0; r < 3; ++r) {
+            const size_t tb = (size_t) (l.hl.k[r] / 16) * (l.hl.n[r] / 16) * 16 * l.lay.k2[r];
+            if (l.hl.trellis[r] != l.lay.trellis[r] || l.hl.suh[r] != l.lay.suh[r] || l.hl.svh[r] != l.lay.svh[r] ||
+                l.piece_bytes[r][0] != tb)
+                return false;
+        }
+        return true;
+    }
     // the RAM tier (a GGUF's in-place experts, as GLM's: the hottest in VRAM, the next hottest here, the coldest in the
     // files): RAM slots of one expert blob each, filled at load with the hottest experts VRAM does not hold, so the
     // CPU lane reads them from RAM; between windows (cache_tick) a hotter expert from the files takes the place of the
@@ -3517,8 +3532,12 @@ struct Model::Impl {
 #endif
         static const bool keep_f32 = ds4_env("DS4_ROUTER_BF16") != nullptr ? std::atoi(ds4_env("DS4_ROUTER_BF16")) == 0
                                                                             : !kBf16Default;
+        static const bool router_f16 =
+            ds4_env("DS4_ROUTER_F16") == nullptr || std::atoi(ds4_env("DS4_ROUTER_F16")) != 0;
         const Tensor* t = pk.get(name);
-        if (keep_f32 || t == nullptr || t->dtype != "BF16") {
+        const bool use_f16 = router_f16 && t != nullptr && t->dtype == "F16";
+        const bool use_bf16 = !keep_f32 && t != nullptr && t->dtype == "BF16";
+        if (!use_f16 && !use_bf16) {
             float* p = nullptr;
             if (!f32(d, name, p, err, acct, want)) return false;
             g.f = p;
@@ -3537,7 +3556,8 @@ struct Model::Impl {
         if (!dalloc(d, p, want, err, acct)) return false;
         cudaSetDevice(d.id);
         CK(cudaMemcpy(p, raw.data(), t->bytes, cudaMemcpyHostToDevice));
-        g.h = p;
+        if (use_f16) g.f16 = p;
+        else g.h = p;
         return true;
     }
     bool f16raw(Dev& d, const std::string& name, uint16_t*& p, std::string& err, size_t* acct) {
@@ -5331,7 +5351,7 @@ struct Model::Impl {
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * kPicks, err) ||
             !halloc(h_part, (size_t) kWin * g.dim, err) || !halloc(h_idx, (size_t) kWin * kPicks, err) ||
             !hmap(h_emb, (size_t) std::max(kWin, chunk) * g.dim, err) ||
-            !halloc(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
+            !hmap(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
             return false;
         if (pk.eg_layers > 0) {
             // the Engram rows' reader: threads enough to keep an SSD's queue busy (reads from the page cache need few);
@@ -13532,6 +13552,31 @@ struct Model::Impl {
                 if (check_swaps)
                     std::fprintf(stderr, "ds4 direct packed swap: layer %d expert %d in, %d out\n",
                                  l.il, sw.in, sw.out);
+            } else if (exl3_direct_1gpu_ok(l)) {
+                const Dev& d = devs[(size_t) l.dev];
+                if (cudaSetDevice(d.id) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    sw.ready = false;
+                } else {
+                    cudaStream_t cs = B.st[(size_t) l.dev];
+                    if (!off_turn(l.dev, cs)) return;
+                    bool ok = true;
+                    if (sw.rc_src >= 0)
+                        ok = cudaMemcpyAsync(sat(l, l, l.spare_vram, l.blob),
+                                             sat(l, l, l.rc_base + sw.rc_src, l.blob), l.blob,
+                                             cudaMemcpyDeviceToDevice, cs) == cudaSuccess;
+                    else
+                        ok = cudaMemcpyAsync(sat(l, l, l.spare_vram, l.blob), l.hh[(size_t) sw.in][0], l.blob,
+                                             cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaMemcpyAsync(l.spare_host[0], sat(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
+                                             cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+                    if (ok) ok = cudaStreamSynchronize(cs) == cudaSuccess;
+                    if (!ok) {
+                        (void) cudaGetLastError();
+                        sw.ready = false;
+                    }
+                }
             } else {
                 parts_to_blob(l, l.hh[(size_t) sw.in], B.a);
                 if (l.nm == 1) {
@@ -13564,7 +13609,7 @@ struct Model::Impl {
                 if (!file_experts)
                     for (int X = 0; X < NH; ++X) blob_to_part(l, B.b, X, l.spare_host[(size_t) X]);
             }
-            if (check_swaps) {   // DS4_CHECK_SWAPS: both moves against the model file, byte for byte
+            if (check_swaps && sw.ready) {   // DS4_CHECK_SWAPS: both moves against the model file, byte for byte
                 std::vector<uint8_t> reg, blob(l.blob), part;
                 bool ok = true;
                 for (int pass = 0; pass < (file_experts ? 1 : 2); ++pass) {   // (in place: no host copy of `out`)
@@ -13908,6 +13953,7 @@ struct Model::Impl {
                 if (v < 0)
                     for (int i = 0; i < l.rc_n; ++i)
                         if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 &&
+                            !(l.swap_pending && l.rc_exp[(size_t) i] == l.sw_in) &&
                             (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
                             v = i;
                 if (v < 0) break;
@@ -14240,6 +14286,10 @@ struct Model::Impl {
                              l.il, sw.in);
                 continue;
             }
+            if (sw.rc_src >= 0 && sw.rc_src < l.rc_n && l.rc_exp[(size_t) sw.rc_src] == sw.in) {
+                l.rc_exp[(size_t) sw.rc_src] = -1;
+                l.rc_stamp[(size_t) sw.rc_src] = 0;
+            }
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
             if (copy_mode) {   // (`out` takes the RAM place `in` leaves: through the spare, which `in`'s slot becomes)
@@ -14299,10 +14349,13 @@ struct Model::Impl {
     void cache_queue() {
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
-            if (l.cpu_hits.empty()) continue;
+            const bool can_rc_promote =
+                rc_promote && exl3_direct_1gpu_ok(l) && l.rc_n > 0 && l.spare_vram >= 0 && !l.swap_pending &&
+                sw_inflight < c_inflight;
+            if (l.cpu_hits.empty() && !can_rc_promote) continue;
             std::vector<int> hits;
             hits.swap(l.cpu_hits);
-            int best = -1, vin = -1;
+            int best = -1, best_rc = -1, vin = -1;
             for (int e : hits) {
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
@@ -14311,6 +14364,18 @@ struct Model::Impl {
                 if (!filling && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && !(l.hr_n > 0 && hr_filling(l, e)) &&
                     (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
                     best = e;
+            }
+            if (can_rc_promote) {
+                for (int i = 0; i < l.rc_n; ++i) {
+                    const int e = l.rc_exp[(size_t) i];
+                    if (e < 0 || l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
+                    if (l.slot[(size_t) e] == l.rc_base + i && l.hh[(size_t) e][0] != nullptr && !helper_owned(l, e) &&
+                        !(l.hr_n > 0 && hr_filling(l, e)) &&
+                        (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best])) {
+                        best = e;
+                        best_rc = i;
+                    }
+                }
             }
             if (best >= 0 && l.spare_vram >= 0 && !l.swap_pending && sw_inflight < c_inflight) {   // VRAM: the hottest in
                 int cold = -1;   // (of the layer's own slots: a recent slot's expert stays)
@@ -14326,6 +14391,7 @@ struct Model::Impl {
                     ++sw_inflight;
                     vin = best;
                     Swap sw{l.il, best, cold};
+                    sw.rc_src = best_rc;
                     sw.win = win_now.load(std::memory_order_relaxed);
                     if (copy_mode && l.ram[(size_t) best] >= 0) sw.ram = copy_spare[(size_t) l.il];   // (-1: none)
                     std::lock_guard<std::mutex> lk(sw_mu);
@@ -15717,7 +15783,9 @@ struct Model::Impl {
         for (const Layer& l0 : L)
             for (int mi = 0; mi < std::max(1, l0.nm); ++mi) {
                 const Layer& l = member(l0, mi);
-                if (l.gate_w.h == nullptr) continue;
+                const bool is_f16 = l.gate_w.f16 != nullptr;
+                const uint16_t* src_w = is_f16 ? l.gate_w.f16 : l.gate_w.h;
+                if (src_w == nullptr) continue;
                 auto fail_at = [&](const std::string& why) {
                     err = "router check, layer " + std::to_string(l.il) + ": " + why;
                     std::fprintf(stderr, "ds4: router check FAILED: %s\n", err.c_str());
@@ -15728,8 +15796,8 @@ struct Model::Impl {
                 CK(cudaSetDevice(devs[(size_t) l.dev].id));
                 std::vector<uint16_t> hw(nw);
                 std::vector<float> fw(nw), hx((size_t) kRows * D), y16((size_t) kRows * 1024), y32(y16.size());
-                CK(cudaMemcpy(hw.data(), l.gate_w.h, nw * 2, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < nw; ++i) fw[i] = bf16_to_f32(hw[i]);
+                CK(cudaMemcpy(hw.data(), src_w, nw * 2, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < nw; ++i) fw[i] = is_f16 ? f16_to_f32(hw[i]) : bf16_to_f32(hw[i]);
                 for (auto& v : hx) v = rnd();
                 float *dw = nullptr, *dx = nullptr, *dy = nullptr;
                 if (cudaMalloc((void**) &dw, nw * 4) != cudaSuccess || cudaMalloc((void**) &dx, hx.size() * 4) != cudaSuccess ||
@@ -15782,7 +15850,8 @@ struct Model::Impl {
                     }
                 }
                 // the pair kernel (DS4_ROUTE_FUSE): this router and the one before it on this device, against singles
-                if (ok && prev != nullptr && prev->dev == l.dev && prev->gate_w.h != nullptr && prev->n_exp <= 1024)
+                if (ok && prev != nullptr && prev->dev == l.dev &&
+                    (prev->gate_w.h != nullptr || prev->gate_w.f16 != nullptr) && prev->n_exp <= 1024)
                     for (const int T : {1, 3}) {
                         CK(cudaMemset(dy, 0xff, 2 * y16.size() * 4));
                         if (!gemv_f32_pair(prev->gate_w, prev->n_exp, dy, l.gate_w, n, dy + T * 1024, dx, D, 0, T, 1024)) {
@@ -15809,7 +15878,7 @@ struct Model::Impl {
                 prev = &l;
                 ++layers;
             }
-        std::fprintf(stderr, "ds4: router check: %d BF16 routers, the F32 copy's bits and the old kernel's (1, 3, %d rows; "
+        std::fprintf(stderr, "ds4: router check: %d 16-bit routers, the F32 copy's bits and the old kernel's (1, 3, %d rows; "
                      "the pair kernel)\n", layers, kRows);
         return true;
     }
@@ -18494,6 +18563,7 @@ struct Model::Impl {
         for (int i = 0; i < l.rc_n; ++i) {
             if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
             const int old = l.rc_exp[(size_t) i];
+            if (old >= 0 && l.swap_pending && old == l.sw_in) continue;
             bool used = false;
             for (int t = 0; t < T && !used && old >= 0; ++t)
                 for (int j = 0; j < l.k_exp && !used; ++j) used = ids[t][j] == old;
@@ -20440,6 +20510,7 @@ struct Model::Impl {
                 if (attn_pf & 2) {
                     if (n.gate_w.f != nullptr) add(n.gate_w.f, (size_t) n.n_exp * (size_t) g.dim * 4);
                     else if (n.gate_w.h != nullptr) add(n.gate_w.h, (size_t) n.n_exp * (size_t) g.dim * 2);
+                    else if (n.gate_w.f16 != nullptr) add(n.gate_w.f16, (size_t) n.n_exp * (size_t) g.dim * 2);
                 }
                 if (attn_pf & 4) {
                     mat(n.s1);
@@ -26340,14 +26411,19 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
-                                   cudaMemcpyHostToDevice, s));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
-            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
+            static const bool eg_hmap = env_f("DS4_ENGRAM_HMAP", 1.0f) != 0.0f;
+            if (eg_hmap) {
+                engram_dequant_tok(src, per, cols, T, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
+            } else {
+                for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                    CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
+                                       cudaMemcpyHostToDevice, s));
+                uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
+                for (int t = 0; t < T; ++t)
+                    CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
+                                       (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+                engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
+            }
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
         }
@@ -26603,7 +26679,7 @@ struct Model::Impl {
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
-                              prior_for(l));
+                              prior_for(l), d.pub_cnt);
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             {
@@ -27088,7 +27164,7 @@ struct Model::Impl {
         }
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         if (!hmap(b.h_emb, (size_t) kWin * g.dim, err) ||
-            !halloc(b.h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
+            !hmap(b.h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
             return false;
         cudaSetDevice(hd.id);
         if (!dalloc(hd, b.logits, (size_t) kWin * g.vocab, err) || !dalloc(hd, pipe_tok, 1, err) ||
