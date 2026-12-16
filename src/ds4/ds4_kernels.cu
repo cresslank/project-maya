@@ -5000,6 +5000,144 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     }
 }
 
+__global__ void __launch_bounds__(512) route_publish_folded_kernel(const RoutePub a) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float sc[1024], bs[1024];
+#if defined(MAYA_HIP_WAVE64)
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+#endif
+    __shared__ int pick[16];
+    __shared__ int on_cpu;
+    const int t = blockIdx.x, n = a.n, k = a.k;
+    const float* logits = a.logits + (size_t) t * 1024;
+    const float* bias = (a.bias_vl != nullptr && ((a.vl >> t) & 1u)) ? a.bias_vl : a.bias;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float l = logits[i];
+        const float sp = l > 20.0f ? l : log1pf(expf(l));
+        sc[i] = sqrtf(sp);
+        bs[i] = sc[i] + bias[i];
+        if (a.prior > 0.0f && a.vram[i] != 0ull) bs[i] += a.prior;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    unsigned nf = 0u;
+#if !defined(MAYA_HIP_WAVE64)
+    if (wp == 0) {
+        for (int r = 0; r < k; ++r) {
+            float best = -FLT_MAX;
+            int bix = 0x7fffffff;
+            for (int i = lane; i < n; i += 32)
+                if (bs[i] > best || (bs[i] == best && i < bix)) best = bs[i], bix = i;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+                if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+            }
+            if (lane == 0) {
+                if (bix >= n) bix = 0, nf |= 1u << r;
+                pick[r] = bix;
+                bs[bix] = -FLT_MAX;
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+#else
+    for (int r = 0; r < k; ++r) {
+        float best = -FLT_MAX;
+        int bix = 0x7fffffff;
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            if (bs[i] > best || (bs[i] == best && i < bix)) best = bs[i], bix = i;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+            if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+        }
+        if (lane == 0) bv[wp] = best, bi[wp] = bix;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float b = -FLT_MAX;
+            int ix = 0x7fffffff;
+            for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
+                if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
+            if (ix >= n) ix = 0, nf |= 1u << r;
+            pick[r] = ix;
+            bs[ix] = -FLT_MAX;
+        }
+        __syncthreads();
+    }
+#endif
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
+        int cpu = 0;
+        float sk;
+        const unsigned keep = route_keep(sc, pick, k, s, a.rs_w, a.rs_k, sk) & ~nf;
+        for (int r = 0; r < k; ++r) {
+            const bool kept = (keep >> r) & 1u;
+            const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * a.route_scale : 0.0f;
+            a.idx[(size_t) t * kPicks + r] = pick[r];
+            a.w[(size_t) t * kPicks + r] = wv;
+            a.plan_ptr[(size_t) t * kPicks + r] = kept ? a.vram[pick[r]] : 0ull;
+            cpu |= kept && a.vram[pick[r]] == 0ull;
+            if (a.count != nullptr && kept) atomicAdd(a.count + pick[r], 1u);
+            a.req->ids[t][r] = kept ? pick[r] : -1;
+            a.req->w[t][r] = wv;
+        }
+        on_cpu = cpu;
+        if (a.T > 1 && cpu && a.cpu_any != nullptr) atomicOr(a.cpu_any, 1);
+        if (t == 0) {
+            a.req->na[0] = a.na0;
+            a.req->na[1] = a.na1;
+            a.req->T = a.T;
+        }
+    }
+    __syncthreads();
+    if (on_cpu) {
+        const float* xs = a.x + (size_t) t * a.dim;
+        float* xd = a.req->x[t];
+        if ((((uintptr_t) xs | (uintptr_t) xd) & 15u) == 0 && (a.dim & 3) == 0) {
+            const int d4 = a.dim >> 2;
+            const float4* xs4 = (const float4*) xs;
+            float4* xd4 = (float4*) xd;
+            for (int i = threadIdx.x; i < d4; i += blockDim.x) xd4[i] = xs4[i];
+        } else {
+            for (int i = threadIdx.x; i < a.dim; i += blockDim.x) xd[i] = xs[i];
+        }
+    }
+    if (a.T == 1) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            *(volatile unsigned*) &a.req->seq = a.seq;
+            if (!on_cpu && a.resp != nullptr && a.cpu_any != nullptr &&
+                (int) (a.seq - *(volatile const unsigned*) a.host_done) < kRing / 2) {
+                a.resp->cpu[0] = 0;
+                a.resp->pmask[0] = 0;
+                __threadfence_system();
+                *(volatile unsigned*) &a.resp->seq = a.seq;
+            }
+        }
+        return;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    if (atomicAdd(a.pub_cnt, 1u) != (unsigned) gridDim.x - 1u) return;
+    __threadfence_system();
+    *(volatile unsigned*) &a.req->seq = a.seq;
+    *(volatile unsigned*) a.pub_cnt = 0u;
+    int any = 1;
+    if (a.cpu_any != nullptr) any = atomicExch(a.cpu_any, 0);
+    if (!any && a.resp != nullptr && (int) (a.seq - *(volatile const unsigned*) a.host_done) < kRing / 2) {
+        for (int i = 0; i < a.T; ++i) a.resp->cpu[i] = 0, a.resp->pmask[i] = 0;
+        __threadfence_system();
+        *(volatile unsigned*) &a.resp->seq = a.seq;
+    }
+}
+
 // a later layer's m likely picks (route_kernel's choice from its logits) into req->ahead[t][off ..)
 __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restrict__ logits,
                                                           const float* __restrict__ bias, int n, int m, Req* req,
@@ -6990,11 +7128,46 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count, float prior) {
+                   unsigned* count, float prior, unsigned* pub_cnt) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
+    static const bool rp_fold = [] {
+        const char* e = std::getenv("DS4_RP_FOLD");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (rp_fold && req != nullptr && (T == 1 || (T > 1 && pub_cnt != nullptr))) {
+        RoutePub rp;
+        rp.logits = logits;
+        rp.bias = bias;
+        rp.n = n;
+        rp.k = k;
+        rp.route_scale = route_scale;
+        rp.vram = vram;
+        rp.x = x;
+        rp.dim = dim;
+        rp.idx = idx;
+        rp.w = w;
+        rp.plan_ptr = plan_ptr;
+        rp.req = req;
+        rp.bias_vl = vl != 0 ? bias_vl : nullptr;
+        rp.vl = vl;
+        rp.seq = seq;
+        rp.na0 = na0;
+        rp.na1 = na1;
+        rp.T = T;
+        rp.resp = resp;
+        rp.cpu_any = cpu_any;
+        rp.host_done = host_done;
+        rp.pub_cnt = pub_cnt;
+        rp.count = count;
+        rp.rs_w = rs.w;
+        rp.rs_k = rs.k;
+        rp.prior = prior > 0.0f ? prior : 0.0f;
+        pdl_launch(route_publish_folded_kernel, T, 512, 0, s, rp);
+        return;
+    }
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
