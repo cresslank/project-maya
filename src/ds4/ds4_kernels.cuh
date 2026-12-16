@@ -154,7 +154,8 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 struct GateW {
     const float* f = nullptr;
     const uint16_t* h = nullptr;
-    bool operator==(std::nullptr_t) const { return f == nullptr && h == nullptr; }
+    const uint16_t* f16 = nullptr;
+    bool operator==(std::nullptr_t) const { return f == nullptr && h == nullptr && f16 == nullptr; }
     bool operator!=(std::nullptr_t) const { return !(*this == nullptr); }
 };
 /// y[t ldy + r] = sum_k W[r][k] x[t][k] in F32 (W [n][k], k % 128 == 0): the router's logits, as DeepSeek's
@@ -442,11 +443,38 @@ struct Resp {
 /// layer the host never sees (every expert in VRAM: no request, issue #501); the picks themselves unchanged.
 /// prior > 0 (DS4_ROUTE_PRIOR, changes the answers): an expert vram[] holds gains prior on its selection score; the
 /// weights stay the unbiased scores' (route_pair's RoutePair::prior the same).
+struct RoutePub {
+    const float* logits = nullptr;
+    const float* bias = nullptr;
+    int n = 0, k = 0;
+    float route_scale = 1.0f;
+    const unsigned long long* vram = nullptr;
+    const float* x = nullptr;
+    int dim = 0;
+    int* idx = nullptr;
+    float* w = nullptr;
+    unsigned long long* plan_ptr = nullptr;
+    Req* req = nullptr;
+    const float* bias_vl = nullptr;
+    unsigned vl = 0;
+    unsigned seq = 0;
+    int na0 = 0, na1 = 0;
+    int T = 1;
+    Resp* resp = nullptr;
+    int* cpu_any = nullptr;
+    const unsigned* host_done = nullptr;
+    unsigned* pub_cnt = nullptr;
+    unsigned* count = nullptr;
+    float rs_w = 0.0f;
+    int rs_k = 0;
+    float prior = 0.0f;
+};
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
-                   const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f);
+                   const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f,
+                   unsigned* pub_cnt = nullptr);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
