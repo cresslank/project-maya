@@ -3727,22 +3727,59 @@ __device__ __forceinline__ void k12_v2_states6_shfl(uint32_t w0_reg, uint32_t w1
     s[4] = fsh32(t1, h1, 18);
 }
 
-// Low-register K2=12 (K=6) rolling-slice-prefetch mv kernel with single-pass support up to 32 tokens.
-// Preserves exact slice order s_abs=0..nq*8-1 and exact split S reduction -> 0 bit diffs vs mv_kernel<12, cb>.
-template <int Tokens, bool StageSmem>
-struct SmemK12 {
+// K = 5 (W = 40 words: w0_reg in lanes 0..31, w1_reg in lanes 0..7): exact frag8_int<5> windows via warp shuffle, no stage smem
+__device__ __forceinline__ void k10_v2_states5_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
+    const int q = lane >> 2;
+    const int r = lane & 3;
+    const int raw0 = 5 * q + 39 + r + (r >> 1);
+    const int raw1 = raw0 + 1;
+    const int raw2 = raw0 + (r < 2 ? 2 : 0);
+    const int idx0 = raw0 >= 40 ? raw0 - 40 : raw0;
+    const int idx1 = raw1 >= 40 ? raw1 - 40 : raw1;
+    const int idx2 = raw2 >= 40 ? raw2 - 40 : raw2;
+    auto get_w = [&](int idx) -> uint32_t {
+        const uint32_t v0 = __shfl_sync(0xffffffffu, w0_reg, idx & 31);
+        const uint32_t v1 = __shfl_sync(0xffffffffu, w1_reg, idx & 7);
+        return idx < 32 ? v0 : v1;
+    };
+    const uint32_t u0 = get_w(idx0);
+    const uint32_t u1 = get_w(idx1);
+    const uint32_t u2 = get_w(idx2);
+    const int s2_0 = (12 - 8 * r) & 31;
+    const uint32_t t0 = fsh32(u1, u0, s2_0), h0 = u0 >> s2_0;
+    s[3] = t0;
+    s[2] = fsh32(t0, h0, 5);
+    s[1] = fsh32(t0, h0, 10);
+    s[0] = fsh32(t0, h0, 15);
+    const uint32_t a1 = r == 2 ? u0 : u1;
+    const uint32_t b1 = r >= 2 ? u1 : u2;
+    const int s2_1 = (3 - r) * 8;
+    const uint32_t t1 = fsh32(b1, a1, s2_1), h1 = a1 >> s2_1;
+    s[7] = t1;
+    s[6] = fsh32(t1, h1, 5);
+    s[5] = fsh32(t1, h1, 10);
+    s[4] = fsh32(t1, h1, 15);
+}
+
+// Low-register K2=12 (K=6) and K2=10 (K=5) rolling-slice-prefetch mv kernel with single-pass support up to 32 tokens.
+// Preserves exact slice order s_abs=0..nq*8-1 and exact split S reduction -> 0 bit diffs vs mv_kernel<K2, cb>.
+template <int W, int Tokens, bool StageSmem>
+struct SmemKv2 {
     union {
         struct {
             __half xb[2 * Tokens * kCols];
-            uint32_t stage[StageSmem ? kWarps * 48 : 1];
+            uint32_t stage[StageSmem ? kWarps * W : 1];
         };
         float out[Tokens * kCols];
     };
 };
 
-template <int cb, int Tokens, int PF, bool StageSmem, int MinB>
-__global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch b) {
-    __shared__ __align__(16) SmemK12<Tokens, StageSmem> sm;
+template <int K2, int cb, int Tokens, int PF, bool StageSmem, int MinB>
+__global__ void __launch_bounds__(kThreads, MinB) mv_kernel_v2(const KBatch b) {
+    constexpr int K = K2 / 2;
+    constexpr int W = 4 * K2;
+    constexpr int W1 = W - 32;
+    __shared__ __align__(16) SmemKv2<W, Tokens, StageSmem> sm;
     __shared__ int last;
     int ji = 0;
     while ((int) blockIdx.x >= b.blk_end[ji]) ++ji;
@@ -3758,7 +3795,6 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
     const int lane = threadIdx.x & 31, warp = EXL3_WARP(), g_l = lane >> 2, t = lane & 3;
 
 #if defined(EXL3_TC)
-    constexpr int W = 48;
     const size_t sstride = (size_t) J.ld * W;
     const uint32_t* tile = J.tr + ((size_t) (k0 / 16) * J.ld + (g * 8 + warp)) * W;
     const int nq = (k1 - k0) / kCols;
@@ -3770,7 +3806,7 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
         if (d < n_slices) {
             const uint32_t* p = tile + (size_t) d * sstride + lane;
             pf[d][0] = __ldcs(p);
-            pf[d][1] = lane < 16 ? __ldcs(p + 32) : 0u;
+            pf[d][1] = lane < W1 ? __ldcs(p + 32) : 0u;
         }
     }
     // PDL2: weight prefetch above is read-only; wait for preceding activation writes before reading J.xf/J.xq.
@@ -3800,19 +3836,20 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
                 if (abs_s + PF < n_slices) {
                     const uint32_t* p = tile + (size_t) (abs_s + PF) * sstride + lane;
                     pf[d][0] = __ldcs(p);
-                    pf[d][1] = lane < 16 ? __ldcs(p + 32) : 0u;
+                    pf[d][1] = lane < W1 ? __ldcs(p + 32) : 0u;
                 }
                 uint32_t f[4];
                 if constexpr (StageSmem) {
-                    uint32_t* st = sm.stage + warp * 48;
+                    uint32_t* st = sm.stage + warp * W;
                     __syncwarp();
                     st[lane] = w0;
-                    if (lane < 16) st[32 + lane] = w1;
+                    if (lane < W1) st[32 + lane] = w1;
                     __syncwarp();
-                    frag8_int<6, cb, false>(st, lane, f);
+                    frag8_int<K, cb, false>(st, lane, f);
                 } else {
                     uint32_t st[8];
-                    k12_v2_states6_shfl(w0, w1, lane, st);
+                    if constexpr (K2 == 12) k12_v2_states6_shfl(w0, w1, lane, st);
+                    else k10_v2_states5_shfl(w0, w1, lane, st);
                     decode_states<cb, false>(st, f);
                 }
 #pragma unroll
@@ -3987,15 +4024,25 @@ static int cached_dev_major() {
     return m > 0 ? m : 0;
 }
 
-// mv_kernel_k12_v2 by default only on the cards it was measured on (sm_120 and newer); MAYA_EXL3_MV12_OPT=1 turns it
-// on for every sm_80+ card, MAYA_EXL3_MV12_OPT=0 off everywhere. (Other cards keep the generic mv_kernel<12, 2>.)
+static bool mv_v2_sm120_on(int env) {
+    if (env >= 0) return env == 1;
+    return cached_dev_major() >= 12;
+}
+// mv_kernel_v2 by default only on the cards it was measured on (sm_120 and newer); MAYA_EXL3_MV12_OPT=1 / MV10_OPT=1
+// turns it on for every sm_80+ card, 0 off everywhere. (Other cards keep the generic mv_kernel<K2, 2>.)
 static bool mv12_opt_on() {
     static const int env = [] {
         const char* v = std::getenv("MAYA_EXL3_MV12_OPT");
         return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
     }();
-    if (env >= 0) return env == 1;
-    return cached_dev_major() >= 12;
+    return mv_v2_sm120_on(env);
+}
+static bool mv10_opt_on() {
+    static const int env = [] {
+        const char* v = std::getenv("MAYA_EXL3_MV10_OPT");
+        return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+    }();
+    return mv_v2_sm120_on(env);
 }
 #endif
 
@@ -4012,8 +4059,9 @@ template <int K2, int cb> struct RunMv {
         if (single) { mv_kernel<K2, cb, true><<<blocks, kThreads, 0, s>>>(b); return; }
 #endif
 #if !defined(MAYA_USE_HIP)
-        if constexpr (K2 == 12 && cb == 2) {
-            if (mv12_opt_on() && mma_supported()) {
+        if constexpr ((K2 == 12 || K2 == 10) && cb == 2) {
+            const bool opt = K2 == 12 ? mv12_opt_on() : mv10_opt_on();
+            if (opt && mma_supported()) {
                 int max_nc = 1;
                 for (int q = 0; q < b.n; ++q) max_nc = std::max(max_nc, b.j[q].nc);
                 // On 36-SM cards (e.g. RTX 5060 Ti), 3 blocks/SM = 108/wave spills 112..180 blocks into a 2nd tail wave,
@@ -4027,12 +4075,16 @@ template <int K2, int cb> struct RunMv {
                 const int w5 = (blocks + 5 * sms - 1) / (5 * sms);
                 const bool use_5b = (minb5_env >= 0) ? (minb5_env > 0 && blocks >= minb5_env) : (w5 < w3);
                 if (use_5b && max_nc <= 12) {
-                    if (max_nc > 8) exl3_launch(mv_kernel_k12_v2<2, 16, 2, true, 5>, dim3(blocks), dim3(kThreads), 0, s, b);
-                    else            exl3_launch(mv_kernel_k12_v2<2,  8, 2, true, 5>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    if (max_nc > 8) {
+                        if constexpr (K2 == 10) exl3_launch(mv_kernel_v2<K2, 2, 16, 2, true, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
+                        else                    exl3_launch(mv_kernel_v2<K2, 2, 16, 2, true, 5>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    } else {
+                        exl3_launch(mv_kernel_v2<K2, 2,  8, 2, true, 5>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    }
                 } else {
-                    if (max_nc > 16)     exl3_launch(mv_kernel_k12_v2<2, 32, 2, true, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
-                    else if (max_nc > 8) exl3_launch(mv_kernel_k12_v2<2, 16, 4, false, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
-                    else                 exl3_launch(mv_kernel_k12_v2<2,  8, 4, false, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    if (max_nc > 16)     exl3_launch(mv_kernel_v2<K2, 2, 32, 2, true, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    else if (max_nc > 8) exl3_launch(mv_kernel_v2<K2, 2, 16, 4, false, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    else                 exl3_launch(mv_kernel_v2<K2, 2,  8, 4, false, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
                 }
                 return;
             }
@@ -4366,7 +4418,7 @@ template <int K2, int cb> struct OccMv {
                 return v == nullptr || std::atoi(v) != 0;
             }();
             if (occ12 && mv12_opt_on() && mma_supported()) {
-                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, mv_kernel_k12_v2<2, 8, 4, false, 3>, kThreads,
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, mv_kernel_v2<12, 2, 8, 4, false, 3>, kThreads,
                                                                   0) != cudaSuccess) {
                     cudaGetLastError();
                     n = 3;
@@ -4541,7 +4593,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
 #if !defined(MAYA_USE_HIP)
         const Mat& m = *jobs[j].m;
         int jrun = run;
-        if (mv12_opt_on() && !use_legacy() && mma_supported() && m.k2 == 12 && m.cb == 2 && jobs[j].ncol > run) {
+        const bool opt = m.cb == 2 && ((m.k2 == 12 && mv12_opt_on()) || (m.k2 == 10 && mv10_opt_on()));
+        if (opt && !use_legacy() && mma_supported() && jobs[j].ncol > run) {
             int S_chk = 1, kr_chk = 0;
             mv_split(m, sms, mv_occ(m.k2), S_chk, kr_chk, cg[j]);
             const int want32 = std::min(jobs[j].ncol, 32);
