@@ -3725,17 +3725,15 @@ struct Model::Impl {
     // DS4_TP_BORROW=1 (off by default): a tensor-parallel group's members lend the prompt path their experts' room too
     // (Chunk::tp_lend) - on the flow only (DS4_FLOW_TP=1), which streams the lent slots' experts, each member its part
     // DS4_EXL3_LEND (opt-in: 1 on): an EXL3 pack whose CPU-lane experts are copied into RAM (not read in place) and
-    // whose expert cache keeps recent slots - a tensor-parallel group's members lend the prompt path their tail of the
-    // cache's slots (the spare and the recent ones: copies of CPU-lane experts, streamed from RAM while lent and copied
-    // back after), so their chunk buffers hold no VRAM of their own between prompts and a larger chunk costs the
-    // decode nothing.  Not on one GPU: lent there, the answers came out wrong (not found yet).  Opt-in until a
-    // DeepSeek EXL3 pack has run it on our machines (a layer split that lends refuses to load where its layers keep too
-    // few recent slots for the chunk)
+    // whose expert cache keeps recent slots - one-GPU and tensor-parallel groups' members lend the prompt path their
+    // tail of the cache's slots (the spare and the recent ones: copies of CPU-lane experts, streamed from RAM while lent
+    // and copied back after), so their chunk buffers hold no VRAM of their own between prompts and a larger chunk
+    // costs the decode nothing.  Opt-in until a DeepSeek EXL3 pack has run it across setups (a layer split that lends
+    // refuses to load where its layers keep too few recent slots for the chunk)
     bool exl3_lend_on() const {
         const char* v = ds4_env("DS4_EXL3_LEND");
-        const bool on = v != nullptr ? std::atoi(v) != 0 : pk.fitq;
-        return on && devs.size() > 1 && (!file_experts || pk.fitq) && !pk.gguf && o.expert_cache &&
-               recent_n > 0;
+        const bool on = v != nullptr ? std::atoi(v) != 0 : pk.fitq && devs.size() > 1;
+        return on && (!file_experts || pk.fitq) && !pk.gguf && o.expert_cache && recent_n > 0;
     }
     static bool tp_borrow_on() {
         const auto on = [](const char* v) { return v != nullptr && std::atoi(v) != 0; };
@@ -15653,6 +15651,8 @@ struct Model::Impl {
         cache_drain();
         if (ln_one || ln_land || x3 || rc) rc_drain(x3 || rc);
         const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
+        x3_check.clear();
+        if (x3) save_x3_check(0);
         for (Layer& l : L) {
             if (l.dev != 0 || l.mtp || l.n_main >= l.n_slots) continue;
             const size_t off = (size_t) (l.xbase - d.tail), u = align256(unit(l));
@@ -30441,6 +30441,27 @@ struct Model::Impl {
         return ok && n_diff == 0;
     }
 
+    // (DS4_CHECK_LEND, an EXL3 lender: capture each lent tail slot's bytes before lending, so borrow_end verifies)
+    void save_x3_check(int only_dev = -1) {
+        static const bool check = std::getenv("DS4_CHECK_LEND") != nullptr;
+        x3_check.clear();
+        if (!check) return;
+        for (const Layer& l : L) {
+            if (l.mtp || l.n_main >= l.n_slots || l.lay.fmt == gg::kFmtMXFP4) continue;
+            if (only_dev >= 0 && l.dev != only_dev) continue;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int sl = l.slot[(size_t) e];
+                if (sl < l.n_main) continue;
+                for (int m = 0; m < l.nm; ++m) {
+                    const Layer& x = member(l, m);
+                    LentCheck k{l.il, e, sl, m, std::vector<uint8_t>(unit(x))};
+                    cudaSetDevice(devs[(size_t) x.dev].id);
+                    cudaMemcpy(k.bytes.data(), sat(l, x, sl, unit(x)), k.bytes.size(), cudaMemcpyDeviceToHost);
+                    x3_check.push_back(std::move(k));
+                }
+            }
+        }
+    }
     // a run of chunks of C rows borrows each lending device's room (Chunk::borrow): its buffers laid out at the end of
     // the tail region (zeroed, as their own room was), and of every layer the slots under them out of the run's VRAM
     // set (pv_n: their experts stream in as the CPU lane's do)
@@ -30473,23 +30494,8 @@ struct Model::Impl {
                 return false;
             }
         }
-        static const bool check = std::getenv("DS4_CHECK_LEND") != nullptr;
         x3_check.clear();
-        if (check && x3)   // (an EXL3 lender's tail slots as they are, before the room is cleared: borrow_end compares)
-            for (const Layer& l : L) {
-                if (l.mtp || l.n_main >= l.n_slots || l.lay.fmt == gg::kFmtMXFP4) continue;
-                for (int e = 0; e < l.n_exp; ++e) {
-                    const int sl = l.slot[(size_t) e];
-                    if (sl < l.n_main) continue;
-                    for (int m = 0; m < l.nm; ++m) {
-                        const Layer& x = member(l, m);
-                        LentCheck k{l.il, e, sl, m, std::vector<uint8_t>(unit(x))};
-                        cudaSetDevice(devs[(size_t) x.dev].id);
-                        cudaMemcpy(k.bytes.data(), sat(l, x, sl, unit(x)), k.bytes.size(), cudaMemcpyDeviceToHost);
-                        x3_check.push_back(std::move(k));
-                    }
-                }
-            }
+        if (x3) save_x3_check();   // (an EXL3 lender's tail slots as they are, before the room is cleared: borrow_end compares)
         if (tp)
             for (Layer& l : L) l.pv_n = l.n_slots;
         ++lc_gen;
@@ -30825,6 +30831,10 @@ struct Model::Impl {
             x3_check.clear();
             borrow_dev_done.clear();
             early_borrow_ok = false;
+            if (n_diff > 0) {
+                lend_broken = true;
+                return false;
+            }
             return true;
         }
         // (DS4_LENT_RAM_GB) those with a RAM copy: DMA'd back on their devices' streams, nothing read; the rest as before
