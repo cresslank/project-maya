@@ -1490,6 +1490,7 @@ struct Model::Impl {
     bool taps_on_dev = false;         // true when the latest trunk window wrote decode taps straight into d.d_taps
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
+    bool spec_hmap = false;           // d_confv & d_ints mapped in host memory (DS4_SPEC_HMAP)
     float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
     // a sampled round's drafts: the distribution q each one was drawn from (its kept list, on the head device) for
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
@@ -2113,10 +2114,11 @@ struct Model::Impl {
                 c_decay = env_f("DS4_CACHE_DECAY", 0.9f);
     const int c_inflight = std::max(1, (int) env_f("DS4_CACHE_INFLIGHT", (float) kMaxSwaps));
     const bool direct_1gpu = env_f("DS4_EXL3_DIRECT_1GPU", 1.0f) != 0.0f;
+    const bool stream_blob = env_f("DS4_STREAM_BLOB", 1.0f) != 0.0f;
     const bool rc_promote = env_f("DS4_RC_PROMOTE", 1.0f) != 0.0f;
-    bool exl3_direct_1gpu_ok(const Layer& l) const {
-        if (!direct_1gpu || NH != 1 || l.nm != 1 || !host_pinned || file_experts || l.packed_host ||
-            l.lay.fmt == gg::kFmtMXFP4 || l.n_cls > 1 || l.hl.bytes == 0 || l.hl.bytes != l.blob)
+    bool exl3_blob_ok(const Layer& l) const {
+        if (NH != 1 || l.nm != 1 || file_experts || l.packed_host || l.lay.fmt == gg::kFmtMXFP4 || l.n_cls > 1 ||
+            l.hl.bytes == 0 || l.hl.bytes != l.blob)
             return false;
         for (int r = 0; r < 3; ++r) {
             const size_t tb = (size_t) (l.hl.k[r] / 16) * (l.hl.n[r] / 16) * 16 * l.lay.k2[r];
@@ -2126,6 +2128,7 @@ struct Model::Impl {
         }
         return true;
     }
+    bool exl3_direct_1gpu_ok(const Layer& l) const { return direct_1gpu && host_pinned && exl3_blob_ok(l); }
     // the RAM tier (a GGUF's in-place experts, as GLM's: the hottest in VRAM, the next hottest here, the coldest in the
     // files): RAM slots of one expert blob each, filled at load with the hottest experts VRAM does not hold, so the
     // CPU lane reads them from RAM; between windows (cache_tick) a hotter expert from the files takes the place of the
@@ -5241,9 +5244,20 @@ struct Model::Impl {
             if (g.n_mtp > 0 && devs.size() == 1 && di == 0 &&
                 !dalloc(d, d.d_taps, (size_t) kWin * g.d_targets.size() * D, err))
                 return false;
-            if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
-            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+#if !defined(MAYA_USE_HIP)
+            const bool want_spec_hmap =
+                env_f("DS4_SPEC_HMAP", 1.0f) != 0.0f && devs.size() == 1 && !part_link() && !graphs_env();
+#else
+            const bool want_spec_hmap = false;
+#endif
+            if (g.n_mtp > 0 && (int) di == head_dev &&
+                !(want_spec_hmap ? hmap(d_confv, kWin, err) : dalloc(d, d_confv, kWin, err)))
                 return false;
+            if (spec_bufs() && (int) di == head_dev &&
+                (!(want_spec_hmap ? hmap(d_ints, 64, err) : dalloc(d, d_ints, 64, err)) ||
+                 !dalloc(d, d_specq, kWin, err)))
+                return false;
+            if ((int) di == head_dev && (g.n_mtp > 0 || spec_bufs())) spec_hmap = want_spec_hmap;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
@@ -6875,10 +6889,14 @@ struct Model::Impl {
         if (NH == 1) {   // one part: the whole expert in exllamav3's layout, its pieces at hl's offsets
             const uint8_t* p = src != nullptr ? src : parts[0];
             if (l.nm == 1) {
-                for (int r = 0; r < 3; ++r)
-                    ok = ok && cp(dst + l.lay.trellis[r], p + l.hl.trellis[r], l.piece_bytes[r][0]) &&
-                         cp(dst + l.lay.suh[r], p + l.hl.suh[r], (size_t) l.hl.k[r] * 2) &&
-                         cp(dst + l.lay.svh[r], p + l.hl.svh[r], (size_t) l.hl.n[r] * 2);
+                if (src == nullptr && stream_blob && exl3_blob_ok(l)) {
+                    ok = cp(dst, p, l.blob);
+                } else {
+                    for (int r = 0; r < 3; ++r)
+                        ok = ok && cp(dst + l.lay.trellis[r], p + l.hl.trellis[r], l.piece_bytes[r][0]) &&
+                             cp(dst + l.lay.suh[r], p + l.hl.suh[r], (size_t) l.hl.k[r] * 2) &&
+                             cp(dst + l.lay.svh[r], p + l.hl.svh[r], (size_t) l.hl.n[r] * 2);
+                }
             } else {   // member m's part (its FFN columns [f0, f0 + fn)), cut as blob_to_half cuts a blob
                 const Layer& x = member(l, m);
                 const int f0 = x.ff0, fn = x.ffn;
@@ -20132,7 +20150,8 @@ struct Model::Impl {
             int lim = T;
             if (max_drafts > 0) lim = std::min(lim, max_drafts);
             if (max_n > 0) lim = std::min(lim, max_n);
-            CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+            if (spec_hmap) d_ints[0] = h_idx[0];
+            else CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
             int nc = 0, keep = 0;   // confidences made; drafts the cut keeps so far
             float cum = 1.0f;
             made = 0;
@@ -20147,9 +20166,15 @@ struct Model::Impl {
                 if (c1 > nc)
                     confidence(hd.x + (size_t) nc * D, d_mk_embed, d_ints + nc, d_conf, c1 - nc, D, R, d_confv + nc,
                                hd.st);
-                CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
-                CK(cudaStreamSynchronize(hd.st));
+                if (spec_hmap) {
+                    CK(cudaStreamSynchronize(hd.st));
+                    std::memcpy(h_idx, d_ints, (size_t) (T + 1) * 4);
+                    std::memcpy(h_w, d_confv, (size_t) T * 4);
+                } else {
+                    CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
+                    CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                    CK(cudaStreamSynchronize(hd.st));
+                }
                 const bool open = keep == nc;   // (no cut yet; a stage forced by min_n past one leaves keep as cut)
                 nc = c1;
                 if (open)
@@ -20181,14 +20206,21 @@ struct Model::Impl {
                 }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+            if (spec_hmap) d_ints[0] = h_idx[0];
+            else CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
             picks(0, T);
         }
         if (!lazy) {
             confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
-            CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-            CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
-            CK(cudaStreamSynchronize(hd.st));
+            if (spec_hmap) {
+                CK(cudaStreamSynchronize(hd.st));
+                std::memcpy(h_idx, d_ints, (size_t) (T + 1) * 4);
+                std::memcpy(h_w, d_confv, (size_t) T * 4);
+            } else {
+                CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaStreamSynchronize(hd.st));
+            }
         }
         pp_mark(8);
         int tok[kWin + 1];
@@ -20420,7 +20452,8 @@ struct Model::Impl {
             }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
+            if (spec_hmap) std::memcpy(d_ints, h_idx, (size_t) n * W * 4);
+            else CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -20436,9 +20469,15 @@ struct Model::Impl {
         for (int c = 0; c < n; ++c)
             confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
                        hd.st);
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaStreamSynchronize(hd.st));
+        if (spec_hmap) {
+            CK(cudaStreamSynchronize(hd.st));
+            std::memcpy(h_idx, d_ints, (size_t) n * W * 4);
+            std::memcpy(h_w, d_confv, (size_t) NR * 4);
+        } else {
+            CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+        }
         for (int c = 0; c < n; ++c)
             for (int i = 0; i < T; ++i) {
                 out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
@@ -20658,9 +20697,15 @@ struct Model::Impl {
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
             maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
-            if (!peer_ok()) return false;
-            CK(cudaStreamSynchronize(hd.st));
+            if (spec_hmap) {
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+                std::memcpy(h_idx, d_ints + 16, (size_t) T * 4);
+            } else {
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+            }
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd);
             next = h_idx[m];
@@ -20694,9 +20739,15 @@ struct Model::Impl {
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
             maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
-            if (!peer_ok()) return false;
-            CK(cudaStreamSynchronize(hd.st));
+            if (spec_hmap) {
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+                std::memcpy(h_idx, d_ints + 16, (size_t) n * 4);
+            } else {
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+            }
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
             next = m < n ? h_idx[m]
@@ -28079,8 +28130,13 @@ struct Model::Impl {
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
             maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
-            CK(cudaStreamSynchronize(hd.st));
+            if (spec_hmap) {
+                CK(cudaStreamSynchronize(hd.st));
+                std::memcpy(h_idx, d_ints + 16, (size_t) r.n * 4);
+            } else {
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaStreamSynchronize(hd.st));
+            }
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
             next = h_idx[m];
@@ -28107,8 +28163,13 @@ struct Model::Impl {
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
                 maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
-                CK(cudaStreamSynchronize(hd.st));
+                if (spec_hmap) {
+                    CK(cudaStreamSynchronize(hd.st));
+                    std::memcpy(h_idx, d_ints + 16, (size_t) n * 4);
+                } else {
+                    CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                    CK(cudaStreamSynchronize(hd.st));
+                }
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
             }
