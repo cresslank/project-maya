@@ -2353,7 +2353,7 @@ are taken from its own node first.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_COPY_HUGETLB` | on when the reserved or on-demand pool holds every copy | `0`: the ordinary arena; `1`: from the pool as far as it goes, the rest ordinary (a line says when it ran out) |
+| `MAYA_DS4_COPY_HUGETLB` | on when the reserved or on-demand pool holds every copy | `0`: the ordinary arena; `1`: from the pool as far as it goes, the rest ordinary (a line says when it ran out); applies to both GGUF CPU copies and EXL3 host experts (`host_maps`) |
 | `MAYA_DS4_COPY_PIN_RO` | off | `1`: the copies pinned read-only (`cudaHostRegisterReadOnly`; the GPUs only read them), where every GPU takes it - a GeForce does not, and the log says so |
 
 ## DeepSeek: integrated GPUs
