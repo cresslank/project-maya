@@ -1148,6 +1148,13 @@ struct Layer {
     std::vector<FNumaMeta> fnuma_meta;
     // Optional host buffer when exact-F32 MTP experts are compacted to MXFP4 at load (backed by <pack>/mtp-mxfp4-L*.bin)
     std::shared_ptr<std::vector<uint8_t>> mtp_mxfp4_buf;
+    // Hybrid VRAM MXFP4P2 + RAM EXL3 (Option 2): VRAM slots hold uniform MXFP4P2 blobs while CPU-lane
+    // host parts (hh / spare_host) and normal prefill rings remain 2.9 bpw EXL3.
+    bool vram_mxp2 = false;
+    x3::ExpertLayout vram_lay{};
+    int mxp2_file = -1;
+    uint64_t mxp2_off = 0, mxp2_stride = 0;
+    size_t mxp2_blob = 0;
 };
 
 struct Src {
@@ -2195,8 +2202,8 @@ struct Model::Impl {
     const bool stream_blob = env_f("DS4_STREAM_BLOB", 1.0f) != 0.0f;
     const bool rc_promote = env_f("DS4_RC_PROMOTE", 1.0f) != 0.0f;
     bool exl3_blob_ok(const Layer& l) const {
-        if (NH != 1 || l.nm != 1 || file_experts || l.packed_host || l.lay.fmt == gg::kFmtMXFP4 || l.n_cls > 1 ||
-            l.hl.bytes == 0 || l.hl.bytes != l.blob)
+        if (NH != 1 || l.nm != 1 || file_experts || l.packed_host || l.lay.fmt == gg::kFmtMXFP4 || l.vram_mxp2 ||
+            l.n_cls > 1 || l.hl.bytes == 0 || l.hl.bytes != l.blob)
             return false;
         for (int r = 0; r < 3; ++r) {
             const size_t tb = (size_t) (l.hl.k[r] / 16) * (l.hl.n[r] / 16) * 16 * l.lay.k2[r];
@@ -3091,8 +3098,60 @@ struct Model::Impl {
     int abl_seq() const { return sqs.empty() || sq_pt < 0 || sq_pt >= (int) abl_on.size() ? 0 : sq_pt; }
     bool abl_row(int seq) const { return seq >= 0 && seq < (int) abl_on.size() && abl_on[(size_t) seq] != 0; }
     static const Layer& member(const Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
+    static bool hybrid_force_all_mxp2() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_HYBRID_FORCE_ALL_MXP2");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool hybrid_force_exl3_experts() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_HYBRID_FORCE_EXL3_EXPERTS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool hybrid_exl3_head() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_HYBRID_EXL3_HEAD");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool hybrid_mxp2_layer(int il) {
+        static const std::vector<bool> mask = [] {
+            std::vector<bool> m(256, true);
+            const char* v = ds4_env("DS4_HYBRID_MXP2_LAYERS");
+            if (v == nullptr || std::strcmp(v, "all") == 0) return m;
+            m.assign(256, false);
+            if (v[0] == '\0' || std::strcmp(v, "none") == 0) return m;
+            std::string s(v);
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t comma = s.find(',', pos);
+                if (comma == std::string::npos) comma = s.size();
+                std::string tok = s.substr(pos, comma - pos);
+                const size_t dash = tok.find('-');
+                if (dash != std::string::npos) {
+                    int a = std::max(0, std::atoi(tok.substr(0, dash).c_str()));
+                    int b = std::min(255, std::atoi(tok.substr(dash + 1).c_str()));
+                    for (int i = a; i <= b; ++i) m[(size_t) i] = true;
+                } else if (!tok.empty()) {
+                    int i = std::atoi(tok.c_str());
+                    if (i >= 0 && i < 256) m[(size_t) i] = true;
+                }
+                pos = comma + 1;
+            }
+            return m;
+        }();
+        return il >= 0 && il < (int) mask.size() && mask[(size_t) il];
+    }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
-    static size_t unit(const Layer& l) { return l.nm > 1 ? l.hblob : l.blob; }
+    static size_t unit(const Layer& l) { return l.vram_mxp2 ? align256(l.mxp2_blob) : (l.nm > 1 ? l.hblob : l.blob); }
+    static size_t ring_unit(const Layer& l) {
+        return (hybrid_force_all_mxp2() && l.vram_mxp2) ? align256(l.mxp2_blob) : align256(l.nm > 1 ? l.hblob : l.blob);
+    }
     // v1.1.18's prompt-path changes (the borrowed room and its chunk default, a short run's reads through the page cache,
     // the decode warm-up) by default on one GPU, where they were measured; on more as in v1.1.17 unless setting k
     // asks (1 on, 0 off)
@@ -3694,11 +3753,85 @@ struct Model::Impl {
         return true;
     }
 
+    // Load an official F8_E4M3 weight with F8_E8M0 32x32 block scales directly onto device `d`.
+    bool mat_fp8(Dev& d, const std::string& pre, const Tensor& tw, const Tensor& ts, x3::Mat& m, std::string& err,
+                 size_t* acct, int part, int np, bool cols, int r0 = -1, int rn = 0) {
+        if (tw.shape.size() != 2 || ts.shape.size() != 2 || ts.dtype != "F8_E8M0") {
+            err = pre + ": FP8 weight requires 2D F8_E4M3 weight and F8_E8M0 32x32 scale";
+            return false;
+        }
+        int n = (int) tw.shape[0], k = (int) tw.shape[1];
+        const int sn = (int) ts.shape[0], sk = (int) ts.shape[1];
+        if (n % 32 != 0 || k % 32 != 0 || sn != n / 32 || sk != k / 32 ||
+            tw.bytes != (uint64_t) n * (uint64_t) k || ts.bytes != (uint64_t) sn * (uint64_t) sk) {
+            err = pre + ": FP8 shape/scale mismatch (expected 32x32 blocks)";
+            return false;
+        }
+        std::vector<uint8_t> w(tw.bytes), sbuf(ts.bytes);
+        if (!pk.read(tw, w.data()) || !pk.read(ts, sbuf.data())) {
+            err = pre + ": FP8 read failed";
+            return false;
+        }
+        if (np > 1) {
+            const int whole = cols ? n : k;
+            int wd = r0 >= 0 ? rn : whole / np, w0 = r0 >= 0 ? r0 : part * wd;
+            const bool uneven = r0 < 0 && cols && whole % np != 0 && whole % 128 == 0 && whole / 128 >= np;
+            if (uneven) split128(whole, np, part, w0, wd);
+            else if ((r0 < 0 && whole % np != 0) || wd % 32 != 0 || w0 % 32 != 0 || w0 + wd > whole || wd <= 0) {
+                err = pre + ": FP8 " + std::to_string(whole) + (cols ? " outputs" : " inputs") +
+                      " do not split on 32-element blocks";
+                return false;
+            }
+            if (cols) {
+                std::vector<uint8_t> wp(w.begin() + (long) ((size_t) w0 * k), w.begin() + (long) ((size_t) (w0 + wd) * k));
+                std::vector<uint8_t> sp(sbuf.begin() + (long) ((size_t) (w0 / 32) * sk),
+                                        sbuf.begin() + (long) ((size_t) ((w0 + wd) / 32) * sk));
+                w.swap(wp);
+                sbuf.swap(sp);
+                n = wd;
+            } else {
+                std::vector<uint8_t> wp((size_t) n * wd);
+                for (int r = 0; r < n; ++r) std::memcpy(wp.data() + (size_t) r * wd, w.data() + (size_t) r * k + w0, wd);
+                const int wds = wd / 32, w0s = w0 / 32;
+                std::vector<uint8_t> sp((size_t) sn * wds);
+                for (int r = 0; r < sn; ++r)
+                    std::memcpy(sp.data() + (size_t) r * wds, sbuf.data() + (size_t) r * sk + w0s, wds);
+                w.swap(wp);
+                sbuf.swap(sp);
+                k = wd;
+            }
+        }
+        uint8_t *dw = nullptr, *ds = nullptr;
+        if (!dalloc(d, dw, w.size(), err, acct) || !dalloc(d, ds, sbuf.size(), err, acct)) return false;
+        cudaSetDevice(d.id);
+        CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(ds, sbuf.data(), sbuf.size(), cudaMemcpyHostToDevice));
+        m = x3::Mat{};
+        m.fmt = gg::kFmtFP8;
+        m.raw = dw;
+        m.sc = ds;
+        m.k = k;
+        m.n = n;
+        m.ld = k;
+        m.ld_s = k / 32;
+        m.row_off = 0;
+        return true;
+    }
+
     bool mat(Dev& d, const std::string& pre, x3::Mat& m, std::string& err, size_t* acct, int part = 0, int np = 1,
              bool cols = true, int rot = 0, int r0 = -1, int rn = 0) {
         if (const fq::PackEntry* fe = pk.fitq_idx.get(pre); fe != nullptr)
             return mat_fitq(d, pre, *fe, m, err, acct, part, np, cols, rot, r0, rn);
-        if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && gguf_dense(tw->dtype))
+        if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && tw->dtype == "F8_E4M3") {
+            const Tensor* ts = pk.get(pre + ".scale");
+            if (ts == nullptr) {
+                err = pre + ": F8_E4M3 weight missing .scale tensor";
+                return false;
+            }
+            return mat_fp8(d, pre, *tw, *ts, m, err, acct, part, np, cols, r0, rn);
+        }
+        if (const Tensor* tw = pk.get(pre + ".weight");
+            tw != nullptr && gguf_dense(tw->dtype) && !(pre == "head" && hybrid_exl3_head()))
             return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols, r0, rn);
         if (r0 >= 0) {   // (an explicit range: a BF16 / Q8_0 matrix's only - an EXL3 one splits by split128's rot)
             err = pre + ": an explicit range of a matrix that is not BF16 or Q8_0";
@@ -3917,7 +4050,11 @@ struct Model::Impl {
         if (const fq::PackEntry* fe = pk.fitq_idx.get(pre))
             return align256(fe->bytes_streams) + align256(fe->bytes_s_row) + align256(fe->bytes_out_signs) +
                    align256(fe->bytes_in_signs);
-        if (const Tensor* t = pk.get(pre + ".weight")) {
+        if (const Tensor* t = pk.get(pre + ".weight"); t != nullptr && !(pre == "head" && hybrid_exl3_head())) {
+            if (t->dtype == "F8_E4M3") {
+                const Tensor* ts = pk.get(pre + ".scale");
+                return align256(t->bytes) + (ts ? align256(ts->bytes) : 0);
+            }
             if (t->dtype == "F32") {
                 if (pk.fitq && fitq_dense_q8_enabled() && t->shape.size() == 2 && (t->shape[1] % 32 == 0))
                     return align256((size_t) t->shape[0] * (size_t) (t->shape[1] / 32) * gg::kQ8Bytes);
@@ -4473,6 +4610,24 @@ struct Model::Impl {
                              l.clay[c].k2[2] / 2.0);
             }
             std::fprintf(stderr, "\n");
+        }
+        if (!l.mtp && l.lay.fmt == 0 && l.n_cls == 1 && !hybrid_force_exl3_experts() && hybrid_mxp2_layer(l.il)) {
+            if (const Tensor* tm = pk.get(l.name + "ffn.experts.mxp2"); tm != nullptr && tm->dtype == "MXFP4P2") {
+                if (tm->shape.size() != 2 || tm->shape[0] != l.n_exp ||
+                    tm->bytes != (uint64_t) l.n_exp * (uint64_t) tm->shape[1] || tm->shape[1] < 256) {
+                    err = l.name + "ffn.experts.mxp2: invalid MXFP4P2 tensor shape/bytes";
+                    return false;
+                }
+                if (devs.size() == 1) {
+                    l.vram_mxp2 = true;
+                    l.vram_lay = x3::ExpertLayout{};
+                    l.vram_lay.fmt = gg::kFmtMXFP4P2;
+                    l.mxp2_file = tm->file;
+                    l.mxp2_off = tm->off;
+                    l.mxp2_stride = (uint64_t) tm->shape[1];
+                    l.mxp2_blob = (size_t) tm->shape[1];
+                }
+            }
         }
         return true;
     }
@@ -5143,8 +5298,13 @@ struct Model::Impl {
         else if (o.mmap_experts >= 0) file_experts = o.mmap_experts > 0;
         else {
             double exp_b = 0, other_b = 0, room = 0;
+            bool has_mxp2 = false;
             for (const auto& kt : pk.t) {
                 const std::string& n = kt.first;
+                if (kt.second.dtype == "MXFP4P2") {
+                    has_mxp2 = true;
+                    continue;
+                }
                 if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 || n == "embed.weight" ||
                     (!o.dspark && n.rfind("mtp.", 0) == 0))
                     continue;
@@ -5154,7 +5314,10 @@ struct Model::Impl {
                 room += std::max(0.0, (double) d.free0 - (double) keep_b(d) -
                                           (prompt_par ? 1.5 : 0.4) * (1 << 30)) *
                         o.vram_experts;
-            file_experts = exp_b - std::max(0.0, room - other_b) + (double) ram_margin() > (double) ram_avail();
+            const double vram_exl3 = (has_mxp2 && !hybrid_force_exl3_experts() && devs.size() == 1)
+                                         ? std::max(0.0, room - other_b) / 1.37
+                                         : std::max(0.0, room - other_b);
+            file_experts = exp_b - vram_exl3 + (double) ram_margin() > (double) ram_avail();
         }
         // (4096 in RAM on several GPUs: at --tp 9 a 16K prompt 896 -> 1336 tok/s and a 64K one 1132 -> 1651, its
         // buffers ~240 experts a GPU out of VRAM - decode 54.4 -> 52.3 tok/s at 3.5 bits; 8192 leaves the CPU lane more
@@ -6144,8 +6307,13 @@ struct Model::Impl {
                 CK(mem_info(&fr, &tot));
                 room += std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             }
-            for (const Layer& l : L) all += (double) l.blob * l.n_exp;
-            const double need = std::max(0.0, all - room - (double) helper_cap);   // (DS4_HELPER: its pool's)
+            bool any_mxp2 = false;
+            for (const Layer& l : L) {
+                all += (double) l.blob * l.n_exp;
+                if (l.vram_mxp2) any_mxp2 = true;
+            }
+            const double vram_eff = any_mxp2 ? room / 1.37 : room;
+            const double need = std::max(0.0, all - vram_eff - (double) helper_cap);   // (DS4_HELPER: its pool's)
             uint64_t avail = ram_room();
             const uint64_t hr_est = hr_host_estimate();   // (DS4_HELPER_RECENT: its stage and mirrors, pinned)
             if (avail != ~uint64_t{0}) avail = avail > hr_est ? avail - hr_est : 0;
@@ -6492,7 +6660,7 @@ struct Model::Impl {
         }
         if (o.expert_cache) {
             size_t maxb = 0;
-            for (const Layer& l : L) maxb = std::max(maxb, l.blob);
+            for (const Layer& l : L) maxb = std::max(maxb, l.vram_mxp2 ? std::max(l.blob, l.mxp2_blob) : l.blob);
             const int nt = std::max(1, std::min(c_inflight, std::getenv("DS4_CACHE_THREADS") ? std::atoi(std::getenv("DS4_CACHE_THREADS"))
                                                                                             : devs.size() > 1 ? 4 : 1));
             sw_bufs.resize((size_t) nt);
@@ -7020,7 +7188,7 @@ struct Model::Impl {
                     if (member(l, m).dev == (int) di && !l.mtp) {
                         has_eg = has_eg || l.eg >= 0;
                         has_first = has_first || l.il == 0;
-                        stride = std::max(stride, align256(unit(member(l, m))));
+                        stride = std::max(stride, ring_unit(member(l, m)));
                         lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
                         x3 = x3 || l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ;
                     }
@@ -7395,8 +7563,78 @@ struct Model::Impl {
     // expert e of l (on the CPU lane: its NH column parts) -> member m's VRAM copy at dst, in the GPU layout (the full
     // blob, or a group member's part), by DMA from the pinned parts on the copy stream (in place: from `src`, its file
     // region read into pinned staging)
+    // Thread-local pinned ring for reading MXFP4P2 expert blobs from disk and issuing race-free async H2D copies.
+    bool mxp2_read_and_copy(const Layer& l, int e, uint8_t* dst, cudaStream_t cs, std::string& err) const {
+        if (!l.vram_mxp2 || l.mxp2_file < 0 || e < 0 || e >= l.n_exp) {
+            err = "MXFP4P2 read_and_copy invalid layer/expert";
+            return false;
+        }
+        struct PinnedSlot {
+            uint8_t* ptr = nullptr;
+            size_t cap = 0;
+            cudaEvent_t ev = nullptr;
+            bool armed = false;
+        };
+        struct DevRing {
+            enum { kN = 8 };
+            int dev = -1;
+            int next = 0;
+            PinnedSlot slots[kN]{};
+            ~DevRing() {
+                if (dev >= 0) {
+                    int prev = -1;
+                    cudaGetDevice(&prev);
+                    cudaSetDevice(dev);
+                    for (int i = 0; i < kN; ++i) {
+                        if (slots[i].ev) cudaEventDestroy(slots[i].ev);
+                        if (slots[i].ptr) cudaFreeHost(slots[i].ptr);
+                    }
+                    if (prev >= 0 && prev != dev) cudaSetDevice(prev);
+                }
+            }
+        };
+        thread_local std::vector<std::unique_ptr<DevRing>> rings;
+        int cur_dev = 0;
+        cudaGetDevice(&cur_dev);
+        DevRing* ring = nullptr;
+        for (auto& r : rings)
+            if (r->dev == cur_dev) { ring = r.get(); break; }
+        if (ring == nullptr) {
+            rings.push_back(std::make_unique<DevRing>());
+            ring = rings.back().get();
+            ring->dev = cur_dev;
+        }
+        PinnedSlot& sl = ring->slots[(ring->next++) & (DevRing::kN - 1)];
+        if (sl.armed && sl.ev != nullptr) {
+            cudaEventSynchronize(sl.ev);
+            sl.armed = false;
+        }
+        if (l.mxp2_blob > sl.cap) {
+            if (sl.ptr) cudaFreeHost(sl.ptr);
+            sl.ptr = nullptr;
+            sl.cap = 0;
+            if (cudaHostAlloc((void**) &sl.ptr, l.mxp2_blob, cudaHostAllocPortable) == cudaSuccess) sl.cap = l.mxp2_blob;
+        }
+        if (sl.ptr == nullptr) {
+            err = "MXFP4P2 pinned staging alloc failed";
+            return false;
+        }
+        if (sl.ev == nullptr) cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming);
+        if (!pk.read_at(l.mxp2_file, l.mxp2_off + (uint64_t) e * l.mxp2_stride, l.mxp2_blob, sl.ptr)) {
+            err = "MXFP4P2 read failed: layer " + std::to_string(l.il) + " expert " + std::to_string(e);
+            return false;
+        }
+        if (cudaMemcpyAsync(dst, sl.ptr, l.mxp2_blob, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            err = "MXFP4P2 H2D failed: layer " + std::to_string(l.il) + " expert " + std::to_string(e);
+            return false;
+        }
+        if (sl.ev != nullptr && cudaEventRecord(sl.ev, cs) == cudaSuccess) sl.armed = true;
+        return true;
+    }
+
     bool stream_expert(const Layer& l, int m, int e, uint8_t* dst, cudaStream_t cs, std::string& err,
-                       const uint8_t* src = nullptr) {
+                       const uint8_t* src = nullptr, bool for_ring = false) {
+        if (l.vram_mxp2 && src == nullptr && !for_ring) return mxp2_read_and_copy(l, e, dst, cs, err);
         if (l.lay.fmt == fq::kFmtFITQ) {
             const Layer& x = member(l, m);
             const size_t nbytes = unit(x);
@@ -7749,7 +7987,10 @@ struct Model::Impl {
     bool stream_direct(const Layer& l, int e) const {
         return cp_dma && l.lay.fmt == gg::kFmtMXFP4 && !l.ram.empty() && l.ram[(size_t) e] >= 0;
     }
-    bool stage_needed(const Layer& l, int e) const { return !stream_direct(l, e) || l.nm > 1; }
+    bool stage_needed(const Layer& l, int e) const {
+        if (l.vram_mxp2 && hybrid_force_all_mxp2()) return false;
+        return !stream_direct(l, e) || l.nm > 1;
+    }
     // (DS4_FLOW_HELPER, an EXL3 pack in place) expert e of l in the helper's pool: its blob there - the VRAM slots'
     // layout, the bytes its file region repacks to - which the prompt's copy is staged out of instead of the files
     // (the helper's static pool: never rewritten while it holds e).  nullptr: from the files, as before
@@ -7826,6 +8067,7 @@ struct Model::Impl {
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
         }
+        if (l.vram_mxp2 && hybrid_force_all_mxp2()) return mxp2_read_and_copy(l, e, dst, cs, err);
         if (l.lay.fmt == fq::kFmtFITQ) {
             ok = cp(dst, si, unit(member(l, mi)));
             if (!ok) err = "streaming FITQ layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
@@ -7858,7 +8100,7 @@ struct Model::Impl {
         } else if (l.lay.fmt == gg::kFmtMXFP4 && l.nm > 1 && si != nullptr)
             ok = cp(dst, si, unit(member(l, mi)));
         else
-            return stream_expert(l, mi, e, dst, cs, err, si);
+            return stream_expert(l, mi, e, dst, cs, err, si, true);
         if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
         return ok;
     }
@@ -8601,7 +8843,8 @@ struct Model::Impl {
 #endif
                 sa.wbase = wbase + (size_t) (i0 - wb0) * stride;   // (wbase: set member wb0's blob)
                 sa.stride = stride;
-                sa.lay = l.nm > 1 ? l.hlay : l.lay;
+                const bool ringed = wbase >= c.ring && wbase < c.ring + (size_t) c.ring_n * c.ring_stride;
+                sa.lay = (l.vram_mxp2 && (!ringed || hybrid_force_all_mxp2())) ? l.vram_lay : (l.nm > 1 ? l.hlay : l.lay);
                 if (l.n_cls > 1 && wbase == l.vram_base) {   // (a mixed layer: its experts' own addresses, slot = expert)
                     sa.mix = l.mix;
                     sa.eptr = l.d_maddr + i0;
@@ -8618,7 +8861,6 @@ struct Model::Impl {
                 // - VRAM's experts only: one streamed into the ring is used for this chunk alone, and on a card short of
                 // VRAM (most experts streamed) the path cost prompts 5-7% (a V100 held to 20 GB, Maya-XS; #438)
                 std::vector<int> fat;
-                const bool ringed = wbase >= c.ring && wbase < c.ring + (size_t) c.ring_n * c.ring_stride;
                 // (low-bit experts only, both roles: the MXFP4 tiles take every row of a set)
                 if (sa.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
                     gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4 && sa.mix.n == 0 && (!ringed || chunk_par()) &&
@@ -8656,7 +8898,7 @@ struct Model::Impl {
                     fsa.x_prepared = true;
                     fq::set_gate_up(fsa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
                     fq::set_down(fsa, c.h16, FF, c.y, D, d.st);
-                } else if (sa.lay.fmt == gg::kFmtMXFP4) {
+                } else if (sa.lay.fmt == gg::kFmtMXFP4 || sa.lay.fmt == gg::kFmtMXFP4P2) {
                     if (sa.max_rows > 0)
                         gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);   // (c.x16: rows_f16 of c.x)
                     for (const int i : fat)
@@ -8889,6 +9131,7 @@ struct Model::Impl {
     }
 
     void set_vm(Layer& l, int e, int slot) {
+        if (l.vram_mxp2) return;
         uint8_t* b = sat(l, l, slot, l.blob);
         if (l.lay.fmt == fq::kFmtFITQ) return;   // FITQ experts execute directly through fq::moe_* / fq::win_experts
         if (l.lay.fmt == gg::kFmtMXFP4) {
@@ -12092,7 +12335,7 @@ struct Model::Impl {
         const int nth = std::max(1, ntv != nullptr ? std::atoi(ntv) : 12);
         size_t maxr = 0, maxb = 0;
         for (const Layer& l : L) {
-            maxb = std::max(maxb, l.blob);
+            maxb = std::max(maxb, l.vram_mxp2 ? std::max(l.blob, l.mxp2_blob) : l.blob);
             for (uint64_t r : l.region_bytes) maxr = std::max<size_t>(maxr, r);
         }
         std::atomic<int64_t> done_bytes{0};
@@ -12113,6 +12356,34 @@ struct Model::Impl {
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
+                    if (l.vram_mxp2 && l.slot[(size_t) e] >= 0) {
+                        if (!pk.read_at(l.mxp2_file, l.mxp2_off + (uint64_t) e * l.mxp2_stride, l.mxp2_blob, stage)) {
+                            std::lock_guard<std::mutex> lk(emu);
+                            ferr = "reading MXFP4P2 layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                            failed.store(true);
+                            break;
+                        }
+                        const Dev& d = devs[(size_t) l.dev];
+                        if (cur_dev != d.id) {
+                            cudaSetDevice(d.id);
+                            cur_dev = d.id;
+                        }
+                        if (cudaMemcpy(sat(l, l, l.slot[(size_t) e], unit(l)), stage, l.mxp2_blob,
+                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                            std::lock_guard<std::mutex> lk(emu);
+                            ferr = "uploading MXFP4P2 layer " + std::to_string(l.il) + " expert " + std::to_string(e);
+                            failed.store(true);
+                            break;
+                        }
+                        if (drop_cache)
+                            os::advise(pk.fds[(size_t) l.mxp2_file], l.mxp2_off + (uint64_t) e * l.mxp2_stride,
+                                       l.mxp2_blob, false);
+                        const int64_t db = done_bytes.fetch_add((int64_t) l.mxp2_blob) + (int64_t) l.mxp2_blob;
+                        if (o.verbose && (i % 1024) == 0)
+                            std::fprintf(stderr, "ds4: experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(),
+                                         db / 1e9, db / 1e6 / std::max(1.0, now_ms() - t0));
+                        continue;
+                    }
                     if (!(e < (int) l.esplit.size() && l.esplit[(size_t) e]
                               ? read_split(l, e, region.data())
                               : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e],
@@ -12287,6 +12558,24 @@ struct Model::Impl {
             std::snprintf(line, sizeof line, "ds4: %d routed experts on the CPU lane (%.1f GB of RAM, %d NUMA parts), %d threads\n", nh,
                           hb_ / 1e9, NH, cpu_threads());
         s << line;
+        int n_mxp2 = 0;
+        const Layer* first_mxp2 = nullptr;
+        for (const Layer& l : L)
+            if (l.vram_mxp2) {
+                ++n_mxp2;
+                if (first_mxp2 == nullptr) first_mxp2 = &l;
+            }
+        if (first_mxp2 != nullptr) {
+            char hline[256];
+            std::snprintf(hline, sizeof hline,
+                          "ds4: hybrid VRAM MXFP4P2 (%.2f MB/expert, %d/%d layers) + RAM EXL3 (%.2f MB/expert)%s%s\n",
+                          (double) first_mxp2->mxp2_blob / 1e6, n_mxp2, g.nl, (double) first_mxp2->blob / 1e6,
+                          hybrid_force_all_mxp2() ? " [FORCE_ALL_MXP2]" : "",
+                          hybrid_exl3_head() ? " [EXL3_HEAD]" : "");
+            s << hline;
+        } else if (hybrid_exl3_head()) {
+            s << "ds4: hybrid official FP8 dense [EXL3_HEAD] + EXL3 experts\n";
+        }
         return s.str();
     }
 
@@ -15321,6 +15610,42 @@ struct Model::Impl {
                 copy_after_idle(di, cs);
                 return true;
             };
+            if (l.vram_mxp2) {
+                const Dev& d = devs[(size_t) l.dev];
+                bool ok = cudaSetDevice(d.id) == cudaSuccess;
+                cudaStream_t cs = B.st[(size_t) l.dev];
+                if (ok) {
+                    if (!off_turn(l.dev, cs)) return;
+                    ok = pk.read_at(l.mxp2_file, l.mxp2_off + (uint64_t) sw.in * l.mxp2_stride, l.mxp2_blob, B.a) &&
+                         cudaMemcpyAsync(sat(l, l, l.spare_vram, unit(l)), B.a, l.mxp2_blob, cudaMemcpyHostToDevice, cs) ==
+                             cudaSuccess &&
+                         cudaStreamSynchronize(cs) == cudaSuccess;
+                }
+                if (ok && !file_experts) {
+                    std::vector<uint8_t> reg(l.region_bytes[(size_t) sw.out]);
+                    ok = pk.read_at(l.region_file[(size_t) sw.out], l.region_off[(size_t) sw.out], reg.size(), reg.data());
+                    if (ok) {
+                        repack(l, sw.out, reg.data(), B.b);
+                        for (int X = 0; X < NH; ++X) blob_to_part(l, B.b, X, l.spare_host[(size_t) X]);
+                    }
+                }
+                if (ok && check_swaps) {
+                    std::vector<uint8_t> want(l.mxp2_blob), got(l.mxp2_blob);
+                    const bool cok = pk.read_at(l.mxp2_file, l.mxp2_off + (uint64_t) sw.in * l.mxp2_stride,
+                                                l.mxp2_blob, want.data()) &&
+                                     cudaMemcpy(got.data(), sat(l, l, l.spare_vram, unit(l)), l.mxp2_blob,
+                                                cudaMemcpyDeviceToHost) == cudaSuccess &&
+                                     want == got;
+                    std::fprintf(stderr, "ds4 hybrid swap: layer %d expert %d in (MXFP4P2): %s\n", l.il, sw.in,
+                                 cok ? "matches file" : "MISMATCH");
+                    ok = ok && cok;
+                }
+                if (!ok) (void) cudaGetLastError();
+                sw.ready = ok;
+                std::lock_guard<std::mutex> lk(sw_mu);
+                sw_ready.push_back(sw);
+                continue;
+            }
             if (direct_packed && l.packed_host && NH == 1 && !file_experts && l.nm == 2 &&
                 member(l, 0).hblob == member(l, 1).hblob) {
                 // Packed host slots already contain the members' GPU-ready blobs.
@@ -15708,7 +16033,15 @@ struct Model::Impl {
                 if (nm == 1) set_vm(l, e, l.rc_base + i);
                 set_tab(e, i);
                 ++rc_fills_done;
-                if (check_swaps && l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {   // (a GGUF's: its blob, as a landing's)
+                if (check_swaps && l.vram_mxp2 && nm == 1) {
+                    std::vector<uint8_t> want(l.mxp2_blob), dev(l.mxp2_blob);
+                    bool ok = pk.read_at(l.mxp2_file, l.mxp2_off + (uint64_t) e * l.mxp2_stride, l.mxp2_blob, want.data());
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    ok = ok && cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.mxp2_blob,
+                                          cudaMemcpyDeviceToHost) == cudaSuccess && want == dev;
+                    std::fprintf(stderr, "ds4 recent (MXFP4P2): layer %d expert %d in slot %d: %s\n", l.il, e,
+                                 l.rc_base + i, ok ? "matches the model file" : "MISMATCH");
+                } else if (check_swaps && l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {   // (a GGUF's: its blob, as a landing's)
                     std::vector<uint8_t> want(l.blob), dev(l.blob);
                     bool ok = read_mx_file(l, e, want.data());
                     cudaSetDevice(devs[(size_t) l.dev].id);
@@ -22568,6 +22901,8 @@ struct Model::Impl {
                         add(m.raw, (size_t) m.n * (size_t) (m.ld > 0 ? m.ld : m.k) * 2);
                     else if (m.raw != nullptr && (m.fmt == gg::kFmtQ8_0 || m.fmt == gg::kFmtGG) && m.ld > 0)
                         add(m.raw, (size_t) m.n * (size_t) m.ld);
+                    else if (m.raw != nullptr && m.fmt == gg::kFmtFP8 && m.ld > 0)
+                        add(m.raw, (size_t) m.n * (size_t) m.ld);
                     else if (m.raw != nullptr && m.fmt == fq::kFmtFITQ) {   // FITQ 1.0 dense streams
                         const auto& fd = *reinterpret_cast<const fq::FitqMatDesc*>(m.raw);
                         if (fd.streams != nullptr) add(fd.streams, fq::streams_bytes(fd.code, fd.n, fd.k));
@@ -28981,7 +29316,8 @@ struct Model::Impl {
             }
             if (!shared_down(d, l, T, FF, err)) return false;
             prof_mark(d, 2);
-            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+            const x3::ExpertLayout& lay = l.vram_mxp2 ? l.vram_lay : (nm > 1 ? l.hlay : l.lay);
+            const bool mx = lay.fmt == gg::kFmtMXFP4 || lay.fmt == gg::kFmtMXFP4P2;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
             //  lane's picks and every member waits for the answer - the lane writes a part a member)
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;
@@ -29014,7 +29350,6 @@ struct Model::Impl {
                 ma.n_embd = D;
                 ma.n_ff = FF;
                 ma.limit = g.lim;
-                const bool mx = lay.fmt == gg::kFmtMXFP4;
                 const bool fq_m = lay.fmt == fq::kFmtFITQ;
                 fq::MoeArgs fma;
                 if (fq_m) {
@@ -29177,8 +29512,8 @@ struct Model::Impl {
                         err = "gguf win_experts_combine failed";
                         return false;
                     }
-                } else if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
-                    err = lay.fmt == gg::kFmtMXFP4 ? "gguf win_experts failed" : "exl3 win_experts failed";
+                } else if (!(mx ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                    err = mx ? "gguf win_experts failed" : "exl3 win_experts failed";
                     return false;
                 }
             }
