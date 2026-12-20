@@ -84,7 +84,11 @@ public:
         if (n <= 0) return;
         const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
-        fn_ = &fn;
+        ticket0_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+        ticket1_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+        fn_.store(&fn, std::memory_order_relaxed);
+        fn0_.store(nullptr, std::memory_order_relaxed);
+        fn1_.store(nullptr, std::memory_order_relaxed);
         tiered_.store(false, std::memory_order_relaxed);
         total_.store(n, std::memory_order_release);
         done_.store(0, std::memory_order_relaxed);
@@ -132,9 +136,9 @@ public:
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
         ticket0_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
         ticket1_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
-        fn_ = nullptr;
-        fn0_ = n0_ > 0 ? &fn0 : nullptr;
-        fn1_ = n1_ > 0 ? &fn1 : nullptr;
+        fn_.store(nullptr, std::memory_order_relaxed);
+        fn0_.store(n0_ > 0 ? &fn0 : nullptr, std::memory_order_relaxed);
+        fn1_.store(n1_ > 0 ? &fn1 : nullptr, std::memory_order_relaxed);
         tiered_.store(true, std::memory_order_relaxed);
         spill0_.store(spill_to_0, std::memory_order_relaxed);
         total0_.store(n0_, std::memory_order_release);
@@ -179,7 +183,9 @@ private:
             if (i0 >= n) break;
             const int take = std::min(chunk, n - i0);
             if (!ticket_.compare_exchange_weak(t, t + (uint64_t) take, std::memory_order_acq_rel)) continue;
-            for (int i = i0; i < i0 + take; ++i) (*fn_)(i);
+            const std::function<void(int)>* fn = fn_.load(std::memory_order_relaxed);
+            if (fn == nullptr) break;
+            for (int i = i0; i < i0 + take; ++i) (*fn)(i);
             local_done += take;
         }
         if (local_done > 0) done_.fetch_add(local_done, std::memory_order_acq_rel);
@@ -200,11 +206,11 @@ private:
             if (local_done > 0) done.fetch_add(local_done, std::memory_order_acq_rel);
         };
         if (tier == 0) {
-            drain(ticket0_, total0_.load(std::memory_order_acquire), fn0_, done0_);
+            drain(ticket0_, total0_.load(std::memory_order_acquire), fn0_.load(std::memory_order_relaxed), done0_);
             if (spill0_.load(std::memory_order_relaxed))
-                drain(ticket1_, total1_.load(std::memory_order_acquire), fn1_, done1_);
+                drain(ticket1_, total1_.load(std::memory_order_acquire), fn1_.load(std::memory_order_relaxed), done1_);
         } else {
-            drain(ticket1_, total1_.load(std::memory_order_acquire), fn1_, done1_);
+            drain(ticket1_, total1_.load(std::memory_order_acquire), fn1_.load(std::memory_order_relaxed), done1_);
         }
     }
     void loop(int wi) {
@@ -239,9 +245,9 @@ private:
     int spin_us_;
     int n_ = 0;   // the current batch's size (the caller's side)
     int n0_ = 0, n1_ = 0;
-    const std::function<void(int)>* fn_ = nullptr;
-    const std::function<void(int)>* fn0_ = nullptr;
-    const std::function<void(int)>* fn1_ = nullptr;
+    std::atomic<const std::function<void(int)>*> fn_{nullptr};
+    std::atomic<const std::function<void(int)>*> fn0_{nullptr};
+    std::atomic<const std::function<void(int)>*> fn1_{nullptr};
     std::atomic<bool> tiered_{false};
     std::atomic<bool> spill0_{false};
     alignas(64) std::atomic<uint64_t> ticket_{0};

@@ -751,6 +751,8 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
     r.max_new = std::strtoll(p, &e, 10);
     if (e == p) return false;
     p = e;
+    std::vector<int> raw_marks;
+    std::vector<uint8_t> raw_mprio;
     for (;;) {
         while (*p == ' ') ++p;
         const char* s = p;
@@ -792,10 +794,9 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
         else if (k == "cold") r.cold = std::atoi(v.c_str()) != 0;
         else if (k == "marks") {
-            for (int x : parse_ids(v))
-                if (x > 0) r.marks.push_back(x);
+            for (int x : parse_ids(v)) raw_marks.push_back(x);
         } else if (k == "mprio") {
-            for (int x : parse_ids(v)) r.mprio.push_back((uint8_t) std::clamp(x, 0, 255));
+            for (int x : parse_ids(v)) raw_mprio.push_back((uint8_t) std::clamp(x, 0, 255));
         } else if (k == "shared") r.shared = std::atoll(v.c_str());
         else if (k == "tail") r.tail = std::atoll(v.c_str());
         else if (k == "logprobs") {
@@ -810,6 +811,13 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
                                         std::strtof(v.substr(colon + 1, end - colon - 1).c_str(), nullptr));
                 at = end + 1;
             }
+        }
+    }
+    const bool aligned_mprio = !raw_marks.empty() && raw_mprio.size() == raw_marks.size();
+    for (size_t i = 0; i < raw_marks.size(); ++i) {
+        if (raw_marks[i] > 0) {
+            r.marks.push_back(raw_marks[i]);
+            if (aligned_mprio) r.mprio.push_back(raw_mprio[i]);
         }
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
