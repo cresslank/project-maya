@@ -3698,7 +3698,8 @@ struct Model::Impl {
         }
     }
     std::vector<std::pair<void*, size_t>> host_maps;
-    bool host_pinned = false;   // host_maps page-locked (chunk > 0, when the OS let them all be: #521)
+    bool host_pinned = false;          // host_maps page-locked (chunk > 0, when the OS let them all be: #521)
+    bool host_maps_all_huge = false;   // true when every host_maps part came from os::huge_alloc (already populated)
 
     enum class DeviceInit { zero, uninitialized };
 
@@ -12262,23 +12263,8 @@ struct Model::Impl {
                         l.host[(size_t) e] = l.hh[(size_t) e][0];
                     }
             } else if (n_host > 0) {
-                const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
-                for (int X = 0; X < NH; ++X) {
-                    const size_t bytes = (size_t) n_parts * l.hls[X].bytes;
-                    void* m = node_map(bytes, X, NH);
-                    if (m == nullptr) {
-                        err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
-                              " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ")";
-                        return false;
-                    }
-                    host_maps.emplace_back(m, bytes);
-                    int hi = 0;
-                    for (int e = 0; e < l.n_exp; ++e)
-                        if (l.slot[(size_t) e] < 0) l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hls[X].bytes;
-                    if (l.spare_vram >= 0) l.spare_host[(size_t) X] = (uint8_t*) m + (size_t) hi * l.hls[X].bytes;
-                }
-                for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = l.hh[(size_t) e][0];
+                // EXL3 CPU-lane host allocations are deferred until the end of place_experts so total
+                // huge-page demand across all layers is known for DS4_COPY_HUGETLB / os::huge2m_free().
             }
             l.vm.assign((size_t) l.n_exp, {});
             if (l.nm == 1)   // (the host-routed window path's views: a group's members take the device-routed path)
@@ -12314,6 +12300,76 @@ struct Model::Impl {
                 if (x.vram_tab == nullptr) continue;   // (a part server: a layer it does not run)
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 CK(cudaMemcpy(x.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
+            }
+        }
+        {
+            uint64_t exl3_huge_need = 0;
+            size_t exl3_host_parts = 0;
+            if (!file_experts) {
+                for (const Layer& l : L) {
+                    if (l.lay.fmt == gg::kFmtMXFP4 || l.lay.fmt == fq::kFmtFITQ) continue;
+                    const int n_host = l.n_exp - l.n_vram;
+                    if (n_host <= 0) continue;
+                    const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);
+                    for (int X = 0; X < NH; ++X) {
+                        exl3_huge_need += round_up((uint64_t) n_parts * l.hls[X].bytes, os::kHuge2M);
+                        ++exl3_host_parts;
+                    }
+                }
+            }
+            if (exl3_host_parts > 0) {
+                const uint64_t pool_bytes = os::huge2m_free();
+                const int huge_env = tri_of(ds4_env("DS4_COPY_HUGETLB"));
+                const bool huge = copy_hugetlb_on(huge_env, pool_bytes, exl3_huge_need);
+                if (huge && huge_env < 0)
+                    std::fprintf(stderr, "ds4: the 2 MB huge-page pool (%.1f GB free) holds "
+                                         "the EXL3 host experts (%.1f GB): they go on 2 MB pages "
+                                         "(DS4_COPY_HUGETLB=0 keeps the ordinary arena)\n",
+                                 (double) pool_bytes / 1e9, (double) exl3_huge_need / 1e9);
+                if (huge && NH > 1) (void) copies_make_room(exl3_huge_need / (uint64_t) NH);
+                bool huge_short = false;
+                double huge_got = 0;
+                size_t huge_parts = 0;
+                for (Layer& l : L) {
+                    if (l.lay.fmt == gg::kFmtMXFP4 || l.lay.fmt == fq::kFmtFITQ) continue;
+                    const int n_host = l.n_exp - l.n_vram;
+                    if (n_host <= 0) continue;
+                    const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
+                    for (int X = 0; X < NH; ++X) {
+                        const size_t bytes = (size_t) n_parts * l.hls[X].bytes;
+                        size_t got = bytes;
+                        void* m = huge ? os::huge_alloc(bytes, X, NH, &got) : nullptr;
+                        if (huge && m == nullptr && !huge_short) {
+                            std::fprintf(stderr, "ds4: the 2 MB huge-page pool cannot hold more of the EXL3 host experts "
+                                                 "(reserve more: sysctl vm.nr_hugepages=N, or on demand: sysctl "
+                                                 "vm.nr_overcommit_hugepages=N) - the rest in the ordinary arena\n");
+                            huge_short = true;
+                        }
+                        if (m == nullptr) {
+                            got = bytes;
+                            m = node_map(bytes, X, NH);
+                        } else {
+                            huge_got += (double) got;
+                            ++huge_parts;
+                        }
+                        if (m == nullptr) {
+                            err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
+                                  " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ")";
+                            return false;
+                        }
+                        host_maps.emplace_back(m, got);
+                        int hi = 0;
+                        for (int e = 0; e < l.n_exp; ++e)
+                            if (l.slot[(size_t) e] < 0) l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hls[X].bytes;
+                        if (l.spare_vram >= 0) l.spare_host[(size_t) X] = (uint8_t*) m + (size_t) hi * l.hls[X].bytes;
+                    }
+                    for (int e = 0; e < l.n_exp; ++e)
+                        if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = l.hh[(size_t) e][0];
+                }
+                host_maps_all_huge = (huge_parts == exl3_host_parts);
+                if (huge_parts > 0)
+                    std::fprintf(stderr, "ds4: EXL3 host experts: %.1f GB on 2 MB huge pages (%zu/%zu parts)\n",
+                                 huge_got / 1e9, huge_parts, exl3_host_parts);
             }
         }
         if (recent_fit > 0) {
@@ -14155,7 +14211,7 @@ struct Model::Impl {
         if (store_request() != 0.0)
             std::fprintf(stderr, "ds4: RAM store (--ssd-cache): off - it holds a GGUF's experts only\n");
         const bool drop_cache = load_drop_cache();
-        if (!file_experts && !host_maps.empty()) {   // (the CPU lane's copies: mapped a part a node, not touched yet)
+        if (!file_experts && !host_maps.empty() && !host_maps_all_huge) {   // (the CPU lane's copies: mapped a part a node, not touched yet)
             uint64_t need = 0;
             for (const auto& m : host_maps) need += (uint64_t) m.second;
             if (copies_make_room(need / (uint64_t) std::max(1, NH))) copies_touch(host_maps);
