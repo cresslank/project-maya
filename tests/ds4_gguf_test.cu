@@ -1165,6 +1165,375 @@ void test_lane_parity(int D, int F, int tg, int td, cudaStream_t s) {
     cudaFree(dpk), cudaFree(dgp), cudaFree(dgs), cudaFree(dge), cudaFree(dng), cudaFree(dwh), cudaFree(dpart), cudaFree(dwo);
     cudaFree(E.dev);
 }
+void test_fp8(cudaStream_t s) {
+    auto e4m3_host = [](uint8_t c) -> float {
+        const uint32_t sg = c >> 7, e = (c >> 3) & 15u, m = c & 7u;
+        if (e == 15u && m == 7u) return 0.0f;   // test weights avoid NaN code
+        const float v = e == 0u ? (float) m * (1.0f / 512.0f) : std::ldexp(1.0f + (float) m * 0.125f, (int) e - 7);
+        return sg ? -v : v;
+    };
+    auto e8m0_host = [](uint8_t e) -> float { return std::ldexp(1.0f, (int) e - 127); };
+    const int k = 1280, n = 512;
+    const int ld_s = k / 32, sn = n / 32;
+    std::vector<uint8_t> w((size_t) n * k), sc((size_t) sn * ld_s);
+    for (auto& b : w) {
+        uint8_t c = (uint8_t) (rng() & 0xffu);
+        if ((c & 0x7fu) == 0x7fu) c = 0x38u;   // skip NaN
+        b = c;
+    }
+    for (auto& e : sc) e = (uint8_t) (118 + (rng() % 12));
+    uint8_t* dw = dev(w);
+    uint8_t* dsc = dev(sc);
+    x3::Mat full;
+    full.fmt = gg::kFmtFP8;
+    full.raw = dw;
+    full.sc = dsc;
+    full.k = k;
+    full.n = n;
+    full.ld = k;
+    full.ld_s = ld_s;
+    full.row_off = 0;
+
+    for (int slice_off : {0, 128}) {
+        const int mn = slice_off == 0 ? n : 256;
+        x3::Mat m = slice_off == 0 ? full : gg::view(full, slice_off, mn);
+        for (int nc : {1, 4, 8, 16}) {
+            const size_t xcs = (size_t) k + 4;
+            std::vector<float> x(xcs * nc), bias(mn);
+            for (auto& v : x) v = frand();
+            for (auto& v : bias) v = frand(0.1f);
+            float* dx = dev(x);
+            float* db = dev(bias);
+            float* dy = dev(std::vector<float>((size_t) mn * nc, 0.0f));
+            x3::MvJob j{};
+            j.m = &m;
+            j.xf = dx;
+            j.y = dy;
+            j.bias = db;
+            j.alpha = 0.75f;
+            j.ncol = nc;
+            j.xf_cs = xcs;
+            j.y_cs = mn;
+            if (!gg::mv(&j, 1, s)) ++g_fail;
+            CU(cudaStreamSynchronize(s));
+            std::vector<float> y = host(dy, (size_t) mn * nc);
+            std::vector<double> want((size_t) mn * nc);
+            for (int c = 0; c < nc; ++c)
+                for (int r = 0; r < mn; ++r) {
+                    const int gr = slice_off + r;
+                    double acc = 0.0;
+                    for (int i = 0; i < k; ++i)
+                        acc += (double) (e4m3_host(w[(size_t) gr * k + i]) *
+                                         e8m0_host(sc[(size_t) (gr >> 5) * ld_s + (i >> 5)])) *
+                               (double) x[(size_t) c * xcs + i];
+                    want[(size_t) c * mn + r] = 0.75 * acc + (double) bias[r];
+                }
+            char what[96];
+            std::snprintf(what, sizeof(what), "fp8 mv (c0=%d, n=%d, nc=%d)", slice_off, mn, nc);
+            expect(what, y.data(), want.data(), want.size(), 1e-4);
+            cudaFree(dx);
+            cudaFree(db);
+            cudaFree(dy);
+        }
+        // rows() check for both FP16 and BF16 output
+        for (bool bf16 : {false, true}) {
+            uint16_t* dr = dev(std::vector<uint16_t>((size_t) mn * k, 0));
+            gg::rows(m, dr, bf16, s);
+            CU(cudaStreamSynchronize(s));
+            std::vector<uint16_t> got = host(dr, (size_t) mn * k);
+            int bad = 0;
+            for (int r = 0; r < mn; ++r) {
+                const int gr = slice_off + r;
+                for (int i = 0; i < k; ++i) {
+                    const float fv = e4m3_host(w[(size_t) gr * k + i]) *
+                                     e8m0_host(sc[(size_t) (gr >> 5) * ld_s + (i >> 5)]);
+                    const uint16_t want_bits = bf16 ? f2bf(fv) : __half_as_ushort(__float2half_rn(fv));
+                    if (got[(size_t) r * k + i] != want_bits) ++bad;
+                }
+            }
+            if (bad) ++g_fail;
+            char what[96];
+            std::snprintf(what, sizeof(what), "fp8 rows %s (c0=%d, n=%d)", bf16 ? "BF16" : "FP16", slice_off, mn);
+            std::printf("%-44s %s (%d bad)\n", what, bad ? "FAIL" : "ok", bad);
+            cudaFree(dr);
+        }
+    }
+    cudaFree(dw);
+    cudaFree(dsc);
+}
+
+static std::vector<uint8_t> pack_mxp2_blob(const uint8_t* mx_blob, const x3::ExpertLayout& lay, int D, int F,
+                                           bool force_escapes, size_t fixed_esc_cap) {
+    struct MatInfo { int n, k; };
+    const MatInfo info[3] = {{F, D}, {F, D}, {D, F}};
+    std::vector<uint8_t> nibs[3], sc2[3];
+    std::vector<uint32_t> escs[3];
+    uint8_t pals[3][4] = {};
+
+    for (int r = 0; r < 3; ++r) {
+        const int n = info[r].n, k = info[r].k, nb = k / 32;
+        const size_t mx_rb = gg::mx_row_bytes(k);
+        const size_t nib_rb = (size_t) nb * 16u;
+        const int sc2_rb = gg::mxp2_sc2_rb(k);
+        nibs[r].assign((size_t) n * nib_rb, 0);
+        sc2[r].assign((size_t) n * sc2_rb, 0);
+        std::vector<uint8_t> scales((size_t) n * nb);
+        const uint8_t* src = mx_blob + lay.trellis[r];
+        for (int row = 0; row < n; ++row) {
+            for (int kb = 0; kb < nb; ++kb) {
+                const uint8_t* blk = src + (size_t) row * mx_rb + (size_t) kb * 17u;
+                scales[(size_t) row * nb + kb] = blk[0];
+                std::memcpy(&nibs[r][(size_t) row * nib_rb + (size_t) kb * 16u], blk + 1, 16);
+            }
+        }
+        int cnt[256] = {};
+        for (uint8_t e : scales) ++cnt[e];
+        std::vector<std::pair<int, int>> ord;
+        for (int e = 0; e < 256; ++e)
+            if (cnt[e] > 0) ord.push_back({cnt[e], e});
+        std::sort(ord.begin(), ord.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        const bool exact4 = ord.size() <= 4 && !force_escapes;
+        for (int i = 0; i < 4; ++i)
+            pals[r][i] = i < (int) ord.size() ? (uint8_t) ord[i].second : (uint8_t) ord[0].second;
+        int lut[256];
+        for (int i = 0; i < 256; ++i) lut[i] = -1;
+        for (int i = 0; i < (exact4 ? (int) std::min<size_t>(4, ord.size()) : (int) std::min<size_t>(3, ord.size())); ++i)
+            lut[pals[r][i]] = i;
+        for (int row = 0; row < n; ++row) {
+            for (int kb = 0; kb < nb; ++kb) {
+                const uint8_t e = scales[(size_t) row * nb + kb];
+                int code = lut[e];
+                if (code < 0) {
+                    code = 3;
+                    escs[r].push_back(((uint32_t) row << 16) | ((uint32_t) kb << 8) | (uint32_t) e);
+                }
+                sc2[r][(size_t) row * sc2_rb + (kb >> 2)] |= (uint8_t) (code << ((kb & 3) * 2));
+            }
+        }
+        std::sort(escs[r].begin(), escs[r].end(), [](uint32_t a, uint32_t b) { return (a >> 8) < (b >> 8); });
+    }
+    auto aln = [](size_t x, size_t a) { return (x + a - 1) & ~(a - 1); };
+    size_t off = 256;
+    gg::MxP2BlobHdr hdr{};
+    for (int r = 0; r < 3; ++r) {
+        hdr.mat[r].nib_off = (uint32_t) off;
+        off = aln(off + nibs[r].size(), 16);
+    }
+    for (int r = 0; r < 3; ++r) {
+        hdr.mat[r].sc2_off = (uint32_t) off;
+        off = aln(off + sc2[r].size(), 16);
+    }
+    const size_t esc_base = off;
+    size_t epos = esc_base;
+    for (int r = 0; r < 3; ++r) {
+        for (int i = 0; i < 4; ++i) hdr.mat[r].pal[i] = pals[r][i];
+        hdr.mat[r].n_esc = (uint32_t) escs[r].size();
+        hdr.mat[r].esc_off = (uint32_t) epos;
+        epos += escs[r].size() * 4u;
+    }
+    const size_t total = aln(esc_base + std::max(fixed_esc_cap, epos - esc_base), 256);
+    std::vector<uint8_t> out(total, 0);
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    for (int r = 0; r < 3; ++r) {
+        std::memcpy(out.data() + hdr.mat[r].nib_off, nibs[r].data(), nibs[r].size());
+        std::memcpy(out.data() + hdr.mat[r].sc2_off, sc2[r].data(), sc2[r].size());
+        if (!escs[r].empty())
+            std::memcpy(out.data() + hdr.mat[r].esc_off, escs[r].data(), escs[r].size() * 4u);
+    }
+    return out;
+}
+
+void test_mxfp4p2(cudaStream_t s) {
+    const int D = 512, F = 256, n_exp = 8, k = 6;
+    const float lim = 10.0f;
+    Experts E = make_experts(D, F, n_exp);
+    // Force half the experts to have 8 distinct scales including boundary blocks (row=0,kb=0) and (row=n-1,kb=nb-1)
+    std::vector<uint8_t> raw_all(E.host);
+    for (int e = 0; e < n_exp; ++e) {
+        uint8_t* eb = raw_all.data() + (size_t) e * E.blob;
+        for (int r = 0; r < 3; ++r) {
+            const int n = r < 2 ? F : D, kk = r < 2 ? D : F, nb = kk / 32;
+            const size_t rb = gg::mx_row_bytes(kk);
+            uint8_t* mat = eb + E.lay.trellis[r];
+            for (int row = 0; row < n; ++row)
+                for (int kb = 0; kb < nb; ++kb) {
+                    uint8_t sc = (e < 4) ? (uint8_t) (118 + (rng() % 4)) : (uint8_t) (117 + (rng() % 8));
+                    mat[(size_t) row * rb + (size_t) kb * 17u] = sc;
+                }
+            if (e >= 4) {
+                mat[0] = 125;                                       // row 0, kb 0 rare escape
+                mat[(size_t) (n - 1) * rb + (size_t) (nb - 1) * 17u] = 114;  // last row, last kb rare escape
+            }
+        }
+    }
+    // Pack into uniform-stride MXFP4P2 blobs
+    size_t max_esc_b = 0;
+    std::vector<std::vector<uint8_t>> p2_blobs(n_exp);
+    for (int e = 0; e < n_exp; ++e) {
+        auto b = pack_mxp2_blob(raw_all.data() + (size_t) e * E.blob, E.lay, D, F, false, 0);
+        const auto* h = (const gg::MxP2BlobHdr*) b.data();
+        const size_t eb = (size_t) (h->mat[0].n_esc + h->mat[1].n_esc + h->mat[2].n_esc) * 4u;
+        max_esc_b = std::max(max_esc_b, eb);
+    }
+    max_esc_b = (max_esc_b + 255u) & ~size_t(255u);
+    size_t p2_stride = 0;
+    for (int e = 0; e < n_exp; ++e) {
+        p2_blobs[e] = pack_mxp2_blob(raw_all.data() + (size_t) e * E.blob, E.lay, D, F, false, max_esc_b);
+        p2_stride = std::max(p2_stride, p2_blobs[e].size());
+    }
+    std::vector<uint8_t> p2_all((size_t) n_exp * p2_stride, 0);
+    for (int e = 0; e < n_exp; ++e) std::memcpy(p2_all.data() + (size_t) e * p2_stride, p2_blobs[e].data(), p2_blobs[e].size());
+    uint8_t* d_mx = dev(raw_all);
+    uint8_t* d_p2 = dev(p2_all);
+    x3::ExpertLayout p2_lay{};
+    p2_lay.fmt = gg::kFmtMXFP4P2;
+
+    // 1. Token path bit-exactness across T=8 tokens
+    for (int T : {1, 4, 8}) {
+        std::vector<float> x((size_t) T * D), sh((size_t) T * D), pw((size_t) T * 8, 0.0f);
+        std::vector<unsigned long long> pp_mx((size_t) T * 8, 0ull), pp_p2((size_t) T * 8, 0ull);
+        std::vector<int> pick((size_t) T * 8, 0);
+        for (auto& v : x) v = frand();
+        for (auto& v : sh) v = frand(0.1f);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < k; ++i) {
+                const int e = (t * 3 + i) % n_exp;
+                pick[t * 8 + i] = e;
+                pw[t * 8 + i] = 0.15f + 0.05f * (float) i;
+                pp_mx[t * 8 + i] = (unsigned long long) (d_mx + (size_t) e * E.blob);
+                pp_p2[t * 8 + i] = (unsigned long long) (d_p2 + (size_t) e * p2_stride);
+            }
+        }
+        float *dx = dev(x), *dsh = dev(sh), *dpw = dev(pw);
+        unsigned long long *dpp_mx = dev(pp_mx), *dpp_p2 = dev(pp_p2);
+        float *dh_mx = dev(std::vector<float>((size_t) 8 * F)), *dh_p2 = dev(std::vector<float>((size_t) 8 * F));
+        float *do_mx = dev(std::vector<float>((size_t) T * D)), *do_p2 = dev(std::vector<float>((size_t) T * D));
+        if (T == 1) {
+            x3::MoeArgs amx{}, ap2{};
+            amx.plan_ptr = dpp_mx; amx.plan_w = dpw; amx.lay = E.lay; amx.k = k; amx.n_embd = D; amx.n_ff = F; amx.limit = lim;
+            ap2 = amx; ap2.plan_ptr = dpp_p2; ap2.lay = p2_lay;
+            gg::moe_gate_up(amx, dx, dh_mx, s);
+            gg::moe_down(amx, dh_mx, dsh, do_mx, s);
+            gg::moe_gate_up(ap2, dx, dh_p2, s);
+            gg::moe_down(ap2, dh_p2, dsh, do_p2, s);
+        } else {
+            std::vector<unsigned long long> gptr_mx, gptr_p2;
+            std::vector<int> gstart, gent;
+            for (int e = 0; e < n_exp; ++e) {
+                std::vector<int> es;
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < k; ++i)
+                        if (pick[t * 8 + i] == e) es.push_back(t * 8 + i);
+                if (es.empty()) continue;
+                gptr_mx.push_back((unsigned long long) (d_mx + (size_t) e * E.blob));
+                gptr_p2.push_back((unsigned long long) (d_p2 + (size_t) e * p2_stride));
+                gstart.push_back((int) gent.size());
+                gent.insert(gent.end(), es.begin(), es.end());
+            }
+            gstart.push_back((int) gent.size());
+            std::vector<int> ng(1, (int) gptr_mx.size());
+            unsigned long long *dgmx = dev(gptr_mx), *dgp2 = dev(gptr_p2);
+            int *dgs = dev(gstart), *dge = dev(gent), *dng = dev(ng);
+            float *dwh1 = dev(std::vector<float>((size_t) T * 8 * F)), *dwh2 = dev(std::vector<float>((size_t) T * 8 * F));
+            float *dpt1 = dev(std::vector<float>((size_t) T * 8 * D)), *dpt2 = dev(std::vector<float>((size_t) T * 8 * D));
+            x3::WinArgs wm{}, wp{};
+            wm.grp_ptr = dgmx; wm.grp_start = dgs; wm.grp_ent = dge; wm.n_groups = dng;
+            wm.plan_ptr = dpp_mx; wm.plan_w = dpw;
+            wm.x = dx; wm.x_stride = D; wm.h = dwh1; wm.part = dpt1;
+            wm.sh_out = dsh; wm.out = do_mx; wm.out_stride = D;
+            wm.lay = E.lay; wm.T = T; wm.k = k; wm.n_embd = D; wm.n_ff = F; wm.limit = lim;
+            wp = wm; wp.grp_ptr = dgp2; wp.plan_ptr = dpp_p2; wp.h = dwh2; wp.part = dpt2; wp.out = do_p2; wp.lay = p2_lay;
+            if (!gg::win_experts(wm, s)) ++g_fail;
+            if (!gg::win_experts(wp, s)) ++g_fail;
+            CU(cudaStreamSynchronize(s));
+            cudaFree(dgmx); cudaFree(dgp2); cudaFree(dgs); cudaFree(dge); cudaFree(dng);
+            cudaFree(dwh1); cudaFree(dwh2); cudaFree(dpt1); cudaFree(dpt2);
+        }
+        CU(cudaStreamSynchronize(s));
+        auto omx = host(do_mx, (size_t) T * D), op2 = host(do_p2, (size_t) T * D);
+        const bool same = std::memcmp(omx.data(), op2.data(), omx.size() * 4) == 0;
+        if (!same) ++g_fail;
+        char what[96];
+        std::snprintf(what, sizeof(what), "mxp2 %s (T=%d) bit-exact vs mxfp4", T == 1 ? "token" : "window", T);
+        std::printf("%-44s %s\n", what, same ? "ok" : "FAIL");
+        cudaFree(dx); cudaFree(dsh); cudaFree(dpw); cudaFree(dpp_mx); cudaFree(dpp_p2);
+        cudaFree(dh_mx); cudaFree(dh_p2); cudaFree(do_mx); cudaFree(do_p2);
+    }
+
+    // 2. Prompt set_gate_up / set_down bit-exactness across both small (<=16) and large (96) row counts
+    for (int rows_per_exp : {8, 96}) {
+        const int total_rows = n_exp * rows_per_exp;
+        std::vector<int> bounds(n_exp + 1), ridx(total_rows);
+        for (int e = 0; e <= n_exp; ++e) bounds[e] = e * rows_per_exp;
+        for (int r = 0; r < total_rows; ++r) ridx[r] = r;
+        std::vector<float> x((size_t) total_rows * D);
+        for (auto& v : x) v = frand();
+        int *db = dev(bounds), *dr = dev(ridx);
+        float *dx = dev(x);
+        uint16_t *dh_mx = dev(std::vector<uint16_t>((size_t) total_rows * F, 0));
+        uint16_t *dh_p2 = dev(std::vector<uint16_t>((size_t) total_rows * F, 0));
+        float *dy_mx = dev(std::vector<float>((size_t) total_rows * D, 0.0f));
+        float *dy_p2 = dev(std::vector<float>((size_t) total_rows * D, 0.0f));
+        x3::SetArgs smx{}, sp2{};
+        smx.wbase = d_mx; smx.stride = E.blob; smx.lay = E.lay; smx.n_exp = n_exp;
+        smx.bounds = db; smx.row0 = 0; smx.max_rows = rows_per_exp; smx.n_embd = D; smx.n_ff = F; smx.limit = lim;
+        sp2 = smx; sp2.wbase = d_p2; sp2.stride = p2_stride; sp2.lay = p2_lay;
+        gg::set_gate_up(smx, dx, D, dr, dh_mx, F, s);
+        gg::set_down(smx, dh_mx, F, dy_mx, D, s);
+        gg::set_gate_up(sp2, dx, D, dr, dh_p2, F, s);
+        gg::set_down(sp2, dh_p2, F, dy_p2, D, s);
+        CU(cudaStreamSynchronize(s));
+        auto h1 = host(dh_mx, (size_t) total_rows * F), h2 = host(dh_p2, (size_t) total_rows * F);
+        auto y1 = host(dy_mx, (size_t) total_rows * D), y2 = host(dy_p2, (size_t) total_rows * D);
+        const bool same_h = std::memcmp(h1.data(), h2.data(), h1.size() * 2) == 0;
+        const bool same_y = std::memcmp(y1.data(), y2.data(), y1.size() * 4) == 0;
+        if (rows_per_exp <= 16) {
+            // Compare mxp2_set_tc_kernel directly against exact FP64 reference (kFmtMXFP4 dispatches int8 light kernel for <=16 rows).
+            std::vector<double> want_h((size_t) total_rows * F), want_y((size_t) total_rows * D);
+            for (int e = 0; e < n_exp; ++e) {
+                const uint8_t* w1 = raw_all.data() + (size_t) e * E.blob + E.lay.trellis[0];
+                const uint8_t* w3 = raw_all.data() + (size_t) e * E.blob + E.lay.trellis[1];
+                const uint8_t* w2 = raw_all.data() + (size_t) e * E.blob + E.lay.trellis[2];
+                for (int lr = 0; lr < rows_per_exp; ++lr) {
+                    const int row = e * rows_per_exp + lr;
+                    const float* xr = x.data() + (size_t) row * D;
+                    std::vector<float> h16_f(F);
+                    for (int c = 0; c < F; ++c) {
+                        double gv = mx_dot(w1, D, c, xr);
+                        double uv = mx_dot(w3, D, c, xr);
+                        if (lim > 0.0f) { gv = std::min(gv, (double) lim); uv = std::min(std::max(uv, -(double) lim), (double) lim); }
+                        const float sv = (float) ((gv / (1.0 + std::exp(-gv))) * uv);
+                        want_h[(size_t) row * F + c] = (double) sv;
+                        h16_f[c] = __half2float(__ushort_as_half(h2[(size_t) row * F + c]));
+                    }
+                    for (int c = 0; c < D; ++c) want_y[(size_t) row * D + c] = mx_dot(w2, F, c, h16_f.data());
+                }
+            }
+            std::vector<float> got_h(h2.size());
+            for (size_t i = 0; i < h2.size(); ++i) got_h[i] = __half2float(__ushort_as_half(h2[i]));
+            expect("mxp2 set h (rows=8) vs FP64 ref", got_h.data(), want_h.data(), want_h.size(), 5e-3);
+            expect("mxp2 set y (rows=8) vs FP64 ref", y2.data(), want_y.data(), want_y.size(), 5e-3);
+        } else if (!same_h || !same_y) {
+            double mh = 0, my = 0;
+            for (size_t i = 0; i < y1.size(); ++i) my = std::max(my, std::fabs((double) y1[i] - (double) y2[i]));
+            for (size_t i = 0; i < h1.size(); ++i) mh = std::max(mh, std::fabs((double) __half2float(__ushort_as_half(h1[i])) - (double) __half2float(__ushort_as_half(h2[i]))));
+            ++g_fail;
+            std::printf("%-44s FAIL (same_h=%d same_y=%d max|dh|=%.2e max|dy|=%.2e)\n",
+                        "mxp2 set (rows=96)", same_h, same_y, mh, my);
+        } else {
+            char what[96];
+            std::snprintf(what, sizeof(what), "mxp2 set (rows=%d) bit-exact vs mxfp4", rows_per_exp);
+            std::printf("%-44s ok\n", what);
+        }
+        cudaFree(db); cudaFree(dr); cudaFree(dx);
+        cudaFree(dh_mx); cudaFree(dh_p2); cudaFree(dy_mx); cudaFree(dy_p2);
+    }
+    cudaFree(d_mx);
+    cudaFree(d_p2);
+}
+
 void test_lane_parity_all(cudaStream_t s) {   // (on for these, whatever MAYA_DS4_LANE_PARITY says)
 #if defined(MAYA_USE_HIP)
     std::printf("%-52s skip  (an AMD build: the setting is ignored there)\n", "lane parity");
@@ -3813,6 +4182,8 @@ int main(int argc, char** argv) {
         return g_fail ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--parity") == 0) {   // DS4_LANE_PARITY's CPU rows against the device's
+        test_fp8(s);
+        test_mxfp4p2(s);
         test_lane_parity_all(s);
         if (gg::launch_errors() != 0) ++g_fail;
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
@@ -3887,6 +4258,8 @@ int main(int argc, char** argv) {
     test_kv_pack(s);
     g_fail += test_index_ref(s);
     test_router_rows(s);
+    test_fp8(s);
+    test_mxfp4p2(s);
     test_mv(s);
     test_engram_q6k(s);
     test_engram_iq4nl(s);
