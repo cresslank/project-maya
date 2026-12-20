@@ -2356,6 +2356,8 @@ program's reach, whether the engine runs or not; reserve them early after a boot
 /proc/meminfo` shows how many the kernel found). The pool is split evenly over the NUMA nodes, and each node's copies
 are taken from its own node first.
 
+On EXL3 packs, `MAYA_DS4_COPY_HUGETLB` applies to the CPU-lane host experts (`host_maps`) as well as GGUF CPU copies.
+
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_COPY_HUGETLB` | on when the reserved or on-demand pool holds every copy | `0`: the ordinary arena; `1`: from the pool as far as it goes, the rest ordinary (a line says when it ran out) |
