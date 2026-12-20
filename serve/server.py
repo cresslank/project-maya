@@ -1170,6 +1170,89 @@ def restore_point_settings(env=None) -> tuple[bool, int]:
     return whole("MAYA_DS4_RESTORE_POINTS", 4) > 0, whole("MAYA_DS4_RESTORE_TAIL", 512)
 
 
+# FreeToken (arXiv:2608.16157) semantic anchor priority classes matching src/ds4/ds4_freetoken.hpp.
+FT_PRIO_TAIL = 0
+FT_PRIO_THINK = 1
+FT_PRIO_TOOL = 2
+FT_PRIO_TURN = 3
+FT_PRIO_SHARED = 4
+
+
+def freetoken_marks_enabled(env=None) -> bool:
+    """True when DS4_FREETOKEN_MARKS=1 (or MAYA_DS4_FREETOKEN_MARKS=1); off by default."""
+    env = os.environ if env is None else env
+    v = env.get("DS4_FREETOKEN_MARKS")
+    if v is None:
+        v = env.get("MAYA_DS4_FREETOKEN_MARKS")
+    if v is None:
+        return False
+    try:
+        return int(str(v).strip()) != 0
+    except ValueError:
+        return False
+
+
+def deepseek_freetoken_points(ids, *, user_id=None, assistant_id=None, system_id=None, reminder_id=None,
+                              tool_ids=(), tool_head=(), think_open_id=None, think_end_id=None,
+                              tail=512, least=RESTORE_LEAST) -> dict:
+    """FreeToken semantic boundary restore points for a rendered DeepSeek-V4.1 prompt.
+
+    Returns {"marks": [pos, ...], "mprio": [prio, ...], "shared": pos, "tail": pos} (keys omitted when empty).
+    Only template special tokens (and <tool_result> right after <｜User｜>) are anchored, never literal text."""
+    if user_id is None or len(ids) < 2:
+        return {}
+    stop = len(ids) - 1
+    head = list(tool_head or ())
+    tool_set = {t for t in (tool_ids or ()) if t is not None}
+    think_set = {t for t in (think_open_id, think_end_id) if t is not None}
+    turn_other = {t for t in (assistant_id, system_id, reminder_id) if t is not None}
+
+    first_user = None
+    best: dict[int, int] = {}
+
+    def record(pos: int, prio: int):
+        if pos < least or pos >= stop:
+            return
+        prev = best.get(pos)
+        if prev is None or prio > prev:
+            best[pos] = prio
+
+    for i, t in enumerate(ids):
+        if i >= stop:
+            break
+        if t == user_id:
+            if first_user is None:
+                first_user = i
+            else:
+                # A user turn starting with <tool_result> is classified as a Tool boundary.
+                if head and ids[i + 1:i + 1 + len(head)] == head:
+                    record(i, FT_PRIO_TOOL)
+                else:
+                    record(i, FT_PRIO_TURN)
+        elif t in turn_other:
+            if first_user is not None:
+                record(i, FT_PRIO_TURN)
+        elif t in tool_set:
+            if first_user is not None:
+                record(i, FT_PRIO_TOOL)
+        elif t in think_set:
+            if first_user is not None:
+                record(i, FT_PRIO_THINK)
+
+    out: dict = {}
+    if first_user is not None and first_user >= least:
+        out["shared"] = first_user
+    if best:
+        pos_list = sorted(best)
+        out["marks"] = pos_list
+        out["mprio"] = [best[p] for p in pos_list]
+    t_pos = len(ids) - tail
+    last_turn = max((p for p, pr in best.items() if pr >= FT_PRIO_TURN), default=None)
+    if tail > 0 and t_pos >= least and (last_turn is None or t_pos > last_turn) and t_pos < stop:
+        out["tail"] = t_pos
+    return out
+
+
 def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST) -> dict:
     """Where the DeepSeek engine keeps restore points for this prompt -> {"marks": [pos, ...], "tail": pos, "shared":
     pos} (any may be missing; {}: none).  From the prompt's ids as the template wrote them: a turn opens with its role's special
@@ -1912,8 +1995,12 @@ class StrataEngine:
         def pos(v):
             return isinstance(v, int) and not isinstance(v, bool) and v > 0
         marks = [p for p in pts.get("marks") or () if pos(p)]
+        mprio = pts.get("mprio")
+        prio_ok = (isinstance(mprio, (list, tuple)) and len(mprio) == len(marks) and
+                   all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 255 for x in mprio))
         tail, shared = pts.get("tail"), pts.get("shared")
         return ((" marks=" + ",".join(str(p) for p in marks) if marks else "") +
+                (" mprio=" + ",".join(str(x) for x in mprio) if marks and prio_ok else "") +
                 (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else ""))
 
     @staticmethod
@@ -3570,6 +3657,12 @@ class Service:
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
+        self.ds_assistant_id = (_special_ids("<｜Assistant｜>") or [None])[0]
+        self.ds_reminder_id = (_special_ids("<｜latest_reminder｜>") or [None])[0]
+        self.ds_dsml_id = (_special_ids("｜DSML｜") or [None])[0]
+        self.ds_think_open_id = (_special_ids("<think>") or [None])[0]
+        tr_head = list(self.tok.encode("<tool_result>")) if self.ds_user_id is not None else []
+        self.ds_tool_head = tuple(tr_head[:-1] or tr_head)
         self.ling_human_seq = list(self.tok.encode("<role>HUMAN</role>")) if getattr(template, "ling", False) else []
         # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
         # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
@@ -6005,8 +6098,17 @@ class Service:
                     sampling = {k: v for k, v in sampling.items() if k != "_restore"}
                 on, tail = restore_point_settings()
                 if on and getattr(self.template, "deepseek", False):
-                    pts = (deepseek_restore_points_fast if prompt_memo_on() and isinstance(ids, list)
-                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail)
+                    if freetoken_marks_enabled():
+                        pts = deepseek_freetoken_points(
+                            ids, user_id=self.ds_user_id, assistant_id=self.ds_assistant_id,
+                            system_id=self.ds_system_id, reminder_id=self.ds_reminder_id,
+                            tool_ids=(self.ds_dsml_id,) if self.ds_dsml_id is not None else (),
+                            tool_head=self.ds_tool_head,
+                            think_open_id=self.ds_think_open_id, think_end_id=self.think_end_id,
+                            tail=tail, least=RESTORE_LEAST)
+                    else:
+                        pts = (deepseek_restore_points_fast if prompt_memo_on() and isinstance(ids, list)
+                               else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
                 elif on and getattr(self.template, "ling", False) and self.ling_human_seq:
