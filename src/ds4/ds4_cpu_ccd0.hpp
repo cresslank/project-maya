@@ -172,16 +172,35 @@ inline L3Topology detect_host_l3_topology(const std::vector<int>& allowed_cpus =
 }
 
 /// Mode selector for `DS4_CPU_CCD0_WARM`:
-///   0 (Off)       : baseline behavior, zero overhead
-///   1 (Split)     : warm boundary experts pinned to CCD0, cold experts streamed on CCD1 via Pool::run_tiered
-///   2 (Ccd0Cores) : monopolize CCD0 physical cores only (e.g. 8c/8t on 7950X3D), leaving CCD1 untouched
-///   3 (Ccd0Smt)   : monopolize CCD0 physical cores + SMT siblings (e.g. 8c/16t on 7950X3D), leaving CCD1 untouched
+///   0 (Off)           : baseline behavior, zero overhead
+///   1 (Split)         : warm boundary experts pinned to CCD0, cold experts streamed on CCD1 via Pool::run_tiered
+///   2 (Ccd0Cores)     : monopolize CCD0 physical cores only (e.g. 8c/8t on 7950X3D), leaving CCD1 untouched
+///   3 (Ccd0Smt)       : monopolize CCD0 physical cores + SMT siblings (e.g. 8c/16t on 7950X3D), leaving CCD1 untouched
+///   4 (CcdShard)      : LPT-shard whole experts independently across CCD0 and CCD1 (no cross-CCD per-expert sharing)
+///   5 (WarmPlusShard) : Split when warm entries exist; LPT-shard all-cold batches (>=2 entries) across CCD0 and CCD1
 enum class Ccd0Mode : int {
     Off = 0,
     Split = 1,
     Ccd0Cores = 2,
     Ccd0Smt = 3,
+    CcdShard = 4,
+    WarmPlusShard = 5,
 };
+
+inline bool ccd0_mode_tiered(Ccd0Mode m) {
+    return m == Ccd0Mode::Split || m == Ccd0Mode::CcdShard || m == Ccd0Mode::WarmPlusShard;
+}
+
+inline const char* ccd0_mode_name(Ccd0Mode m) {
+    switch (m) {
+        case Ccd0Mode::Split: return "split";
+        case Ccd0Mode::Ccd0Cores: return "ccd0_cores";
+        case Ccd0Mode::Ccd0Smt: return "ccd0_smt";
+        case Ccd0Mode::CcdShard: return "ccd_shard";
+        case Ccd0Mode::WarmPlusShard: return "warm_plus_shard";
+        default: return "off";
+    }
+}
 
 /// Selects allowed CPUs on CCD0 (tier 0) from a NUMA node's physical cores:
 /// primary thread of each CCD0 core first, then SMT siblings when `include_smt` is true.
@@ -208,6 +227,7 @@ struct Ccd0Config {
     float admit_min = 2.0f;      // DS4_CPU_CCD0_ADMIT (min score before entering CCD0 warm set; >1 rejects 1-hit scans)
     float promote_margin = 1.0f; // DS4_CPU_CCD0_MARGIN (hysteresis margin above weakest resident warm entry)
     bool stats = false;          // DS4_CPU_CCD0_STATS=1
+    bool seed_profile = false;   // DS4_CPU_CCD0_SEED_PROFILE=1 (seed top non-VRAM profile boundary experts)
 };
 
 inline Ccd0Config ccd0_config_from_env(
@@ -222,7 +242,7 @@ inline Ccd0Config ccd0_config_from_env(
     if (const char* v = get("DS4_CPU_CCD0_WARM"); v != nullptr) {
         char* end = nullptr;
         const long m = std::strtol(v, &end, 10);
-        if (end != v && *end == '\0' && m >= 1 && m <= 3) {
+        if (end != v && *end == '\0' && m >= 1 && m <= 5) {
             c.mode = static_cast<Ccd0Mode>(m);
             c.enabled = true;
         }
@@ -248,6 +268,7 @@ inline Ccd0Config ccd0_config_from_env(
         if (std::isfinite(m) && m >= 0.0f) c.promote_margin = m;
     }
     if (const char* v = get("DS4_CPU_CCD0_STATS"); v != nullptr && std::atoi(v) != 0) c.stats = true;
+    if (const char* v = get("DS4_CPU_CCD0_SEED_PROFILE"); v != nullptr && std::atoi(v) != 0) c.seed_profile = true;
     return c;
 }
 
@@ -285,6 +306,28 @@ public:
         warm_.clear();
         access_seq_ = 0;
         stats_ = Stats{};
+    }
+
+    /// Seeds up to `cfg_.slots` boundary `(layer, expert)` pairs directly into the warm set with
+    /// initial score `admit_min + promote_margin`, deduplicating duplicates. Returns count seeded.
+    int seed_warm(const std::vector<std::pair<int, int>>& pairs) {
+        const float init_score = cfg_.admit_min + cfg_.promote_margin;
+        int added = 0;
+        for (const auto& pr : pairs) {
+            if ((int) warm_.size() >= cfg_.slots) break;
+            if (pr.first < 0 || pr.second < 0) continue;
+            if (is_warm(pr.first, pr.second)) continue;
+            const uint64_t k = make_key(pr.first, pr.second);
+            const uint64_t seq = ++access_seq_;
+            size_t idx = find_entry(k);
+            if (idx == kNoIdx) idx = alloc_entry(k, seq);
+            entries_[idx].score = std::max(entries_[idx].score, init_score);
+            entries_[idx].last_seen = seq;
+            entries_[idx].warm = true;
+            warm_.push_back(idx);
+            ++added;
+        }
+        return added;
     }
 
     bool is_warm(int layer, int expert) const {
@@ -377,6 +420,7 @@ public:
     /// Reusable scratch vectors to avoid per-call heap allocations in the hot decode loop.
     std::vector<LaneEnt>& warm_buf() { return warm_ents_; }
     std::vector<LaneEnt>& cold_buf() { return cold_ents_; }
+    std::vector<LaneEnt>& shard_buf() { return shard_ents_; }
 
 private:
     static constexpr size_t kNoIdx = std::numeric_limits<size_t>::max();
@@ -437,6 +481,7 @@ private:
     std::vector<uint8_t> warm_flags_;
     std::vector<LaneEnt> warm_ents_;
     std::vector<LaneEnt> cold_ents_;
+    std::vector<LaneEnt> shard_ents_;
     std::unique_ptr<std::atomic<int>[]> cnt_warm_, cnt_cold_;
     int cnt_warm_slots_ = 0, cnt_cold_slots_ = 0;
     uint64_t access_seq_ = 0;
@@ -656,9 +701,50 @@ struct SingleNodeExl3Batch {
     }
 };
 
-/// Executes a single-node (NH == 1) EXL3 window using CCD0 warm-cold tier pinning on `pool`.
-/// Warm entries execute strictly on tier-0 (CCD0, large L3); cold entries stream on tier-1 (CCD1, smaller L3).
-/// If a batch is 100% cold and `cold_spill > 0 && ne_cold >= cold_spill`, tier-0 threads help drain it after lane 0.
+/// Deterministic LPT (Longest Processing Time) greedy sharder assigning whole experts to disjoint CCD batches.
+/// Single-entry batches (ne == 1) go strictly to batch1 (CCD1) to avoid cross-CCD wakeup.
+/// For ne >= 2, sorts indices by token count `en.n` descending (tie-break by original index) and assigns each entry
+/// to batch0 (CCD0) when `w0 <= w1`, else batch1 (CCD1). Caller must not alias `ents` with output vectors.
+inline void shard_entries_by_tokens(const LaneEnt* ents, int ne, std::vector<LaneEnt>& batch0_out,
+                                    std::vector<LaneEnt>& batch1_out) {
+    batch0_out.clear();
+    batch1_out.clear();
+    if (ne <= 0) return;
+    if (ne == 1) {
+        batch1_out.push_back(ents[0]);
+        return;
+    }
+    int order_stack[64];
+    std::vector<int> order_heap;
+    int* order = order_stack;
+    if (ne > 64) {
+        order_heap.resize((size_t) ne);
+        order = order_heap.data();
+    }
+    for (int i = 0; i < ne; ++i) order[i] = i;
+    std::sort(order, order + ne, [&](int a, int b) {
+        if (ents[a].n != ents[b].n) return ents[a].n > ents[b].n;
+        return a < b;
+    });
+    batch0_out.reserve((size_t) (ne + 1) / 2);
+    batch1_out.reserve((size_t) (ne + 1) / 2);
+    int w0 = 0, w1 = 0;
+    for (int k = 0; k < ne; ++k) {
+        const LaneEnt& en = ents[order[k]];
+        if (w0 <= w1) {
+            batch0_out.push_back(en);
+            w0 += en.n;
+        } else {
+            batch1_out.push_back(en);
+            w1 += en.n;
+        }
+    }
+}
+
+/// Executes a single-node (NH == 1) EXL3 window using CCD0 warm-cold tier pinning or per-CCD expert sharding on `pool`.
+///   Split (1)         : warm entries on tier-0 (CCD0), cold entries on tier-1 (CCD1); optional cold_spill when nw==0.
+///   CcdShard (4)      : LPT-shard whole experts independently across tier-0 (CCD0) and tier-1 (CCD1), bypassing tracker.
+///   WarmPlusShard (5) : Split when nw > 0; when nw == 0 && nc >= 2, LPT-shard cold entries across CCD0 and CCD1.
 template <class Part, class Phase>
 void exl3_experts_ccd0(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
                        Pool& pool, const Phase& phase, bool flow, Ccd0WarmTracker& tracker, int layer) {
@@ -670,18 +756,39 @@ void exl3_experts_ccd0(const Exl3Lane& c, const float* x, size_t ldx, const Lane
     }
     std::vector<LaneEnt>& warm = tracker.warm_buf();
     std::vector<LaneEnt>& cold = tracker.cold_buf();
-    tracker.classify_and_record_batch(layer, ents, ne, warm, cold);
+    const Ccd0Mode mode = tracker.config().mode;
+    bool spill_to_0 = false;
+    bool sharded_cold = false;
+
+    if (mode == Ccd0Mode::CcdShard) {
+        shard_entries_by_tokens(ents, ne, warm, cold);
+        sharded_cold = (!warm.empty() && !cold.empty());
+    } else {
+        tracker.classify_and_record_batch(layer, ents, ne, warm, cold);
+        const int nw = (int) warm.size();
+        const int nc = (int) cold.size();
+        if (mode == Ccd0Mode::WarmPlusShard) {
+            if (nw == 0 && nc >= 2) {
+                std::vector<LaneEnt>& tmp = tracker.shard_buf();
+                tmp.assign(cold.begin(), cold.end());
+                shard_entries_by_tokens(tmp.data(), nc, warm, cold);
+                tracker.note_cold_spill();
+                sharded_cold = true;
+            }
+        } else {
+            const int spill_thr = tracker.config().cold_spill;
+            spill_to_0 = (nw == 0 && spill_thr > 0 && nc >= spill_thr);
+            if (spill_to_0) tracker.note_cold_spill();
+        }
+    }
 
     const int nw = (int) warm.size();
     const int nc = (int) cold.size();
-    const int spill_thr = tracker.config().cold_spill;
-    const bool spill_to_0 = (nw == 0 && spill_thr > 0 && nc >= spill_thr);
-    if (spill_to_0) tracker.note_cold_spill();
-
     const int w0_thr = pool.tier_size(0);
     const int w1_thr = pool.tier_size(1);
     const int split_w0 = c.split_w > 0 ? w0_thr : 0;
     const int split_w1 = c.split_w > 0 ? (spill_to_0 ? (w0_thr + w1_thr) : w1_thr) : 0;
+    (void) sharded_cold;
 
     std::atomic<int>* cnt_w = flow && nw > 0 ? tracker.ensure_warm_cnt(c.slots) : nullptr;
     std::atomic<int>* cnt_c = flow && nc > 0 ? tracker.ensure_cold_cnt(c.slots) : nullptr;
