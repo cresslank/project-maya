@@ -29,6 +29,7 @@
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_freetoken.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
@@ -644,6 +645,7 @@ struct Req {
     // message, a point near the prompt's tail; the end of a start other conversations share, given up last) - a later
     // prompt that leaves this one past one of them goes back there (ds4_marks.hpp); none: as before
     std::vector<int64_t> marks;
+    std::vector<uint8_t> mprio;   // optional aligned FreeToken priorities for marks= (0..255)
     long long shared = -1;
     // tail=<pos>: the point near the prompt's tail (MAYA_DS4_RESTORE_TAIL), kept as the marks are unless its read stop
     // costs more on this PC than reading its tokens again (TailCost, ds4_marks.hpp); -1: none
@@ -792,6 +794,8 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "marks") {
             for (int x : parse_ids(v))
                 if (x > 0) r.marks.push_back(x);
+        } else if (k == "mprio") {
+            for (int x : parse_ids(v)) r.mprio.push_back((uint8_t) std::clamp(x, 0, 255));
         } else if (k == "shared") r.shared = std::atoll(v.c_str());
         else if (k == "tail") r.tail = std::atoll(v.c_str());
         else if (k == "logprobs") {
@@ -1600,6 +1604,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* v = std::getenv("MAYA_DS4_RESTORE_TAIL_AUTO");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    static const maya::ds4::FreeTokenConfig ft_cfg = maya::ds4::FreeTokenConfig::from_env();
     maya::ds4::TailCost tail_cost;
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
         const double t0 = now_ms();
@@ -1863,9 +1868,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the tail point (tail=): only where the read reaches it, and - once two reads measured it - where its run
         // costs no more than reading its tokens again (TailCost: most experts outside VRAM make it a whole pass)
         std::vector<int64_t> asked = r.marks;
+        std::vector<uint8_t> asked_prios = r.mprio.size() == r.marks.size() ? r.mprio : std::vector<uint8_t>{};
         if (r.tail > (long long) from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
             const bool was = tail_cost.costly();
-            if (!tail_auto || tail_cost.keep()) asked.push_back(r.tail);
+            if (!tail_auto || tail_cost.keep()) {
+                asked.push_back(r.tail);
+                if (!asked_prios.empty()) asked_prios.push_back((uint8_t) maya::ds4::kAnchorTail);
+            }
             static bool said_off = false;
             if (tail_auto && was && !said_off) {
                 std::fprintf(stderr, "maya ds4 serve: the tail restore point is left out on this PC: its read stop cost "
@@ -1877,10 +1886,29 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 said_off = true;
             }
         }
-        if ((!asked.empty() || r.shared >= 0) && m.marks_cap() > 0) {
+        if ((!asked.empty() || r.shared >= 0 || ft_cfg.enabled) && m.marks_cap() > 0) {
             std::vector<std::pair<int64_t, int64_t>> spans;
             for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
-            cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16, spans);
+            if (ft_cfg.enabled) {
+                cuts = maya::ds4::freetoken_mark_plan(asked, asked_prios, r.shared, r.tail, r.ids, (int64_t) from,
+                                                      (int64_t) r.ids.size(), m.marks_cap(),
+                                                      std::max<int64_t>(16, ft_cfg.min_gap), ft_cfg, spans);
+                std::vector<std::pair<int64_t, uint8_t>> prios;
+                prios.reserve(cuts.size());
+                for (const maya::ds4::MarkAt& c : cuts) prios.emplace_back(c.pos, c.prio);
+                m.set_mark_prios(prios);
+                static bool said_ft = false;
+                if (!said_ft) {
+                    std::fprintf(stderr, "maya ds4 serve: FreeToken semantic anchors enabled (DS4_FREETOKEN_MARKS=1, "
+                                         "min_pos=%lld, min_gap=%lld, cap=%d)\n",
+                                 (long long) ft_cfg.min_pos, (long long) std::max<int64_t>(16, ft_cfg.min_gap),
+                                 m.marks_cap());
+                    said_ft = true;
+                }
+            } else {
+                cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16,
+                                            spans);
+            }
             for (const maya::ds4::MarkAt& c : cuts)
                 if (c.pos == (int64_t) r.tail && c.pos > (int64_t) from) P.tail_at = c.pos;   // (the plan kept it there)
             static bool said = false;
@@ -2884,6 +2912,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<std::vector<float>> confs((size_t) nn);
                 std::vector<char> tried((size_t) nn, 0), closing((size_t) nn, 0);
                 std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;   // (the ones that draft: conversation, y, index)
+                std::vector<maya::ds4::Model::DraftSample> dsamp;        // (per-request RNG/sampling params for DS4_DICE)
                 std::vector<int> room_all((size_t) nn, 1);   // (DS4_DRAFT_COST: the room past the even share)
                 bool any = false, failed = false, stepped = false;
                 for (int i = 0; i < nn; ++i) {
@@ -2900,7 +2929,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
                     dix.push_back(i);
+                    dsamp.push_back({a.r.temperature, a.r.top_p, a.r.min_p, a.r.top_k, a.r.seed, a.counter});
                 }
+                const bool dice_on = m.dice_enabled();
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else passes in groups of
                 // what one holds, the last of a group that still does not fit drafting alone (as nd == 1 does)
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
@@ -2923,7 +2954,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
                     std::vector<std::vector<float>> cc;
-                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
+                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err, dice_on ? dsamp.data() : nullptr);
                     for (int j = 0; j < nd && !failed; ++j) {
                         drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
@@ -2935,7 +2966,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         if (n >= 2) {
                             std::vector<std::vector<int>> dd;
                             std::vector<std::vector<float>> cc;
-                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err);
+                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err,
+                                                    dice_on ? &dsamp[(size_t) j0] : nullptr);
                             for (int j = 0; j < n && !failed; ++j) {
                                 drafts[(size_t) dix[(size_t) (j0 + j)]] = std::move(dd[(size_t) j]);
                                 confs[(size_t) dix[(size_t) (j0 + j)]] = std::move(cc[(size_t) j]);
@@ -2943,15 +2975,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             j0 += n;
                         } else {   // (one a group does not hold: alone, as nd == 1 drafts)
                             bind(dsv[(size_t) j0]);
-                            failed = !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
-                                              confs[(size_t) dix[(size_t) j0]], err);
+                            const auto& ds = dsamp[(size_t) j0];
+                            failed = dice_on
+                                         ? !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
+                                                    confs[(size_t) dix[(size_t) j0]], err, ds.temperature, ds.top_p,
+                                                    ds.top_k, ds.min_p, ds.seed, ds.counter)
+                                         : !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
+                                                    confs[(size_t) dix[(size_t) j0]], err);
                             ++j0;
                         }
                     }
                 } else
                     for (int j = 0; j < nd && !failed; ++j) {
                         bind(dsv[(size_t) j]);
-                        failed = !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]], confs[(size_t) dix[(size_t) j]], err);
+                        const auto& ds = dsamp[(size_t) j];
+                        failed = dice_on
+                                     ? !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]],
+                                                confs[(size_t) dix[(size_t) j]], err, ds.temperature, ds.top_p,
+                                                ds.top_k, ds.min_p, ds.seed, ds.counter)
+                                     : !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]],
+                                                confs[(size_t) dix[(size_t) j]], err);
                     }
                 // DS4_DRAFT_COST: each drafting request's drafts under its floor (their chain from the drafter's
                 // acceptance table), planned together at the measured time of a step of nn requests by its rows in
@@ -3598,7 +3641,7 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
                     "groups, p %.4f (the plain halves: p %.4f)%s\n",
                     c.t, c.top_k, c.top_p, c.min_p, c.pen_n > 0 ? " penalties" : "", plain.size(), seen.size(),
                     100.0 * top / (double) plain.size(), top > 0.95 * (double) plain.size() ? ": nearly certain" : "",
-                    spec.size(), drawn ? "drawn" : "argmax", first_kept,
+                    spec.size(), m.dice_enabled() ? "dice" : (drawn ? "drawn" : "argmax"), first_kept,
                     no_draft > 0 ? (", " + std::to_string(no_draft) + " without drafts").c_str() : "", x.x, x.groups,
                     x.p, ref.p, fresh_on ? "" : (ok ? " - the same distribution" : " - MISMATCH"));
         if (fresh_on) {
@@ -4418,7 +4461,8 @@ int main(int argc, char** argv) {
         if (!dspark_set) o.dspark = true;
         suffix_draft = 0;
     }
-    if (sampler_n > 0 && std::getenv("DS4_DSPARK_SAMPLE") == nullptr) {   // (drafts drawn from the drafter's q)
+    const bool dice_env_on = ds4_env("DS4_DICE") != nullptr && std::atoi(ds4_env("DS4_DICE")) != 0;
+    if (sampler_n > 0 && !dice_env_on && std::getenv("DS4_DSPARK_SAMPLE") == nullptr) {   // (drafts drawn from the drafter's q)
 #if defined(_WIN32)
         _putenv_s("DS4_DSPARK_SAMPLE", "1");
 #else

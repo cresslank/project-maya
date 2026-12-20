@@ -725,4 +725,13 @@ private:
 void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, int mi, unsigned seq, void* scratch,
                     cudaStream_t s, const ArAux& aux);
 
+/// (DS4_DICE=1) Lossless draw-informed candidate selection and Gumbel-max target verification (arXiv:2611.27891).
+/// Synchronizes counter-based Gumbel(0, 1) draws on (p.seed, p.counter + row, vocab_id) over maya-ds4's exact
+/// filter chain (logit_bias -> penalties -> top_k(<=64) -> top_p -> min_p).  Reduces identically to greedy argmax
+/// when p.greedy || p.temperature <= 0.0f.
+void dice_sample_draft(const float* logits, int n_tokens, int n_vocab, const maya::kernels::SamplerParams& p,
+                       float alpha, float sigma, int* out, float* r_hat_out, cudaStream_t s);
+void dice_sample_verify(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const maya::kernels::SamplerParams& p, int* out, cudaStream_t s);
+
 }  // namespace maya::ds4
