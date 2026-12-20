@@ -7277,6 +7277,8 @@ void dice_sample_draft(const float* logits, int n_tokens, int n_vocab, const may
         dice_sampler_kernel<true><<<(unsigned) n_tokens, 1024, 0, s>>>(logits, n_vocab, n_tokens, nullptr, 0, p, alpha,
                                                                        sigma, out, r_hat_out);
     }
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
+        std::fprintf(stderr, "ds4: dice_sample_draft launch failed: %s\n", cudaGetErrorString(err));
 }
 
 void dice_sample_verify(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -7291,6 +7293,8 @@ void dice_sample_verify(const float* logits, int n_tokens, int n_vocab, const in
         dice_sampler_kernel<false><<<(unsigned) n_tokens, 1024, shmem, s>>>(
             logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, 1.0f, 1.0f, out, nullptr);
     }
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
+        std::fprintf(stderr, "ds4: dice_sample_verify launch failed: %s\n", cudaGetErrorString(err));
 }
 
 }  // namespace maya::ds4
