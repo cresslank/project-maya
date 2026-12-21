@@ -11,6 +11,11 @@
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
+#if __has_include("../spec/dice_sampler.hpp")
+#include "../spec/dice_sampler.hpp"
+#else
+#include "dice_sampler.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -9749,6 +9754,388 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
             else pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, p1, p1, p0);
         }
     }
+}
+
+// -----------------------------------------------------------------------------
+// (DS4_DICE=1) Lossless DICE Gumbel-max draft & verify kernels (arXiv:2611.27891)
+// -----------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ int dice_hist_count(const int* __restrict__ h, int n, int v) {
+    int c = 0;
+    for (int i = 0; i < n; ++i)
+        if (h[i] == v) ++c;
+    return c;
+}
+
+__global__ void __launch_bounds__(1024) dice_greedy_kernel(const float* __restrict__ logits, int n_vocab,
+                                                           const int* __restrict__ history, int history_len,
+                                                           const maya::kernels::SamplerParams p, int* __restrict__ out,
+                                                           float* __restrict__ r_hat_out) {
+    const int t = (int) blockIdx.x;
+    const float* l = logits + (size_t) t * n_vocab;
+    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+    int hlen = 0;
+    if (hrow) {
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+        if (hlen < 0) hlen = 0;
+        hrow += history_len - hlen;
+    }
+    extern __shared__ unsigned int penal_bits[];
+    const int bits_words = (n_vocab + 31) / 32;
+    const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
+    if (use_bits) {
+        for (int w = (int) threadIdx.x; w < bits_words; w += (int) blockDim.x) penal_bits[w] = 0u;
+        __syncthreads();
+        for (int i = (int) threadIdx.x; i < hlen; i += (int) blockDim.x)
+            if (hrow[i] >= 0 && hrow[i] < n_vocab) atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+        __syncthreads();
+    }
+    auto hit_count = [&](int v) -> int {
+        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
+        return dice_hist_count(hrow, hlen, v);
+    };
+    float bv = __int_as_float(0xff800000);
+    int best = n_vocab;
+    for (int v = (int) threadIdx.x; v < n_vocab; v += (int) blockDim.x) {
+        const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+        const float s = maya::spec::dice_apply_penalties(raw, hit_count(v), p.penalty_repeat, p.penalty_freq,
+                                                         p.penalty_present);
+        if (s > bv) {
+            bv = s;
+            best = v;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        if (ov > bv || (ov == bv && oi < best)) {
+            bv = ov;
+            best = oi;
+        }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = best;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = (int) ((blockDim.x + 31) >> 5);
+        float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+        int wi = lane < nw ? si[lane] : n_vocab;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+            const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            out[t] = (wi < n_vocab) ? wi : 0;
+            if (r_hat_out != nullptr) r_hat_out[t] = 1.0f;
+        }
+    }
+}
+
+template <bool IS_DRAFT>
+__global__ void __launch_bounds__(1024) dice_sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
+                                                            const int* __restrict__ history, int history_len,
+                                                            const maya::kernels::SamplerParams p, float alpha,
+                                                            float sigma, int* __restrict__ out,
+                                                            float* __restrict__ r_hat_out) {
+    const int t = (int) blockIdx.x;
+    if (t >= n_tokens) return;
+    const float* l = logits + (size_t) t * n_vocab;
+
+    const int* hrow = (!IS_DRAFT && history != nullptr) ? history + (size_t) t * history_len : nullptr;
+    int hlen = 0;
+    if (hrow) {
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+        if (hlen < 0) hlen = 0;
+        hrow += history_len - hlen;
+    }
+
+    extern __shared__ unsigned int penal_bits[];
+    const int bits_words = (n_vocab + 31) / 32;
+    const bool use_bits = !IS_DRAFT && hrow != nullptr && hlen > 0 && bits_words > 0;
+    if (use_bits) {
+        for (int w = (int) threadIdx.x; w < bits_words; w += (int) blockDim.x) penal_bits[w] = 0u;
+        __syncthreads();
+        for (int i = (int) threadIdx.x; i < hlen; i += (int) blockDim.x)
+            if (hrow[i] >= 0 && hrow[i] < n_vocab) atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+        __syncthreads();
+    }
+    auto hit_count = [&](int v) -> int {
+        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
+        return dice_hist_count(hrow, hlen, v);
+    };
+
+    const int KMAX = 64;
+    int k = (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX;
+    if (k > n_vocab) k = n_vocab;
+
+    __shared__ int sel_ids[KMAX];
+    __shared__ float sel_logit[KMAX];
+    __shared__ unsigned int sh_prefix, sh_remaining, sh_ncand, sh_tie_base;
+    constexpr int kBins = 2048, kCap = 1024;
+    __shared__ unsigned int pool[kBins + 1024];
+    unsigned int* coarse = pool;
+    unsigned int* ccand_u = pool;
+    int* ccand_i = (int*) pool + kCap;
+    unsigned int* hist = pool;
+    unsigned int* cand_u = pool + 256;
+    int* cand_i = (int*) pool + 256 + KMAX;
+    unsigned int* scan = pool + kBins;
+    __shared__ int sh_bin;
+    __shared__ unsigned int sh_ncoarse;
+
+    auto ordered = [](float x) -> unsigned int {
+        unsigned int b = __float_as_uint(x);
+        if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
+        if (b == 0x80000000u) b = 0u;
+        return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    };
+    auto score = [&](int v) -> float {
+        if constexpr (IS_DRAFT) {
+            return l[v];
+        } else {
+            const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+            return maya::spec::dice_apply_penalties(raw, hit_count(v), p.penalty_repeat, p.penalty_freq,
+                                                    p.penalty_present);
+        }
+    };
+
+    for (int b = (int) threadIdx.x; b < kBins; b += (int) blockDim.x) coarse[b] = 0u;
+    if (threadIdx.x == 0) {
+        sh_bin = 0;
+        sh_tie_base = (unsigned int) n_vocab;
+        sh_ncoarse = 0u;
+    }
+    __syncthreads();
+    for (int v = (int) threadIdx.x; v < n_vocab; v += (int) blockDim.x) atomicAdd(&coarse[ordered(score(v)) >> 21], 1u);
+    __syncthreads();
+    {
+        const int nt = (int) blockDim.x, per = (kBins + nt - 1) / nt;
+        const int b_hi = kBins - 1 - (int) threadIdx.x * per;
+        unsigned int mine = 0u;
+        for (int j = 0; j < per && b_hi - j >= 0; ++j) mine += coarse[b_hi - j];
+        scan[threadIdx.x] = mine;
+        __syncthreads();
+        for (int off = 1; off < nt; off <<= 1) {
+            const unsigned int add = (int) threadIdx.x >= off ? scan[threadIdx.x - off] : 0u;
+            __syncthreads();
+            scan[threadIdx.x] += add;
+            __syncthreads();
+        }
+        unsigned int above = scan[threadIdx.x] - mine;
+        if (above < (unsigned int) k && above + mine >= (unsigned int) k) {
+            for (int j = 0; j < per && b_hi - j >= 0; ++j) {
+                above += coarse[b_hi - j];
+                if (above >= (unsigned int) k) {
+                    sh_bin = b_hi - j;
+                    sh_tie_base = above;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int bin = sh_bin;
+    const bool coarse_ok = sh_tie_base <= (unsigned int) kCap;
+    if (coarse_ok) {
+        for (int v = (int) threadIdx.x; v < n_vocab; v += (int) blockDim.x) {
+            const unsigned int u = ordered(score(v));
+            if ((int) (u >> 21) >= bin) {
+                const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                if (at < (unsigned int) kCap) {
+                    ccand_u[at] = u;
+                    ccand_i[at] = v;
+                }
+            }
+        }
+        __syncthreads();
+        const int nc = (int) min(sh_ncoarse, (unsigned int) kCap);
+        for (int i = (int) threadIdx.x; i < nc; i += (int) blockDim.x) {
+            const unsigned int ui = ccand_u[i];
+            const int ii = ccand_i[i];
+            int r = 0;
+            for (int j = 0; j < nc && r < k; ++j) {
+                const unsigned int uj = ccand_u[j];
+                r += uj > ui || (uj == ui && ccand_i[j] < ii);
+            }
+            if (r < k) {
+                sel_ids[r] = ii;
+                sel_logit[r] = score(ii);
+            }
+        }
+        __syncthreads();
+    } else {
+        if (threadIdx.x == 0) {
+            sh_prefix = 0u;
+            sh_remaining = (unsigned int) k;
+            sh_ncand = 0u;
+        }
+        unsigned int mask = 0u;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - 8 * pass;
+            for (int b = (int) threadIdx.x; b < 256; b += (int) blockDim.x) hist[b] = 0u;
+            __syncthreads();
+            const unsigned int prefix = sh_prefix;
+            for (int v = (int) threadIdx.x; v < n_vocab; v += (int) blockDim.x) {
+                const unsigned int u = ordered(score(v));
+                if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                unsigned int cum = 0u, rem = sh_remaining;
+                int d = 255;
+                for (; d > 0; --d) {
+                    if (cum + hist[d] >= rem) break;
+                    cum += hist[d];
+                }
+                sh_remaining = rem - cum;
+                sh_prefix = prefix | ((unsigned int) d << shift);
+            }
+            mask |= 255u << shift;
+            __syncthreads();
+        }
+        const unsigned int T = sh_prefix;
+        const unsigned int need = sh_remaining;
+        for (int v = (int) threadIdx.x; v < n_vocab; v += (int) blockDim.x) {
+            const unsigned int u = ordered(score(v));
+            if (u > T) {
+                const unsigned int at = atomicAdd(&sh_ncand, 1u);
+                if (at < (unsigned int) KMAX) {
+                    cand_u[at] = u;
+                    cand_i[at] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) sh_tie_base = sh_ncand;
+        {
+            const int nt = (int) blockDim.x;
+            const int chunk = (n_vocab + nt - 1) / nt;
+            const int lo = (int) threadIdx.x * chunk, hi = min(n_vocab, lo + chunk);
+            unsigned int mine = 0u;
+            for (int v = lo; v < hi; ++v) mine += ordered(score(v)) == T;
+            scan[threadIdx.x] = mine;
+            __syncthreads();
+            for (int off = 1; off < nt; off <<= 1) {
+                const unsigned int add = (int) threadIdx.x >= off ? scan[threadIdx.x - off] : 0u;
+                __syncthreads();
+                scan[threadIdx.x] += add;
+                __syncthreads();
+            }
+            unsigned int rank = scan[threadIdx.x] - mine;
+            for (int v = lo; v < hi && rank < need; ++v) {
+                if (ordered(score(v)) == T) {
+                    const unsigned int at = sh_tie_base + rank;
+                    if (at < (unsigned int) KMAX) {
+                        cand_u[at] = T;
+                        cand_i[at] = v;
+                    }
+                    ++rank;
+                }
+            }
+        }
+        __syncthreads();
+        if ((int) threadIdx.x < k) {
+            const unsigned int ui = cand_u[threadIdx.x];
+            const int ii = cand_i[threadIdx.x];
+            int r = 0;
+            for (int j = 0; j < k; ++j) {
+                const unsigned int uj = cand_u[j];
+                r += uj > ui || (uj == ui && cand_i[j] < ii);
+            }
+            sel_ids[r] = ii;
+            sel_logit[r] = score(ii);
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x != 0) return;
+
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f && isfinite(mx)) {
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
+        double cum = 0.0;
+        int cut = k;
+        for (int i = 0; i < k; ++i) {
+            cum += exp((double) sel_logit[i] - (double) mx) / sum;
+            if (cum >= (double) p.top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+        const int mk = p.min_keep < k ? p.min_keep : k;
+        if (cut < mk) cut = mk;
+        n_keep = cut;
+    }
+    if (p.min_p > 0.0f && isfinite(sel_logit[0])) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i) {
+            if (sel_logit[i] < thresh) {
+                n_keep = i > 0 ? i : 1;
+                break;
+            }
+        }
+    }
+
+    const uint64_t abs_pos = p.counter + (uint64_t) t;
+    if constexpr (IS_DRAFT) {
+        float r_hat = 0.0f;
+        out[t] = maya::spec::dice_select_draft_from_shortlist(sel_ids, sel_logit, n_keep, p.temperature, alpha, sigma,
+                                                              p.seed, abs_pos, r_hat_out != nullptr ? &r_hat : nullptr);
+        if (r_hat_out != nullptr) r_hat_out[t] = r_hat;
+    } else {
+        out[t] = maya::spec::dice_select_target_from_shortlist(sel_ids, sel_logit, n_keep, p.temperature, p.seed,
+                                                               abs_pos);
+    }
+}
+
+}  // namespace
+
+void dice_sample_draft(const float* logits, int n_tokens, int n_vocab, const maya::kernels::SamplerParams& p,
+                       float alpha, float sigma, int* out, float* r_hat_out, cudaStream_t s) {
+    if (n_tokens <= 0 || n_vocab <= 0) return;
+    if (p.greedy || p.temperature <= 0.0f) {
+        maya::kernels::SamplerParams gp = p;
+        gp.greedy = true;
+        gp.temperature = 0.0f;
+        gp.penalty_last_n = 0;
+        gp.logit_bias = nullptr;
+        dice_greedy_kernel<<<(unsigned) n_tokens, 1024, 0, s>>>(logits, n_vocab, nullptr, 0, gp, out, r_hat_out);
+    } else {
+        dice_sampler_kernel<true><<<(unsigned) n_tokens, 1024, 0, s>>>(logits, n_vocab, n_tokens, nullptr, 0, p, alpha,
+                                                                       sigma, out, r_hat_out);
+    }
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
+        std::fprintf(stderr, "ds4: dice_sample_draft launch failed: %s\n", cudaGetErrorString(err));
+}
+
+void dice_sample_verify(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const maya::kernels::SamplerParams& p, int* out, cudaStream_t s) {
+    if (n_tokens <= 0 || n_vocab <= 0) return;
+    const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
+    const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0u;
+    if (p.greedy || p.temperature <= 0.0f) {
+        dice_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, s>>>(logits, n_vocab, pen ? history : nullptr,
+                                                                    pen ? history_len : 0, p, out, nullptr);
+    } else {
+        dice_sampler_kernel<false><<<(unsigned) n_tokens, 1024, shmem, s>>>(
+            logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, 1.0f, 1.0f, out, nullptr);
+    }
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
+        std::fprintf(stderr, "ds4: dice_sample_verify launch failed: %s\n", cudaGetErrorString(err));
 }
 
 }  // namespace maya::ds4

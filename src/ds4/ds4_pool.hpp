@@ -35,9 +35,12 @@ inline void cpu_relax() {
 
 class Pool {
 public:
-    explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200) : spin_us_(spin_us) {
+    explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200, const std::vector<int>& tiers = {})
+        : spin_us_(spin_us) {
+        wtier_.resize((size_t) std::max(0, n), 0);
         for (int i = 0; i < n; ++i) {
-            th_.emplace_back([this] { loop(); });
+            if (!tiers.empty()) wtier_[(size_t) i] = tiers[(size_t) i % tiers.size()] != 0 ? 1 : 0;
+            th_.emplace_back([this, i] { loop(i); });
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
         }
     }
@@ -50,6 +53,15 @@ public:
         for (auto& t : th_) t.join();
     }
     int size() const { return (int) th_.size() + 1; }
+    void set_caller_tier(int tier) { caller_tier_ = tier != 0 ? 1 : 0; }
+    int caller_tier() const { return caller_tier_; }
+    int tier_size(int tier) const {
+        const int t = tier != 0 ? 1 : 0;
+        int n = (caller_tier_ == t) ? 1 : 0;
+        for (int wt : wtier_)
+            if (wt == t) ++n;
+        return n;
+    }
 
     /// One batch at a time: the pool has one batch's state (fn_, n_, done_), so a second thread's run() waits for the
     /// first's to end (#1421: two threads in run() at once mixed their batches - a worker called the other caller's fn,
@@ -72,7 +84,12 @@ public:
         if (n <= 0) return;
         const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
-        fn_ = &fn;
+        ticket0_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+        ticket1_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+        fn_.store(&fn, std::memory_order_relaxed);
+        fn0_.store(nullptr, std::memory_order_relaxed);
+        fn1_.store(nullptr, std::memory_order_relaxed);
+        tiered_.store(false, std::memory_order_relaxed);
         total_.store(n, std::memory_order_release);
         done_.store(0, std::memory_order_relaxed);
         ticket_.store(g << 32, std::memory_order_release);
@@ -94,6 +111,60 @@ public:
         n_ = 0;
     }
 
+    /// Dual-tier batch (DS4_CPU_CCD0_WARM): lane 0 runs fn0(0..n0-1) exclusively on tier-0 threads (CCD0 large L3),
+    /// lane 1 runs fn1(0..n1-1) on tier-1 threads (CCD1 smaller L3).  When spill_to_0 is true, tier-0 threads help
+    /// drain lane 1 only after exhausting lane 0.  Caller must ensure any non-empty lane has at least one matching
+    /// thread (or spill_to_0 for lane 1 when tier-0 threads exist).
+    void run_tiered(int n0, const std::function<void(int)>& fn0, int n1, const std::function<void(int)>& fn1,
+                    bool spill_to_0 = false) {
+        std::unique_lock<std::mutex> lk(call_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) {
+            if (!shared_said_.exchange(true))
+                std::fprintf(stderr, "ds4: two threads ran one CPU worker pool at once: the second waits for the first\n");
+            lk.lock();
+        }
+        start_tiered(n0, fn0, n1, fn1, spill_to_0);
+        help_tiered();
+        wait_tiered();
+    }
+    void start_tiered(int n0, const std::function<void(int)>& fn0, int n1, const std::function<void(int)>& fn1,
+                      bool spill_to_0 = false) {
+        n0_ = n0 > 0 ? n0 : 0;
+        n1_ = n1 > 0 ? n1 : 0;
+        if (n0_ == 0 && n1_ == 0) return;
+        const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
+        ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+        ticket0_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+        ticket1_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+        fn_.store(nullptr, std::memory_order_relaxed);
+        fn0_.store(n0_ > 0 ? &fn0 : nullptr, std::memory_order_relaxed);
+        fn1_.store(n1_ > 0 ? &fn1 : nullptr, std::memory_order_relaxed);
+        tiered_.store(true, std::memory_order_relaxed);
+        spill0_.store(spill_to_0, std::memory_order_relaxed);
+        total0_.store(n0_, std::memory_order_release);
+        total1_.store(n1_, std::memory_order_release);
+        done0_.store(0, std::memory_order_relaxed);
+        done1_.store(0, std::memory_order_relaxed);
+        ticket0_.store(g << 32, std::memory_order_release);
+        ticket1_.store(g << 32, std::memory_order_release);
+        gen_.store(g, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_.notify_all();
+        }
+    }
+    void help_tiered() {
+        if (n0_ > 0 || n1_ > 0) work_tiered(gen_.load(std::memory_order_acquire), caller_tier_);
+    }
+    void wait_tiered() {
+        if (n0_ <= 0 && n1_ <= 0) return;
+        while (done0_.load(std::memory_order_acquire) < n0_ || done1_.load(std::memory_order_acquire) < n1_)
+            cpu_relax();
+        n0_ = 0;
+        n1_ = 0;
+    }
+
 private:
     void work(uint64_t g) {
         int local_done = 0;
@@ -111,13 +182,38 @@ private:
             const int i0 = (int) (t & 0xffffffffu);
             if (i0 >= n) break;
             if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
-            if (fn == nullptr) fn = fn_;
+            if (fn == nullptr) fn = fn_.load(std::memory_order_relaxed);
+            if (fn == nullptr) break;
             (*fn)(i0);
             ++local_done;
         }
         if (local_done > 0) done_.fetch_add(local_done, std::memory_order_acq_rel);
     }
-    void loop() {
+    void work_tiered(uint64_t g, int tier) {
+        auto drain = [&](std::atomic<uint64_t>& tk, int n, const std::function<void(int)>* fn, std::atomic<int>& done) {
+            if (n <= 0 || fn == nullptr) return;
+            int local_done = 0;
+            for (;;) {
+                uint64_t t = tk.load(std::memory_order_acquire);
+                if ((t >> 32) != g) break;
+                const int i0 = (int) (t & 0xffffffffu);
+                if (i0 >= n) break;
+                if (!tk.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
+                (*fn)(i0);
+                ++local_done;
+            }
+            if (local_done > 0) done.fetch_add(local_done, std::memory_order_acq_rel);
+        };
+        if (tier == 0) {
+            drain(ticket0_, total0_.load(std::memory_order_acquire), fn0_.load(std::memory_order_relaxed), done0_);
+            if (spill0_.load(std::memory_order_relaxed))
+                drain(ticket1_, total1_.load(std::memory_order_acquire), fn1_.load(std::memory_order_relaxed), done1_);
+        } else {
+            drain(ticket1_, total1_.load(std::memory_order_acquire), fn1_.load(std::memory_order_relaxed), done1_);
+        }
+    }
+    void loop(int wi) {
+        const int tier = wi < (int) wtier_.size() ? wtier_[(size_t) wi] : 0;
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -137,18 +233,32 @@ private:
             }
             if (quit_.load()) return;
             seen = g;
-            work(g);
+            if (tiered_.load(std::memory_order_relaxed)) work_tiered(g, tier);
+            else work(g);
         }
     }
 
     std::vector<std::thread> th_;
+    std::vector<int> wtier_;   // immutable after construction: 0 = CCD0/fast tier, 1 = CCD1/streaming tier
+    int caller_tier_ = 0;
     int spin_us_;
     int n_ = 0;   // the current batch's size (the caller's side)
-    const std::function<void(int)>* fn_ = nullptr;
+    int n0_ = 0, n1_ = 0;
+    std::atomic<const std::function<void(int)>*> fn_{nullptr};
+    std::atomic<const std::function<void(int)>*> fn0_{nullptr};
+    std::atomic<const std::function<void(int)>*> fn1_{nullptr};
+    std::atomic<bool> tiered_{false};
+    std::atomic<bool> spill0_{false};
     alignas(64) std::atomic<uint64_t> ticket_{0};
+    alignas(64) std::atomic<uint64_t> ticket0_{0};
+    alignas(64) std::atomic<uint64_t> ticket1_{0};
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<int> total_{0};
+    alignas(64) std::atomic<int> total0_{0};
+    alignas(64) std::atomic<int> total1_{0};
     alignas(64) std::atomic<int> done_{0};
+    alignas(64) std::atomic<int> done0_{0};
+    alignas(64) std::atomic<int> done1_{0};
     std::atomic<int> sleeping_{0};
     std::atomic<bool> quit_{false};
     std::mutex mu_;

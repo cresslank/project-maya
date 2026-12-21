@@ -268,6 +268,8 @@ public:
     bool has_drafter() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax
     bool drafts_sampled() const;
+    /// True when DS4_DICE=1 draw-informed lossless Gumbel-max sampling is active
+    bool dice_enabled() const;
 
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).
@@ -360,9 +362,16 @@ public:
     /// conversation seqs[i] after its token ys[i] (the drafter's argmax), the blocks' rows through the DSpark blocks
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
     /// block's room in its context); else each drafts alone with draft().
+    /// Per-conversation sampling parameters for draft_multi() (used when DS4_DICE=1; ignored when off)
+    struct DraftSample {
+        float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+        int top_k = 0;
+        uint64_t seed = 0, counter = 0;
+    };
     bool can_draft_multi(const int* seqs, int n) const;
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
-                     std::vector<std::vector<float>>& conf, std::string& err);
+                     std::vector<std::vector<float>>& conf, std::string& err,
+                     const DraftSample* sample = nullptr);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 
@@ -380,6 +389,8 @@ public:
     /// besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (MAYA_DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    /// Hint semantic retention priorities (FreeToken, DS4_FREETOKEN_MARKS=1) for positions marked by the next prompt.
+    void set_mark_prios(const std::vector<std::pair<int64_t, uint8_t>>& prios);
     int marks_cap() const;
     size_t check_bytes() const;
     /// The positions restore() can go back to, latest first (a slot keeps them: it can be taken back at any of them).
