@@ -1608,6 +1608,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(ds4_dice_gpu_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
     add_test(NAME ds4_dice_gpu_test COMMAND ds4_dice_gpu_test)
     set_tests_properties(ds4_dice_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(NOT MAYA_USE_HIP)
+        add_executable(ds4_kv_vmm_test src/ds4/ds4_kv_vmm_test.cpp)
+        target_include_directories(ds4_kv_vmm_test PRIVATE ${_maya_gpu_include_directories} include src/ds4)
+        target_link_libraries(ds4_kv_vmm_test PRIVATE ${_maya_gpu_runtime_target})
+        add_test(NAME ds4_kv_vmm_test COMMAND ds4_kv_vmm_test)
+        set_tests_properties(ds4_kv_vmm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endif()
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter
     # blocks (needs a GPU, no model; built by name)
