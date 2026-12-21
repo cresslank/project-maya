@@ -408,3 +408,71 @@ With `bailey`'s mixed-DIMM non-ECC DDR5-4000 RAM fixed for stability and `--para
   "DS4_KV_ELASTIC_INIT": "65536"
 }
 ```
+
+---
+
+## 8. Phase 3 Wave 2B — Upstream `v1.2.34` Rebase, Native `sm_120a` Build, Proofs & Flag Sweep (`v1.2.34-kdesk.1`)
+
+Rebased our strictly-lossless `kdesk` port (`DS4_DICE=1`, `DS4_CPU_CCD0_WARM=5`, `DS4_FREETOKEN_MARKS=1`, `DS4_KV_ELASTIC=1`) onto upstream `project-maya` `v1.2.34` (`d092d005`), adding AVX-512 VBMI2 CPU-lane kernels (`K2=4/5/6/8`), HugeTLB CPU-lane expert backing, coalesced 1-GPU EXL3 swaps, F16 router default (`DS4_ROUTER_F16=1`), and native Blackwell `CUDA_ARCHITECTURES=120a-real` build support on `bailey`.
+
+Also added a 1-line defensive bounds guard in `early_borrow_ok` (`src/ds4/ds4_model.cu:30476`: `|| l.slot[(size_t) e] >= l.n_slots`) so elastic VMM slots above `l.n_slots` are never checked for missing RAM copies on early borrow restore.
+
+### 8.1 Verification Proofs (`bailey` native `sm_120a` build + `kdesk` unit tests)
+
+- **`kdesk` unit tests:** `6/6` DS4 `ctest` targets passed (`ds4_freetoken_test`, `ds4_cpu_ccd0_test`, `ds4_cpu_ccd0_test_avx2`, `ds4_dice_gpu_test`, `ds4_kv_vmm_test`, `dice_sampler_test`), `serve/test_ds4_freetoken.py` `4/4 OK`, `ds4_gguf_test --parity` `ALL OK (0 failed)`.
+- **`bailey` parity:** `ds4_gguf_test --parity` `ALL OK (0 failed)`.
+- **`--parallel 1` post-restore proof (`v1234_1d_rootcause.txt`):**
+  - `TestA` (`DS4_KV_ELASTIC=1`, `DS4_SKIP_HEAT=0`): **`64/64` exact tokens, `row0_max_abs=0.0`, `all_max_abs=0.0`, `mean_kl=0.0`, `max_kl=0.0`, `top1_pct=100.0%`, `nan_inf=0`**.
+  - `TestB` (`DS4_KV_ELASTIC=0`, `DS4_SKIP_HEAT=1`): `63/64`, `row0_max_abs=1.916`, `mean_kl=0.01581`, `top1=98.44%`. Confirms the initial `1d` drift (`1.65`) came from upstream `v1.2.34`'s default `DS4_SKIP_HEAT=1` re-sorting `host_list` by updated `prof` (FP32 addition order), not `DS4_KV_ELASTIC=1`.
+  - `TestC` (`1024-tok` frozen-cache KL `v1.2.34` vs live `v1.2.33-kdesk.5`): `window16` `mean=0.00421, med=1.24e-5, p99=0.0601, max=0.1852, top1=97.95%, nan=0`; `chunk8192` `mean=0.00436, med=1.14e-5, p99=0.0669, max=0.2015, top1=97.66%, nan=0`.
+- **`--parallel 4` elastic lifecycle proof (`1a`):** `64/64` exact tokens, **`758 MiB` free VRAM** (`+140 MiB` over `.5`), **`5,885/15,744`** VRAM experts, `43/43` HugeTLB (`130.7 GB`), grew `64K -> 196,608` (evicted 9 tail experts) and shrunk back to `65,536` (freed 56 chunks, restored 9), `131K` cold prefill `4,052 tok/s`.
+- **1024-tok frozen-cache KL for opt-in kernels (`1c`):** `chunk8192` `DS4_FUSED_MOE_ACC=1 DS4_PREROT_DOWN=1` vs base **`0.0` mean/max (`100.0%` top-1, `0` NaN/Inf)**; `chunk8192` `sm_120a` vs base **`0.0` mean/max (`100.0%` top-1)**; `window16` `sm_120a` vs base `mean=0.00107, p99=0.0142, max=0.0826, top1=99.51%, nan=0`.
+
+### 8.2 `bailey` Flag Sweep (`--parallel 4 --max-context 1048576 --reserve-mib 600`, `T=1.0, top_p=1.0`)
+
+All `v1.2.34` runs kept `5,887 / 15,744` VRAM experts, `736 MiB` free VRAM, `43/43` HugeTLB (`130.7 / 154.6 GB`), and `0` error lines.
+
+| Config | Solo `N=1` (`tok/s`) | `tau` / `dr` / `ver` (`ms`) | `miss%` (`N1/N4`) | Conc `N=4` agg (`tok/s`) | Prefill `8K / 32K / 128K` (`tok/s`) | Decision |
+|---|---:|---:|---:|---:|---:|---|
+| `v1.2.33-kdesk.5` (5s ref) | `90.85 +/- 3.84` | `2.768 / 2.35 / 24.24` | `6.34 / 7.10` | `114.05 +/- 10.87` | `2308 / 3111 / 3357` | Prior live |
+| `v1.2.34` base (5s, `.5` env) | `95.06 +/- 3.19` | `2.843 / 2.44 / 24.16` | `6.24 / 7.52` | `110.48 +/- 8.24` | `2538 / 3548 / 3884` | `N=4 -3.1%` (rc churn) |
+| `+ sm_120a` (2s) | `93.36 +/- 3.23` | `2.888 / 2.51 / 25.20` | `6.39 / 7.46` | `104.89 +/- 11.35` | `2577 / 3589 / 3936` | Defer (Wave 3A PDL/verify fix) |
+| `+ DS4_MTP_GRAPH=1` (2s) | `89.65 +/- 0.06` | `2.761 / 2.44 / 25.03` | `6.65 / 7.87` | `101.30 +/- 14.08` | — | Drop |
+| `+ DS4_SFX_EXT=1` (2s) | `88.19 +/- 1.95` | `2.676 / 2.42 / 25.04` | `6.38 / 7.88` | `104.86 +/- 9.14` | — | Drop |
+| `+ FUSED_MOE_ACC=1 PREROT_DOWN=1` (2s) | `90.43 +/- 1.91` | `2.845 / 2.48 / 25.48` | `6.71 / 7.18` | `110.31 +/- 7.61` | `2649 / 3721 / 4088` | **Keep** (`+4.4-5.3%` PF, `0.0` KL) |
+| `+ DS4_RECENT_PRESEED=0` (2s) | `91.70 +/- 0.28` | `2.794 / 2.47 / 24.69` | `6.43 / 7.60` | `106.04 +/- 9.56` | — | Drop (keep default `1`) |
+| `+ RC_INFLIGHT=1 FUSED PREROT` (5s) | `92.88 +/- 7.98` | `2.762 / 2.36 / 23.84` | `6.26 / 7.26` | `111.19 +/- 7.77` | `2660 / 3685 / 4052` | Helped `s202-505` (`96.33`) |
+| `+ RC_INFLIGHT=1 NEED=3 FUSED PREROT` (5s) | `96.66 +/- 5.23` | `2.862 / 2.32 / 24.11` | `6.62 / 7.39` | `116.17 +/- 11.63` | — | **Winner (run 1)** |
+| `+ ENGRAM_PREFETCH=1` (2s) | `96.11 +/- 11.10` | `3.030 / 2.45 / 26.34` | `7.13 / 8.11` | `106.02 +/- 14.15` | `2629 / 3746 / 4099` | Drop (`< +2%` PF bar) |
+| **`v1.2.34` final (`mode=full`, 5s)** | **`95.03 +/- 5.47`** | **`2.803 / 2.29 / 23.80`** | **`6.58 / 7.62`** | **`113.79 +/- 9.03`** | **`2655 / 3702 / 4060`** | **Ship (`v1.2.34-kdesk.1`)** |
+
+- **Root cause of `v1.2.34` base `N=4` regression (`110.48` vs `114.05`):** `v1.2.34` updated `rc_tick` (`src/ds4/ds4_model.cu:18975`) to preserve duplicate misses inside a single verify window and widen `rc_hist` (`tok_target = recent_win * 3`). Leaving `DS4_RECENT_INFLIGHT=0` (unbounded) and default `DS4_RECENT_NEED=2` flooded `bailey`'s single DDR5-4000 / PCIe Gen5 x8 controller with speculative recent-slot fills. Bounding fills with `DS4_RECENT_INFLIGHT=1` and requiring `DS4_RECENT_NEED=3` restored and improved `N=4` (`116.17` / `113.79` across two 5-seed runs, mean `114.98 tok/s`) while cutting solo `draft` and `verify` latencies to `2.29 ms` and `23.80 ms` (mean solo `95.85 tok/s`).
+- **`DS4_ROUTER_BF16=1` check:** Inspected live pack `tensors.txt`; all 40 trunk and 3 MTP `ffn.gate.weight` tensors are stored as `F16`, already kept in F16 by `v1.2.34`'s default `DS4_ROUTER_F16=1` (`DS4_ROUTER_BF16=1` is a no-op here).
+- **Cumulative gain vs original `v1.2.33-kdesk.2` (`75.00 / 92.20 / 2292-3131-3384`):** Solo `N=1` **`+26.7%`**, Conc `N=4` **`+23.4%`**, Prefill `8K / 32K / 128K` **`+15.8% / +18.2% / +20.0%`**, VRAM experts `5,593 -> 5,887` (`+294`), free VRAM `636 -> 736 MiB`.
+
+### 8.3 Production `bailey-server.config.json` Changes (`v1.2.34-kdesk.1`)
+
+```json
+{
+  "DS4_FUSED_MOE_ACC": "1",
+  "DS4_PREROT_DOWN": "1",
+  "DS4_RECENT_INFLIGHT": "1",
+  "DS4_RECENT_NEED": "3"
+}
+```
+
+*(Note: `DS4_RECENT_INFLIGHT` changed from `"0"` to `"1"`. All prior `.5` flags remain enabled.)*
+
+---
+
+## 9. Stage 3D Expert Geometry Diagnostic — Weight-Space Clustering Ruled Out
+
+Measured across layers `L02, L15, L16, L20, L35` of the official `DeepSeek-V4.1-Flash-1214` MXFP4 snapshot (`1589ebaad349c28fa53ee02584ff0b48c1728522`, exact OCP MXFP4 + block-32x32 FP8-E4M3 dequantization, `0` NaN/Inf, `432.87s` on `kdesk` RTX PRO 6000):
+
+- **Within-layer 384x384 Gram SVD:** Isotropic/full-rank across every tested matrix (`L15_w2` `EffRank=382.2/384`, `top32=0.102`, `shared_cos=0.0000`; `L15_w1` `381.9`; `L20_w2` `383.6`; `L02_w2` `383.9`; `L35_w2` `383.2`).
+- **Raw cosine similarity:** Routed `w2` mean `0.0000` everywhere (max `0.0013` `L15-L15`, `0.0019` `L15-L16`, `0.0024` `L15-L20`, `0.0013` `L02-L35`). Only `gate.weight` correlates (`L15-L15` mean `0.1309`, max `0.7055`).
+- **Exact Hungarian LSA neuron alignment (32 pairs):** Gaussian null control scores `neuron=0.0270, w2=0.0271, all=0.0270`. Real pairs score `L15-L15` `aln_w2=0.0289` (max `0.0382`), `L15-L16` `0.0279`, `L15-L20` `0.0276`, `L02-L35` `0.0267`, `L15-shared` `0.0290`, leaving **`99.92%` of residual energy orthogonal**.
+- **Cross-layer orthogonal Procrustes (`L15->L16`, `L15->L20`):** `w2` top-512 overlap `0.1021` (random `0.1000`) and `0.1777`; leak-free shared Procrustes keeps routed `w2` cos at `0.0000`. Projecting `L16` from `L15` `K=16` centroids yields `-0.01 dB`.
+- **Compression roofline (`L15_w2`):** Uniform block-32 asymmetric RTN achieves `7.81 dB` (`2.25 bpw`) and `15.27 dB` (`3.25 bpw`). Per-expert SVD reaches only `1.40 dB` (`r256`) and `2.77 dB` (`r512`). Raw K-means (`K=1..32`) yields `0.01..0.39 dB` (clusters collapse to `[1, 1, 369]` singletons), and neuron-aligned `K=16` medoids score `-2.88 dB` (identical to raw).
+
+**Conclusion:** Weight-space expert clustering, neuron-permutation alignment, and cross-layer offset/Procrustes translation are ruled out on `DeepSeek-V4.1-Flash-1214`.
