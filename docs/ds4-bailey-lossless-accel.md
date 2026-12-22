@@ -476,3 +476,78 @@ Measured across layers `L02, L15, L16, L20, L35` of the official `DeepSeek-V4.1-
 - **Compression roofline (`L15_w2`):** Uniform block-32 asymmetric RTN achieves `7.81 dB` (`2.25 bpw`) and `15.27 dB` (`3.25 bpw`). Per-expert SVD reaches only `1.40 dB` (`r256`) and `2.77 dB` (`r512`). Raw K-means (`K=1..32`) yields `0.01..0.39 dB` (clusters collapse to `[1, 1, 369]` singletons), and neuron-aligned `K=16` medoids score `-2.88 dB` (identical to raw).
 
 **Conclusion:** Weight-space expert clustering, neuron-permutation alignment, and cross-layer offset/Procrustes translation are ruled out on `DeepSeek-V4.1-Flash-1214`.
+
+---
+
+## 10. Wave 3A: PDL/SASS Coherency, `EXL3_GRID_CONST`, Phase Profiling & Opt-In Sweeps (`v1.2.34-kdesk.2`)
+
+### 10.1 Changes & Static SASS/PDL Audit (`kdesk`, `sm_120a`)
+
+Changes merged from `feat/ds4-wave3a` onto `v1.2.34-kdesk.1` (`01adb34c`):
+
+- **PDL coherency & graph-capture attribute preservation:**
+  - `src/ds4/ds4_pdl.cuh`: `graphs::hook<bool kPdl>` / `staged<bool kPdl>` preserves `cudaLaunchAttributeProgrammaticStreamSerialization = 1` via `cudaLaunchKernelExC` for `pdl_launch` during CUDA graph capture while keeping `raw_launch` non-PDL (`hook<false>`).
+  - `src/ds4/ds4_sm120a.cu` & `src/ds4/ds4_kernels.cu`: replaced mutable `__ldg` loads with plain coherent loads in `unpack_sel_fp4_sm120a_kernel`, `unpack32_fp4_sm120a`, `sparse_attn_fp4_mh2_sm120a_kernel`, `sparse_attn_fp4_1h_sm120a_kernel`, `hc_mix_value`, `hc_mix_fused_kernel`, `sparse_attn_kernel` fallback, and `sparse_attn_mma_kernel` prefetch; moved `pdl_trigger()` right before output / `part_buf` stores and `route_kernel` thread-0 output stores.
+- **`src/kernels/cuda/exl3.cu` (`sm_120a`):**
+  - Applied `EXL3_GRID_CONST` (`__grid_constant__` on CUDA >= 11.7) to `KBatch`/`KWin`/`GArgs` parameters of `mv_kernel`, `mv_kernel_v2`, `win_gu_kernel`, `win_gu_sk_kernel`, `win_gu_red_swiglu_kernel`, `win_down_kernel`, `win_combine_kernel`, `gemm_kernel`, and `gate_up_kernel`.
+  - Replaced double `__threadfence()` + `atomicAdd` in `mv_kernel` and `mv_kernel_v2` (CUDA `sm_70+`) with `__syncthreads()` + thread-0 `atom.acq_rel.gpu.global.add.u32` (emitted as `MEMBAR.SC.GPU` + `ATOMG.E.ADD.STRONG.GPU` on `sm_120`).
+  - Added warp-uniform dead 16-row tail skip (`if (mt * 16 >= nrows) break;`) in `tc::gemm_kernel` and `tc::gate_up_kernel`.
+  - Added opt-in `DS4_EXL3_PF2=1` (`kPf2` L1 prefetch of chunk `q + 2` in `block_gemv`, `win_gu_kernel`, `win_down_kernel`, default off).
+- **Opt-in flags & diagnostics (default off):**
+  - `DS4_ATTN_EXP2=1`: `exp2f` softmax with `kLog2e` folded into `scale` and `sink[h]` across `sparse_attn_kernel`, `sparse_attn_mh2_kernel`, `sparse_attn_mma_kernel`, and `ds4_sm120a.cu` (`mh2`, `1h`, `splitk_combine`).
+  - `DS4_DRAFT_AR_BYPASS=1`: per-width depth-1 acceptance EMA bypass before `draft_multi` in `src/ds4/ds4_main.cpp` (default `DS4_DRAFT_AR_MIN_ACC=0.45`, cooldown 4 + 1 probe).
+  - `src/spec/draft_policy.cpp`: bidirectional monotone non-decreasing clamping in `observe_cost` anchored on the newly updated `rows`.
+  - `src/ds4/ds4_phase_timer.hpp`: graph-safe (`kFill`-aware) `%globaltimer` per-phase profiler (`DS4_PHASE_TIMER=1`).
+  - `tools/ds4/pdl_sass_audit.py` + `tests/test_pdl_sass_audit.py` (5/5 OK).
+
+`pdl_sass_audit.py` diff across `exl3.cu.o`, `ds4_sm120a.cu.o`, and `ds4_kernels.cu.o` (`1,004 -> 1,037` kernels; `+33` from opt-in `kPf2`/`kExp2` instantiations):
+
+| Kernel family | Baseline (kernels / spilling / LDL / STL) | Wave 3A (kernels / spilling / LDL / STL) | Notes |
+|---|---:|---:|---|
+| `tc::gate_up_kernel` | `96 / 16 / 60 / 33` | `96 / 1 / 3 / 3` | Every `BM=48` kernel dropped from `2/2` or `5/2` to **`0/0`** spills via `EXL3_GRID_CONST` |
+| `tc::gemm_kernel` | `99 / 0 / 0 / 0` | `99 / 0 / 0 / 0` | Clean |
+| `win_gu_kernel` | `81 / 0 / 0 / 0` | `90 / 0 / 0 / 0` | Clean (including opt-in `kPf2=true`) |
+| `win_down_kernel` | `81 / 9 / 81 / 81` | `90 / 12 / 87 / 87` | `0` new spills on default `kPf2=false` (`9` kernels `81/81`); `3` opt-in `kPf2=true` `K2=4` kernels add `2/2` |
+| `mv_kernel` / `mv_kernel_v2` | `37/1 (5/1)` / `10/1 (5/1)` | `37/1 (5/1)` / `10/1 (5/1)` | `0` new spills; `cuobjdump` confirmed `MEMBAR.SC.GPU` + `ATOMG.E.ADD.STRONG.GPU` |
+| `sparse_attn_kernel` | `6 / 2` (`cst_ldg=357`) | `10 / 4` (`cst_ldg=51`) | Fallback mutable `__ldg` removed |
+| `sparse_attn_mh2_kernel` | `2 / 1` (`cst_ldg=114`) | `4 / 3` (`cst_ldg=40`) | Coherent loads |
+
+### 10.2 Unit, GPU & Deterministic 1,024-Token KL Proofs
+
+- **`kdesk` suite:** `draft_policy_test` PASS (18 checks incl. bidirectional monotonicity), `serve/test_ds4_freetoken.py` 4/4 OK, `tests/test_pdl_sass_audit.py` 5/5 OK, `ctest` 6/6 (`ds4_freetoken_test`, `ds4_cpu_ccd0_test`, `ds4_cpu_ccd0_test_avx2`, `ds4_dice_gpu_test`, `ds4_kv_vmm_test`, `dice_sampler_test`), `exl3_test` PASS, `DS4_EXL3_PF2=1 exl3_test` PASS, `ds4_gguf_test --parity` `ALL OK (0 failed)`, `DS4_ATTN_EXP2=1 ds4_gguf_test --parity` `ALL OK (0 failed)`.
+- **`bailey` parity:** `ds4_gguf_test-w3a --parity` `ALL OK (0 failed)`.
+- **Deterministic 1,024-token KL vs live `v1.2.34-kdesk.1` (`DS4_RECENT_INFLIGHT=0`, `DS4_FUSED_MOE_ACC=0`, `DS4_CPU_CCD0_WARM=0`, `DS4_CACHE_MARGIN=1e9`):**
+  - `window16`: `live2_vs_live1`, `w3a_core_vs_live1`, `w3a_exp2_vs_live1`, `w3a_pf2_vs_live1` all **`mean=0.0, max=0.0, max_abs=0.0, top1=100.0%, bit_exact_rows=1024/1024`**.
+  - `chunk8192`: `w3a_core_vs_live1` **`mean=0.0, max=0.0, max_abs=0.0, top1=100.0%, bit_exact_rows=1024/1024`**.
+  - Live-config floor (`DS4_RECENT_INFLIGHT=1`, `DS4_FUSED_MOE_ACC=1`, `DS4_CPU_CCD0_WARM=5`): `live2_vs_live1` gives `mean=0.00263, med=5.17e-6, p99=0.0374, top1=98.34%` (identical to Wave 3A arms' `0.00200-0.00263` live-config variance, caused by async promotion races).
+
+### 10.3 `bailey` `%globaltimer` Phase Breakdown (`DS4_PHASE_TIMER=1`)
+
+Measured across 40 trunk layers (`n=9` `T=1`, `n=35` `T=2..6`, includes per-step profiling sync overhead):
+
+| Bucket | `attn_idx` | `route` | `shared` | `gpu_moe` | `wait_comb` | `layers_tot` | `lm_head` | `draft` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `T=1` (`n=9`) | `5.346 ms` | `0.978 ms` | `1.092 ms` | `3.038 ms` | **`26.830 ms` (72.0%)** | `37.284 ms` | `0.364 ms` | `4.824 ms` |
+| `T=2..6` (`n=35`) | `5.923 ms` | `1.484 ms` | `1.134 ms` | **`77.805 ms` (89.9%)\*** | `0.205 ms` | `86.550 ms` | `0.372 ms` | `6.132 ms` |
+
+*(\*In the window path `T=2..6`, `gpu_moe` spans `x3::win_experts`, which includes `win_wait_kernel` waiting on the CPU lane plus `win_combine_kernel`.)*
+
+### 10.4 `bailey` A/B Sweep vs `v1.2.34-kdesk.1` (`--parallel 4`, `43/43` HugeTLB)
+
+All arms ran with the exact live `v1.2.34-kdesk.1` base environment flags:
+
+| Arm | Seeds | Solo `N=1` (`tok/s`) | `tau` | `N=1` `rounds/s` | Conc `N=4` (`tok/s`) | `N=4` `tau` | Prefill `8K / 32K / 128K` | Free VRAM / Slots | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `v1.2.34-kdesk.1` | 5 | `95.03 ± 5.47` (`s12=89.66`) | `2.803` | `33.90` | `113.79 ± 9.03` (`s12=105.84`) | `2.563` | `2,655 / 3,702 / 4,060` | `736 MiB / 5,887` | Prior live |
+| **`w3a_core` (defaults)** | 5 | `93.20 ± 4.97` (`s12=87.81`) | `2.792` | `33.38` | **`116.81 ± 11.45`** (`s12=106.72`) | `2.551` | **`2,676 / 3,762 / 4,132`** | `726 MiB / 5,886` | **SHIP (`v1.2.34-kdesk.2`)** |
+| `w3a_exp2` (`DS4_ATTN_EXP2=1`) | 2 (`s12`) | `88.44` (`+0.72%` vs `s12`) | `2.705` | `32.69` | `108.36` (`+1.54%` vs `s12`) | `2.552` | — | `754 MiB / 5,884` | Keep opt-in (below bar) |
+| `w3a_sm120a` (`DS4_ATTN_SM120A=1`) | 2 (`s12`) | `90.15` (`+2.66%` vs `s12`) | `2.778` | `32.45` | `103.90` (`-2.64%` vs `s12`) | `2.580` | — | `754 MiB / 5,884` | Drop (`N=4` regression) |
+| `w3a_draft_cost` (`DS4_DRAFT_COST=1`) | 2 (`s12`) | `87.24` (`-0.65%` vs `s12`) | `2.829` | `30.84` | `109.13` (`+2.26%` vs `s12`) | `2.727` | — | `754 MiB / 5,884` | Keep opt-in (solo flat/down) |
+| `w3a_draft_ar` (`DS4_DRAFT_AR_BYPASS=1`) | 2 (`s12`) | `89.92` (`+2.40%` vs `s12`) | `2.724` | `33.01` | `105.44` (`-1.20%` vs `s12`) | `2.566` | — | `754 MiB / 5,884` | Keep opt-in (`N=4` negative) |
+| `w3a_pf2` (`DS4_EXL3_PF2=1`) | 2 (`s12`) | `91.11` (`+3.76%` vs `s12`) | `2.768` | `32.92` | `108.71` (`+1.86%` vs `s12`) | `2.586` | — | `754 MiB / 5,884` | Re-tested 5s below |
+| `w3a_final_pf2` (`DS4_EXL3_PF2=1`) | 5 | `97.02 ± 8.88` | `2.943` | `32.97` | `113.25 ± 11.48` (`-3.05%` vs `w3a_core`) | `2.574` | `2,683 / 3,773 / 4,151` | `516 MiB / 5,903` | Keep opt-in (`tau` variance; `N=4` down) |
+
+**Decisions:**
+- **Shipped (`v1.2.34-kdesk.2`, `bailey-server.config.json` unchanged):** `w3a_core` — `1,024/1,024` bit-exact deterministic parity, `gate_up_kernel` `BM=48` spills eliminated (`16 -> 1` kernel), cold prefill `+0.8% / +1.6% / +1.8%` (`8K / 32K / 128K`), `N=4` `113.79 -> 116.81 tok/s` (`+2.65%`), `solo` `93.20 tok/s` (`-1.92%`, inside `sigma=5.0`), `43/43` HugeTLB, `726 MiB` free VRAM.
+- **Kept opt-in (off by default):** `DS4_EXL3_PF2=1` looked promising at 2 seeds, but at 5 seeds `N=4` regressed `-3.05%` vs `w3a_core` (`113.25` vs `116.81`) and `tau`-normalized throughput dropped on both solo (`32.97` vs `33.38 rounds/s`) and `N=4` (`44.00` vs `45.79 rounds/s`). `DS4_ATTN_EXP2`, `DS4_ATTN_SM120A`, `DS4_DRAFT_COST`, `DS4_DRAFT_AR_BYPASS`, and `DS4_PHASE_TIMER` also stay off by default.
+- **Key finding for Wave 3B:** `%globaltimer` confirms `route` is only `0.98-1.48 ms` and `lm_head` is `0.36-0.37 ms`; **`72%` (`T=1`) to `90%` (`T=2..6`) of wall time is the CPU-lane wait inside MoE**, confirming Wave 3B must focus on reducing CPU-lane miss volume/latency rather than GPU epilogue micro-tweaks.
