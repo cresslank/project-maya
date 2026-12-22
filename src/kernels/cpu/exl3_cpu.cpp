@@ -1497,9 +1497,9 @@ void exl3_cpu_set_w16(bool on) { g_w16.store(on, std::memory_order_relaxed); }
 
 bool exl3_cpu_w16() { return lane_tier() == kTierW16; }
 
-void exl3_cpu_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int c0, int c1,
-                              float* const* acc) {
-    const int tier = lane_tier();
+bool exl3_cpu_rows_acc_cols_on(int tier, const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1,
+                               int c0, int c1, float* const* acc) {
+    if (tier < 0 || tier > kTierW16 || ((tier_mask() >> tier) & 1) == 0 || n < 1) return false;
     const int t0 = c0 / 16, t1 = c1 / 16;
     for (int i0 = 0; i0 < n; i0 += kExl3CpuMaxN) {
         const int c = std::min(kExl3CpuMaxN, n - i0);
@@ -1512,6 +1512,12 @@ void exl3_cpu_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, 
                     for (int j = c0; j < c1; ++j) acc[i0 + i][j] = 0.0f;
         }
     }
+    return true;
+}
+
+void exl3_cpu_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int c0, int c1,
+                              float* const* acc) {
+    (void) exl3_cpu_rows_acc_cols_on(lane_tier(), m, xh, n, ks0, ks1, c0, c1, acc);
 }
 
 void exl3_cpu_rows_acc_n(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, float* const* acc) {
