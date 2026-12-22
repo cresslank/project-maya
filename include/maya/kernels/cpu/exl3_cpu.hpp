@@ -80,6 +80,10 @@ void exl3_cpu_band_gemm(const Exl3Part& m, const float* const* xh, int n, int c0
 /// lanes) - tests and benchmarks; false (nothing computed) where this CPU cannot run it.
 bool exl3_cpu_band_acc_on(int tier, const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                           float* const* acc);
+/// exl3_cpu_rows_acc_cols_n on a given tier (0..4 as exl3_cpu_band_acc_on) - tests and benchmarks;
+/// returns false (nothing computed) where this CPU cannot run `tier`.
+bool exl3_cpu_rows_acc_cols_on(int tier, const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1,
+                               int c0, int c1, float* const* acc);
 /// The AVX2 tier's codebook product and byte sum in 16-bit lanes, a tile row's two halves at once: two vpmullw, one
 /// vpmulhuw and two vpmaddubsw for 16 weights where the 32-bit path takes two vpmulld (two uops each), two vpmaddubsw
 /// and two vpmaddwd - fewer uops on port 0, which every vector integer multiply and shift shares on Haswell and
