@@ -363,7 +363,7 @@ unpack_sel_fp4_sm120a_kernel(const uint8_t* __restrict__ ckv, const int* __restr
     if (i >= n_sel) return;
     const int pos = sel[(size_t) t * sel_stride + i];
     const uint8_t* rr = ckv + (size_t) pos * kv_row_bytes(kKvFp4, 512);
-    const uint4 cw = __ldg(reinterpret_cast<const uint4*>(rr + part * 16));
+    const uint4 cw = *reinterpret_cast<const uint4*>(rr + part * 16);
     const uint16_t sc = *reinterpret_cast<const uint16_t*>(rr + 256 + part * 2);
     const __half2 sc_h2 = cvt_e4m3x2_to_f16x2(sc);
     const __half2 s0 = __low2half2(sc_h2);
@@ -391,8 +391,8 @@ unpack_sel_fp4_sm120a_kernel(const uint8_t* __restrict__ ckv, const int* __restr
 
 // Helper: decode 32 FP4 values (16B codes + 2B E4M3 scales) directly to 4 uint4s (32 BF16) using sm_120a hardware.
 __device__ __forceinline__ void unpack32_fp4_sm120a(const uint8_t* __restrict__ rr, int part, uint4* dst) {
-    const uint4 cw = __ldg(reinterpret_cast<const uint4*>(rr + part * 16));
-    const uint16_t sc = __ldg(reinterpret_cast<const uint16_t*>(rr + 256 + part * 2));
+    const uint4 cw = *reinterpret_cast<const uint4*>(rr + part * 16);
+    const uint16_t sc = *reinterpret_cast<const uint16_t*>(rr + 256 + part * 2);
     const __half2 sc_h2 = cvt_e4m3x2_to_f16x2(sc);
     const __half2 s0 = __low2half2(sc_h2);
     const __half2 s1 = __high2half2(sc_h2);
@@ -485,15 +485,22 @@ __device__ __forceinline__ void finish_in_reg_sm120a(float& r0, float& r1, const
 constexpr int kAttnStage = 16;
 constexpr int kSplitKStride = 516;   // 512 o floats + m_run + den + 2 pad
 
+constexpr float kLog2eSm120 = 1.4426950408889634f;
+
+template <bool kExp2>
+__device__ __forceinline__ float attn_exp_sm120a(float x) {
+    return kExp2 ? exp2f(x) : expf(x);
+}
+
 // Clean-room fused sm_120a 2-head shared-KV sparse decode attention directly over kKvFp4 (zero scr->rows traffic).
-template <bool kFin>
+template <bool kFin, bool kExp2 = false>
 __global__ void __launch_bounds__(kThreads, 2)
 sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* __restrict__ win,
                                   const uint8_t* __restrict__ ckv, const int* __restrict__ sel, int sel_stride,
                                   AttnRows ar, const float* __restrict__ sink, int heads, float scale,
                                   float* __restrict__ out, Finish fin) {
     pdl_wait();
-    pdl_trigger();
+    if constexpr (kExp2) scale *= kLog2eSm120;
     constexpr int d = 512;
     const int h0 = static_cast<int>(blockIdx.x) * 2;
     const int h1 = h0 + 1;
@@ -527,8 +534,8 @@ sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* _
     float qr0[16], qr1[16];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const float2 f0 = __ldg(reinterpret_cast<const float2*>(qb0 + k * 64 + lane * 2));
-        const float2 f1 = __ldg(reinterpret_cast<const float2*>(qb1 + k * 64 + lane * 2));
+        const float2 f0 = *reinterpret_cast<const float2*>(qb0 + k * 64 + lane * 2);
+        const float2 f1 = *reinterpret_cast<const float2*>(qb1 + k * 64 + lane * 2);
         qr0[k * 2 + 0] = f0.x; qr0[k * 2 + 1] = f0.y;
         qr1[k * 2 + 0] = f1.x; qr1[k * 2 + 1] = f1.y;
     }
@@ -551,12 +558,12 @@ sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* _
                 int widx = w0 + j;
                 if (ar.tree && widx >= ar.win) widx = ar.win + (int) ar.anc[t][widx - ar.win];
                 const uint4* src = reinterpret_cast<const uint4*>(win + (size_t) widx * d + part * 32);
-                dst[0] = __ldg(src + 0);
-                dst[1] = __ldg(src + 1);
-                dst[2] = __ldg(src + 2);
-                dst[3] = __ldg(src + 3);
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = src[3];
             } else {
-                const int pos = __ldg(sl + (j - n_win));
+                const int pos = sl[j - n_win];
                 unpack32_fp4_sm120a(ckv + (size_t) pos * crow, part, dst);
             }
         }
@@ -593,13 +600,13 @@ sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* _
             for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
             const float m_old = m_run_s[wp];
             const float m_new = fmaxf(m_old, m);
-            float p = (lane < nt) ? expf(sc[lane] - m_new) : 0.0f;
+            float p = (lane < nt) ? attn_exp_sm120a<kExp2>(sc[lane] - m_new) : 0.0f;
             if (lane < nt) sc[lane] = p;
             float s = p;
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
             if (lane == 0) {
-                const float cs = expf(m_old - m_new);
+                const float cs = attn_exp_sm120a<kExp2>(m_old - m_new);
                 tile_scale_s[wp] = cs;
                 den_s[wp] = den_s[wp] * cs + s;
                 m_run_s[wp] = m_new;
@@ -637,8 +644,10 @@ sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* _
         __syncthreads();
     }
 
-    const float inv0 = 1.0f / (den_s[0] + expf(sink[h0] - m_run_s[0]));
-    const float inv1 = 1.0f / (den_s[1] + expf(sink[h1] - m_run_s[1]));
+    const float sk0 = kExp2 ? sink[h0] * kLog2eSm120 : sink[h0];
+    const float sk1 = kExp2 ? sink[h1] * kLog2eSm120 : sink[h1];
+    const float inv0 = 1.0f / (den_s[0] + attn_exp_sm120a<kExp2>(sk0 - m_run_s[0]));
+    const float inv1 = 1.0f / (den_s[1] + attn_exp_sm120a<kExp2>(sk1 - m_run_s[1]));
     float r0a = o0a * inv0, r1a = o1a * inv0;
     float r0b = o0b * inv1, r1b = o1b * inv1;
     if constexpr (kFin) {
@@ -649,6 +658,7 @@ sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* _
         finish_in_reg_sm120a(r0a, r1a, fin, pos0);
         finish_in_reg_sm120a(r0b, r1b, fin, pos1);
     }
+    pdl_trigger();
     float* ov0 = out + ((size_t) t * heads + h0) * d;
     float* ov1 = out + ((size_t) t * heads + h1) * d;
     ov0[tid] = r0a; ov0[tid + 256] = r1a;
@@ -656,14 +666,14 @@ sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* _
 }
 
 // Clean-room fused sm_120a 1-head sparse decode attention with optional Split-KV (S > 1 writes partials to part_buf).
-template <bool kSplit, bool kFin>
+template <bool kSplit, bool kFin, bool kExp2 = false>
 __global__ void __launch_bounds__(kThreads, 2)
 sparse_attn_fp4_1h_sm120a_kernel(const float* __restrict__ q, const uint16_t* __restrict__ win,
                                  const uint8_t* __restrict__ ckv, const int* __restrict__ sel, int sel_stride,
                                  AttnRows ar, const float* __restrict__ sink, int heads, int splits, float scale,
                                  float* __restrict__ out, float* __restrict__ part_buf, Finish fin) {
     pdl_wait();
-    pdl_trigger();
+    if constexpr (kExp2) scale *= kLog2eSm120;
     constexpr int d = 512;
     const int h = static_cast<int>(blockIdx.x);
     const int t = kSplit ? 0 : static_cast<int>(blockIdx.y);
@@ -715,7 +725,7 @@ sparse_attn_fp4_1h_sm120a_kernel(const float* __restrict__ q, const uint16_t* __
     float qr[16];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const float2 fv = __ldg(reinterpret_cast<const float2*>(qb + k * 64 + lane * 2));
+        const float2 fv = *reinterpret_cast<const float2*>(qb + k * 64 + lane * 2);
         qr[k * 2 + 0] = fv.x;
         qr[k * 2 + 1] = fv.y;
     }
@@ -735,12 +745,12 @@ sparse_attn_fp4_1h_sm120a_kernel(const float* __restrict__ q, const uint16_t* __
                 int widx = w0 + j;
                 if (ar.tree && widx >= ar.win) widx = ar.win + (int) ar.anc[t][widx - ar.win];
                 const uint4* src = reinterpret_cast<const uint4*>(win + (size_t) widx * d + part * 32);
-                dst[0] = __ldg(src + 0);
-                dst[1] = __ldg(src + 1);
-                dst[2] = __ldg(src + 2);
-                dst[3] = __ldg(src + 3);
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = src[3];
             } else {
-                const int pos = __ldg(sl + (j - n_win));
+                const int pos = sl[j - n_win];
                 unpack32_fp4_sm120a(ckv + (size_t) pos * crow, part, dst);
             }
         }
@@ -766,13 +776,13 @@ sparse_attn_fp4_1h_sm120a_kernel(const float* __restrict__ q, const uint16_t* __
             for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
             const float m_old = m_run_s;
             const float m_new = fmaxf(m_old, m);
-            float p = (lane < nt) ? expf(sc[lane] - m_new) : 0.0f;
+            float p = (lane < nt) ? attn_exp_sm120a<kExp2>(sc[lane] - m_new) : 0.0f;
             if (lane < nt) sc[lane] = p;
             float s = p;
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
             if (lane == 0) {
-                const float cs = expf(m_old - m_new);
+                const float cs = attn_exp_sm120a<kExp2>(m_old - m_new);
                 tile_scale_s = cs;
                 den_s = den_s * cs + s;
                 m_run_s = m_new;
@@ -803,6 +813,7 @@ sparse_attn_fp4_1h_sm120a_kernel(const float* __restrict__ q, const uint16_t* __
     }
 
     if constexpr (kSplit) {
+        pdl_trigger();
         float* dst = part_buf + ((size_t) h * splits + sp) * kSplitKStride;
         dst[tid] = o0;
         dst[tid + 256] = o1;
@@ -811,25 +822,26 @@ sparse_attn_fp4_1h_sm120a_kernel(const float* __restrict__ q, const uint16_t* __
             dst[513] = den_s;
         }
     } else {
-        const float inv = 1.0f / (den_s + expf(sink[h] - m_run_s));
+        const float sk = kExp2 ? sink[h] * kLog2eSm120 : sink[h];
+        const float inv = 1.0f / (den_s + attn_exp_sm120a<kExp2>(sk - m_run_s));
         float r0 = o0 * inv, r1 = o1 * inv;
         if constexpr (kFin) {
             const long long v = static_cast<long long>(t) * heads + h;
             const int pos = fin.rd > 0 ? fin.pos + static_cast<int>(v / fin.vpp) * fin.pos_step : 0;
             finish_in_reg_sm120a(r0, r1, fin, pos);
         }
+        pdl_trigger();
         float* ov = out + ((size_t) t * heads + h) * d;
         ov[tid] = r0;
         ov[tid + 256] = r1;
     }
 }
 
-template <bool kFin>
+template <bool kFin, bool kExp2 = false>
 __global__ void __launch_bounds__(kThreads)
 sparse_attn_splitk_combine_sm120a_kernel(const float* __restrict__ part_buf, const float* __restrict__ sink,
                                          int heads, int splits, float* __restrict__ out, Finish fin) {
     pdl_wait();
-    pdl_trigger();
     const int h = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     float m_all = -1e30f;
@@ -840,11 +852,12 @@ sparse_attn_splitk_combine_sm120a_kernel(const float* __restrict__ part_buf, con
         ds[sp] = p[513];
         if (ds[sp] > 0.0f) m_all = fmaxf(m_all, ms[sp]);
     }
-    float den_all = expf(sink[h] - m_all);
+    const float sk = kExp2 ? sink[h] * kLog2eSm120 : sink[h];
+    float den_all = attn_exp_sm120a<kExp2>(sk - m_all);
     float o0 = 0.0f, o1 = 0.0f;
     for (int sp = 0; sp < splits; ++sp) {
         if (ds[sp] <= 0.0f) continue;
-        const float w = expf(ms[sp] - m_all);
+        const float w = attn_exp_sm120a<kExp2>(ms[sp] - m_all);
         den_all += ds[sp] * w;
         const float* p = part_buf + ((size_t) h * splits + sp) * kSplitKStride;
         o0 = fmaf(p[tid], w, o0);
@@ -856,6 +869,7 @@ sparse_attn_splitk_combine_sm120a_kernel(const float* __restrict__ part_buf, con
         const int pos = fin.rd > 0 ? fin.pos + (h / fin.vpp) * fin.pos_step : 0;
         finish_in_reg_sm120a(r0, r1, fin, pos);
     }
+    pdl_trigger();
     float* ov = out + (size_t) h * 512;
     ov[tid] = r0;
     ov[tid + 256] = r1;
@@ -963,6 +977,10 @@ bool sparse_attn_fp4(const float* q, const uint16_t* win, const uint8_t* ckv, co
                          fin->q8 == nullptr && (fin->quant == 0 || fin->quant == 1) && fin->rd >= 0 && fin->vpp >= 1;
     const Finish fval = can_fin ? *fin : Finish();
 
+    static const bool exp2_on = [] {
+        const char* e = std::getenv("DS4_ATTN_EXP2");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
     if (T >= 2 && (heads & 1) == 0 && (heads / 2) * T >= 24) {
         int max_nsel = 0;
         if (ar.gen == 0) {
@@ -976,11 +994,19 @@ bool sparse_attn_fp4(const float* q, const uint16_t* win, const uint8_t* ckv, co
         if (max_nsel > 128) return false;
         if (fin_done != nullptr) *fin_done = can_fin;
         if (can_fin) {
-            pdl_launch(sparse_attn_fp4_mh2_sm120a_kernel<true>, dim3(heads / 2, T), kThreads, 0, s,
-                       q, win, ckv, sel, sel_stride, ar, sink, heads, scale, out, fval);
+            if (exp2_on)
+                pdl_launch(sparse_attn_fp4_mh2_sm120a_kernel<true, true>, dim3(heads / 2, T), kThreads, 0, s,
+                           q, win, ckv, sel, sel_stride, ar, sink, heads, scale, out, fval);
+            else
+                pdl_launch(sparse_attn_fp4_mh2_sm120a_kernel<true, false>, dim3(heads / 2, T), kThreads, 0, s,
+                           q, win, ckv, sel, sel_stride, ar, sink, heads, scale, out, fval);
         } else {
-            pdl_launch(sparse_attn_fp4_mh2_sm120a_kernel<false>, dim3(heads / 2, T), kThreads, 0, s,
-                       q, win, ckv, sel, sel_stride, ar, sink, heads, scale, out, fval);
+            if (exp2_on)
+                pdl_launch(sparse_attn_fp4_mh2_sm120a_kernel<false, true>, dim3(heads / 2, T), kThreads, 0, s,
+                           q, win, ckv, sel, sel_stride, ar, sink, heads, scale, out, fval);
+            else
+                pdl_launch(sparse_attn_fp4_mh2_sm120a_kernel<false, false>, dim3(heads / 2, T), kThreads, 0, s,
+                           q, win, ckv, sel, sel_stride, ar, sink, heads, scale, out, fval);
         }
         return true;
     }
@@ -1002,14 +1028,24 @@ bool sparse_attn_fp4(const float* q, const uint16_t* win, const uint8_t* ckv, co
         if (splits > 1 && need_bytes <= scr_bytes) {
             float* part_buf = reinterpret_cast<float*>(scr->rows);
             if (fin_done != nullptr) *fin_done = can_fin;
-            pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<true, false>, dim3(heads, splits), kThreads, 0, s,
-                       q, win, ckv, sel, sel_stride, ar, sink, heads, splits, scale, out, part_buf, Finish());
-            if (can_fin) {
-                pdl_launch(sparse_attn_splitk_combine_sm120a_kernel<true>, dim3(heads), kThreads, 0, s,
-                           part_buf, sink, heads, splits, out, fval);
+            if (exp2_on) {
+                pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<true, false, true>, dim3(heads, splits), kThreads, 0, s,
+                           q, win, ckv, sel, sel_stride, ar, sink, heads, splits, scale, out, part_buf, Finish());
+                if (can_fin)
+                    pdl_launch(sparse_attn_splitk_combine_sm120a_kernel<true, true>, dim3(heads), kThreads, 0, s,
+                               part_buf, sink, heads, splits, out, fval);
+                else
+                    pdl_launch(sparse_attn_splitk_combine_sm120a_kernel<false, true>, dim3(heads), kThreads, 0, s,
+                               part_buf, sink, heads, splits, out, fval);
             } else {
-                pdl_launch(sparse_attn_splitk_combine_sm120a_kernel<false>, dim3(heads), kThreads, 0, s,
-                           part_buf, sink, heads, splits, out, fval);
+                pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<true, false, false>, dim3(heads, splits), kThreads, 0, s,
+                           q, win, ckv, sel, sel_stride, ar, sink, heads, splits, scale, out, part_buf, Finish());
+                if (can_fin)
+                    pdl_launch(sparse_attn_splitk_combine_sm120a_kernel<true, false>, dim3(heads), kThreads, 0, s,
+                               part_buf, sink, heads, splits, out, fval);
+                else
+                    pdl_launch(sparse_attn_splitk_combine_sm120a_kernel<false, false>, dim3(heads), kThreads, 0, s,
+                               part_buf, sink, heads, splits, out, fval);
             }
             return true;
         }
@@ -1017,11 +1053,19 @@ bool sparse_attn_fp4(const float* q, const uint16_t* win, const uint8_t* ckv, co
 
     if (fin_done != nullptr) *fin_done = can_fin;
     if (can_fin) {
-        pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<false, true>, dim3(heads, T), kThreads, 0, s,
-                   q, win, ckv, sel, sel_stride, ar, sink, heads, 1, scale, out, nullptr, fval);
+        if (exp2_on)
+            pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<false, true, true>, dim3(heads, T), kThreads, 0, s,
+                       q, win, ckv, sel, sel_stride, ar, sink, heads, 1, scale, out, nullptr, fval);
+        else
+            pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<false, true, false>, dim3(heads, T), kThreads, 0, s,
+                       q, win, ckv, sel, sel_stride, ar, sink, heads, 1, scale, out, nullptr, fval);
     } else {
-        pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<false, false>, dim3(heads, T), kThreads, 0, s,
-                   q, win, ckv, sel, sel_stride, ar, sink, heads, 1, scale, out, nullptr, fval);
+        if (exp2_on)
+            pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<false, false, true>, dim3(heads, T), kThreads, 0, s,
+                       q, win, ckv, sel, sel_stride, ar, sink, heads, 1, scale, out, nullptr, fval);
+        else
+            pdl_launch(sparse_attn_fp4_1h_sm120a_kernel<false, false, false>, dim3(heads, T), kThreads, 0, s,
+                       q, win, ckv, sel, sel_stride, ar, sink, heads, 1, scale, out, nullptr, fval);
     }
     return true;
 }

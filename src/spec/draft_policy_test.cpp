@@ -83,6 +83,23 @@ int main() {
         check(short_after == short_before && long_cost > short_before + 30.0,
               "set_context before observe_cost keeps >=64K costs out of <8K band");
     }
+    {
+        DraftPolicy p(16);
+        p.set_context(512);
+        p.observe_cost(8, 50.0);
+        p.observe_cost(4, 30.0);
+        p.observe_cost(6, 20.0);   // out-of-order lower sample for larger window
+        check(p.cost_ms(4) <= p.cost_ms(6) && p.cost_ms(6) <= p.cost_ms(8),
+              "observe_cost enforces monotone non-decreasing costs");
+    }
+    {
+        DraftPolicy p(16);
+        p.set_context(512);
+        p.observe_cost(4, 50.0);
+        p.observe_cost(8, 35.0);
+        check(p.cost_ms(4) <= 35.0 && p.cost_ms(8) == 35.0,
+              "observe_cost clamps slower smaller window down rather than inflating larger");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
