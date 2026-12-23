@@ -2078,6 +2078,13 @@ struct Model::Impl {
     // expert this GPU holds in VRAM; the weights stay the router's.  prior_now is route_prior while step(), verify(),
     // step_runs() or the drafter run, 0 otherwise - a prompt's windows (feed_windows) and its chunks route as before
     float route_prior = 0.0f;
+    // DS4_ROUTER_EPS_TIE (CHANGES THE ANSWERS; 0 / <= 0 = off): opt-in approximate router tie-break that prefers a
+    // VRAM-resident expert (vram[i] != 0) when its selection score (sqrt(softplus(logit)) + bias) is within eps of a
+    // non-resident expert selected in top-k.  Adding eps to resident selection scores is exact-equivalent to optimal
+    // greedy top-k swap (displacing the lowest-scoring non-resident pick with the highest-scoring resident non-pick)
+    // while keeping native sc renormalization.  Unlike DS4_ROUTE_PRIOR, this also applies during windowed eval
+    // (feed_windows, T <= async_max_t) so frozen-cache KL checks exercise it directly.
+    float router_eps_tie = 0.0f;
     float prior_now = 0.0f;
     struct PriorScope {   // prior_now = v for a scope, then back
         float& at;
@@ -2087,7 +2094,10 @@ struct Model::Impl {
     };
     // the prior a layer's routing takes now: none where every expert is in VRAM (the same bonus for all would only
     // round the scores differently)
-    float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
+    float prior_for(const Layer& l) const {
+        const float p = router_eps_tie > 0.0f ? router_eps_tie : prior_now;
+        return p > 0.0f && l.n_vram < l.n_exp ? p : 0.0f;
+    }
     // verify windows run: for the DSpark drafter's drafts, or for prompt lookup's (Options::lookup) without it
     bool spec_bufs() const { return g.n_mtp > 0 || o.lookup; }
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps (each block device's seeding
@@ -6208,6 +6218,25 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: DS4_ROUTE_PRIOR=%g: decode, verify windows and the drafter pick an expert held "
                                      "in VRAM with %g more on its routing score, weights unchanged (changes the "
                                      "answers; prompts route as before)\n", route_prior, route_prior);
+        }
+        if (const char* v = ds4_env("DS4_ROUTER_EPS_TIE")) {
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(f)) {
+                err = std::string("DS4_ROUTER_EPS_TIE=") + v + ": a finite number (<= 0 = off)";
+                return false;
+            }
+            if (f > 0.0f) {
+                if (route_prior > 0.0f) {
+                    err = "DS4_ROUTER_EPS_TIE and DS4_ROUTE_PRIOR cannot both be > 0";
+                    return false;
+                }
+                router_eps_tie = f;
+                std::fprintf(stderr, "ds4: DS4_ROUTER_EPS_TIE=%g: async routing (decode, verify, drafter, windowed "
+                                     "eval) prefers VRAM-resident experts within %g on sqrt(softplus(logit))+bias, "
+                                     "weights renormalized over selected sc (changes the answers)\n",
+                             router_eps_tie, router_eps_tie);
+            }
         }
         if (helper_id >= 0 && !helper_open(err)) return false;
         if (helper_shared) {
@@ -25725,7 +25754,7 @@ struct Model::Impl {
             return e != nullptr && std::atoi(e) != 0;
         }();
         if (mtp_graph_on && !mtp_graph_failed && p0 >= g.win && dump_d == nullptr && !prof_window && !graphs_on &&
-            (d.abl_r == nullptr || abl_on.empty()) && prior_now == 0.0f) {
+            (d.abl_r == nullptr || abl_on.empty()) && prior_now == 0.0f && router_eps_tie == 0.0f) {
             bool all_hf = true;
             for (int i = 0; i < g.n_mtp; ++i) {
                 const Layer& ml = L[(size_t) (g.nl + i)];
