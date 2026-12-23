@@ -63,6 +63,14 @@ void exl3_cpu_rows_vbmi2_k6(const Exl3Part& m, const float* const* xh, int n, in
                             float* const* acc);
 void exl3_cpu_rows_vbmi2_k8(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
                             float* const* acc);
+void exl3_cpu_rows_vbmi2_int8_k4(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                                 float* const* acc, bool use_vbmi);
+void exl3_cpu_rows_vbmi2_int8_k5(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                                 float* const* acc, bool use_vbmi);
+void exl3_cpu_rows_vbmi2_int8_k6(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                                 float* const* acc, bool use_vbmi);
+void exl3_cpu_rows_vbmi2_int8_k8(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                                 float* const* acc, bool use_vbmi);
 }  // namespace detail
 #endif
 namespace {
@@ -1158,6 +1166,18 @@ bool cpu_avx512_vbmi2() {
 #endif
     return ((r[2] >> 6) & 1u) != 0;
 }
+// AVX-512 VBMI (CPUID leaf 7 subleaf 0, ECX bit 1: vpermt2b byte gather)
+bool cpu_avx512_vbmi() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, 7, 0);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+    __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
+#endif
+    return ((r[2] >> 1) & 1u) != 0;
+}
 std::atomic<int> g_vbmi2_k8{-1};
 int vbmi2_k8_env() {
     const char* v = std::getenv("MAYA_EXL3_NO_VBMI2");
@@ -1216,6 +1236,42 @@ int detect_tier() {
     const char* f = std::getenv("MAYA_FORCE_AVX2");
     if ((t & 4) && !(f != nullptr && f[0] == '1')) return (t & 8) ? 3 : 2;
     return (t & 2) ? 1 : 0;
+}
+
+std::atomic<int> g_int8{-1};
+int int8_env() {
+    const char* v = std::getenv("DS4_CPU_EXL3_INT8");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("MAYA_EXL3_INT8");
+    if (v == nullptr || v[0] != '1') return 0;
+#if defined(EXL3_X86)
+    const bool ok = (detect_tier() == 3) && cpu_avx512_vbmi2();
+    if (ok) {
+        std::fprintf(stderr,
+                     "EXL3 CPU lane: DS4_CPU_EXL3_INT8=1, fused int8 VPDPBUSD active "
+                     "(wide-row F32 fallback, vbmi_k5=%d)\n",
+                     cpu_avx512_vbmi() ? 1 : 0);
+        return 1;
+    }
+#endif
+    std::fprintf(stderr,
+                 "EXL3 CPU lane: DS4_CPU_EXL3_INT8=1 has no effect here (requires AVX-512 VNNI + VBMI2)\n");
+    return 0;
+}
+bool use_int8() {
+#if defined(EXL3_X86)
+    static const bool has_hw = cpu_avx512_vbmi2();
+    if (!has_hw) return false;
+#else
+    return false;
+#endif
+    int v = g_int8.load(std::memory_order_relaxed);
+    if (v < 0) {
+        static const int env = int8_env();
+        int unread = -1;
+        g_int8.compare_exchange_strong(unread, env, std::memory_order_relaxed);
+        v = g_int8.load(std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 bool avx2_shuf();   // MAYA_EXL3_AVX2_SHUF (below)
@@ -1305,17 +1361,34 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
                float* const* acc) {
 #if defined(EXL3_X86)
     if (tier == 3) {
+        static const bool has_vbmi = cpu_avx512_vbmi();
         if constexpr (K2 == 4) {
-            if (use_vbmi2_k8()) { detail::exl3_cpu_rows_vbmi2_k4(m, xh, n, ks0, ks1, t0, t1, acc); return; }
+            if (use_vbmi2_k8()) {
+                if (use_int8()) { detail::exl3_cpu_rows_vbmi2_int8_k4(m, xh, n, ks0, ks1, t0, t1, acc, has_vbmi); return; }
+                detail::exl3_cpu_rows_vbmi2_k4(m, xh, n, ks0, ks1, t0, t1, acc);
+                return;
+            }
         }
         if constexpr (K2 == 5) {
-            if (use_vbmi2_k8()) { detail::exl3_cpu_rows_vbmi2_k5(m, xh, n, ks0, ks1, t0, t1, acc); return; }
+            if (use_vbmi2_k8()) {
+                if (use_int8()) { detail::exl3_cpu_rows_vbmi2_int8_k5(m, xh, n, ks0, ks1, t0, t1, acc, has_vbmi); return; }
+                detail::exl3_cpu_rows_vbmi2_k5(m, xh, n, ks0, ks1, t0, t1, acc);
+                return;
+            }
         }
         if constexpr (K2 == 6) {
-            if (use_vbmi2_k8()) { detail::exl3_cpu_rows_vbmi2_k6(m, xh, n, ks0, ks1, t0, t1, acc); return; }
+            if (use_vbmi2_k8()) {
+                if (use_int8()) { detail::exl3_cpu_rows_vbmi2_int8_k6(m, xh, n, ks0, ks1, t0, t1, acc, has_vbmi); return; }
+                detail::exl3_cpu_rows_vbmi2_k6(m, xh, n, ks0, ks1, t0, t1, acc);
+                return;
+            }
         }
         if constexpr (K2 == 8) {
-            if (use_vbmi2_k8()) { detail::exl3_cpu_rows_vbmi2_k8(m, xh, n, ks0, ks1, t0, t1, acc); return; }
+            if (use_vbmi2_k8()) {
+                if (use_int8()) { detail::exl3_cpu_rows_vbmi2_int8_k8(m, xh, n, ks0, ks1, t0, t1, acc, has_vbmi); return; }
+                detail::exl3_cpu_rows_vbmi2_k8(m, xh, n, ks0, ks1, t0, t1, acc);
+                return;
+            }
         }
         switch (n) {
             case 1: vnni::rows_avx512_n<K2, 1>(m, xh, ks0, ks1, t0, t1, acc); return;
@@ -1453,6 +1526,12 @@ bool exl3_cpu_has_vbmi2() { return cpu_avx512_vbmi2(); }
 bool exl3_cpu_vbmi2_k8() { return use_vbmi2_k8(); }
 
 void exl3_cpu_set_vbmi2_k8(bool on) { g_vbmi2_k8.store(on ? 1 : 0, std::memory_order_relaxed); }
+
+bool exl3_cpu_has_vbmi() { return cpu_avx512_vbmi(); }
+
+bool exl3_cpu_int8() { return use_int8(); }
+
+void exl3_cpu_set_int8(bool on) { g_int8.store(on ? 1 : 0, std::memory_order_relaxed); }
 
 bool exl3_cpu_vector() { return exl3_cpu_tier() > 0; }
 
