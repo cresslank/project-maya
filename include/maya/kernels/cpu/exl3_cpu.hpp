@@ -45,6 +45,13 @@ void exl3_cpu_set_avx2_shuf(bool on);
 bool exl3_cpu_has_vbmi2();
 bool exl3_cpu_vbmi2_k8();
 void exl3_cpu_set_vbmi2_k8(bool on);
+/// Opt-in fused int8 activation VPDPBUSD EXL3 CPU rows kernel (DS4_CPU_EXL3_INT8=1 or MAYA_EXL3_INT8=1; off by
+/// default).  Bounded-KL (~0.0035 mean KL on DS4.1), zero weight repack, automatic F32 fallback on wide/outlier
+/// chunks (>1/16 nonzero inputs rounding to 0), exact affine bias correction preserving split-K / split-col callers.
+/// Requires AVX-512 VNNI + VBMI2 (uses AVX-512 VBMI VPERMT2B byte-gather for K2=5 when available).
+bool exl3_cpu_has_vbmi();
+bool exl3_cpu_int8();
+void exl3_cpu_set_int8(bool on);
 /// xh = H(x * suh) (k values, k % 128 == 0); returns the sum of xh.
 float exl3_cpu_prepare(const Exl3Part& m, const float* x, float* xh);
 /// One 128-value block of that: xh[i] = H(x * suh)[i] for i < 128 (suh: the block's 128 scales); returns its sum.

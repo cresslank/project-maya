@@ -166,5 +166,8 @@ void exl3_cpu_band_out(const Exl3Part&, const float*, float, int, float*) { unsu
 bool exl3_cpu_has_vbmi2() { return false; }
 bool exl3_cpu_vbmi2_k8() { return false; }
 void exl3_cpu_set_vbmi2_k8(bool) {}
+bool exl3_cpu_has_vbmi() { return false; }
+bool exl3_cpu_int8() { return false; }
+void exl3_cpu_set_int8(bool) {}
 
 }  // namespace maya::kernels::cpu
