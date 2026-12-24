@@ -440,6 +440,25 @@ static void test_edges() {
     expect(place::recent_fit_of("1") == 1 && place::recent_fit_of("2") == 2, "switch: 1, 2");
     expect(place::recent_fit_of("3") == 2 && place::recent_fit_of("-1") == 0 && place::recent_fit_of("x") == 0,
            "switch: past 2 = 2, below 0 or not a number = off");
+    // fit 2 + EXL3 lend invariant & cost_exp weighting: identical profiles with mixed K3.0/K2.5 units
+    std::vector<uint32_t> mix_p(2 * 64, 0u);
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 64; ++e) mix_p[(size_t) (l * 64 + e)] = (uint32_t) (1000 / (e + 1));
+    std::vector<place::QLayer> mq = {
+        {0, 64, 13315584.0, place::shares(mix_p.data(), 64)},
+        {1, 64, 11103744.0, place::shares(mix_p.data() + 64, 64)},
+    };
+    const double mbudget = 60.0 * 12209664.0;
+    std::vector<int> sm0, sm1;
+    expect(place::queue(mq, mbudget, 16, 2, sm0, 0.0), "mix: fit 2 cost_exp=0 places");
+    expect(place::queue(mq, mbudget, 16, 2, sm1, 1.0), "mix: fit 2 cost_exp=1 places");
+    expect(sm0[1] > sm0[0], "mix: cost_exp=0 favors smaller unit layer");
+    expect(sm1[0] >= sm0[0] && sm1[1] <= sm0[1], "mix: cost_exp=1 shifts slots toward larger-unit layer");
+    expect(bytes_of(mq, sm1) <= mbudget, "mix: cost_exp=1 stays within budget");
+    for (size_t i = 0; i < mq.size(); ++i) {
+        const place::Split sp = place::split(sm1[i], mq[i].n_exp, true, 16, true, 2);
+        expect(sp.recent == 16 && sp.statics >= 1, "mix: fit 2 preserves full recent set for x3_lend");
+    }
 }
 
 int main(int argc, char** argv) {

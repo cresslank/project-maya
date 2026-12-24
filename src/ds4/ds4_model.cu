@@ -65,6 +65,7 @@
 #include "ds4_pool.hpp"
 #include "ds4_path_policy.hpp"
 #include "ds4_place.hpp"
+#include "ds4_rc_state.hpp"
 #include "ds4_prefill_stats.hpp"
 #include "ds4_freetoken.hpp"
 #include "ds4_prompt_mem.hpp"
@@ -3087,10 +3088,13 @@ struct Model::Impl {
     // not none; 2 - also the queue: each layer its recent set, a static and the spare first, the slots past them priced
     // as the statics they add (its floor over the budget: as at 1)
     const int recent_fit = place::recent_fit_of(ds4_env("DS4_RECENT_FIT"));
+    const double place_cost_exp = std::clamp((double) env_f("DS4_PLACE_COST_EXP", 0.0f), 0.0, 2.0);
     const int recent_fills = std::max(1, (int) env_f("DS4_RECENT_FILLS", 2.0f));
     // at most DS4_RECENT_INFLIGHT (1; 0 = unbounded) recent-slot fills queued per device at once so background H2D
     // bursts cannot starve critical-path compute-stream copies in the single H2D copy-engine FIFO
     const int recent_inflight = std::max(0, (int) env_f("DS4_RECENT_INFLIGHT", 1.0f));
+    // DS4_RECENT_QMAX (0 = auto adaptive bounded by observed per-tick drain rate; >0 = fixed cap per device)
+    const int recent_qmax_cfg = std::max(0, (int) env_f("DS4_RECENT_QMAX", 0.0f));
     static int least_stream_prio() {
         int least = 0, greatest = 0;
         if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess) {
@@ -3103,6 +3107,7 @@ struct Model::Impl {
     // ticks: a one-off pick stays out (a routing trace of 12 answers, 16 slots: 8.9% of picks on the CPU lane for
     // 0.29 fills a layer and tick, against 7.7% for 0.95 filling every one)
     const int recent_need = std::max(1, (int) env_f("DS4_RECENT_NEED", 2.0f));
+    const int recent_need_scale = std::max(0, (int) env_f("DS4_RECENT_NEED_SCALE", 0.0f));
     const int recent_win = std::max(1, (int) env_f("DS4_RECENT_WIN", 8.0f));
     std::vector<cudaStream_t> rc_cs;            // a device's copy stream for the fills
     std::vector<cudaEvent_t> rc_go;             // (the fills after the main stream's work so far)
@@ -3112,6 +3117,7 @@ struct Model::Impl {
     struct RcJob {
         int layer = 0, slot = 0, expert = 0;
         unsigned gen = 0, win = 0;
+        bool ok = true;
     };
     // the expert cache's copies on a device (the swaps', the fills') off its group's turn in the windows: over the
     // GPU's PCIe link beside a window's all-reduces they slowed each ~6x (a decode capture's 1405 all-reduces: ~190 us
@@ -3143,7 +3149,8 @@ struct Model::Impl {
     std::condition_variable rc_cv;
     std::deque<RcJob> rc_q;
     std::thread rc_th;
-    std::unique_ptr<std::atomic<unsigned>[]> rc_done;
+    std::unique_ptr<std::atomic<int64_t>[]> rc_done;         // [slot]: +gen on ok, -gen on fail
+    std::vector<int> rc_dev_qmax, rc_dev_prev_sent;          // adaptive bounded active dispatch per device
     std::vector<unsigned long long*> rc_upd;
     static constexpr int kTabIn = 4;   // (a device's table inputs, taken in turn: take_table_input)
     std::vector<cudaEvent_t> tab_ev;   // [device * kTabIn + input]: after the tab_set that read the input
@@ -11925,18 +11932,19 @@ struct Model::Impl {
                 }
             // DS4_RECENT_FIT=2 (ds4_place.hpp): by the profile, each layer first its recent set, a static and the spare,
             // then the queue below with each slot priced at the static it adds (the split keeps recent_n + 1 of a
-            // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1
+            // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1.
+            // Safe alongside MAYA_DS4_EXL3_LEND=1 because the fit=2 floor guarantees every layer keeps its full recent
+            // set (>= tail_keep) plus at least one static and the spare.
             bool fitted = false;
             if (recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
-                o.expert_cache && (!file_experts || (pk.gguf && ln_land)) &&
-                std::none_of(groups[gi].mem.begin(), groups[gi].mem.end(), x3_lends)) {
+                o.expert_cache && (!file_experts || (pk.gguf && ln_land) || pk.fitq)) {
                 std::vector<place::QLayer> q;
                 for (const Layer& l : L)
-                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1)
+                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il))
                         q.push_back({l.il, l.n_exp, ucount(l), place::shares(prof.data() + (size_t) l.il * g.n_exp, l.n_exp)});
                 std::vector<int> s0, s2;
                 place::queue(q, budget, recent_n, 0, s0);
-                fitted = place::queue(q, budget, recent_n, 2, s2);
+                fitted = place::queue(q, budget, recent_n, 2, s2, place_cost_exp);
                 for (size_t i = 0; i < q.size() && fitted; ++i) {
                     L[(size_t) q[i].il].n_vram = s2[i];
                     fit0[(size_t) q[i].il] = s0[i];
@@ -12253,10 +12261,14 @@ struct Model::Impl {
                                  [&](int a, int b) { return p[a] > p[b]; });
                 lsh[(size_t) l.il].resize((size_t) l.n_exp);
                 const float u_mb = (float) (unit(l) / 1e6);
+                const float u_den = place_cost_exp == 0.0
+                                        ? std::max(0.01f, u_mb)
+                                        : (float) std::pow(std::max(0.01, (double) u_mb),
+                                                           std::clamp(1.0 - place_cost_exp, 0.0, 2.0));
                 for (int i = 0; i < l.n_exp; ++i) {
                     const int e = lord[(size_t) l.il][(size_t) i];
                     lsh[(size_t) l.il][(size_t) i] =
-                        (float) ((0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp) / std::max(0.01f, u_mb));
+                        (float) ((0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp) / u_den);
                 }
                 const int min_keep = std::max(2 + recent_n, n_tail[(size_t) l.il] + 2);
                 if (l.n_vram > min_keep) {
@@ -18718,7 +18730,19 @@ struct Model::Impl {
             {
                 std::unique_lock<std::mutex> lk(rc_mu);
                 if (fly.empty() && held.empty()) rc_cv.wait(lk, [&] { return quit.load() || !rc_q.empty(); });
-                if (quit.load()) return;
+                if (quit.load()) {
+                    // Drain issued async H2D transfers before ~Impl() frees device/host memory.
+                    lk.unlock();
+                    for (const RcJob& j : fly) {
+                        const Layer& l = L[(size_t) j.layer];
+                        for (int m = 0; m < l.nm; ++m) {
+                            const cudaEvent_t ev = l.rc_ev[(size_t) j.slot * l.nm + m];
+                            if (ev != nullptr && cudaSetDevice(devs[(size_t) member(l, m).dev].id) == cudaSuccess)
+                                (void) cudaEventSynchronize(ev);
+                        }
+                    }
+                    return;
+                }
                 for (const RcJob& j : rc_q) held.push_back(j);
                 rc_q.clear();
             }
@@ -18731,7 +18755,8 @@ struct Model::Impl {
                     done = cudaEventQuery(l.rc_ev[(size_t) j.slot * l.nm + m]) == cudaSuccess;
                 }
                 if (done) {
-                    rc_done[(size_t) (l.rc_off + j.slot)].store(j.gen, std::memory_order_release);
+                    rc_done[(size_t) (l.rc_off + j.slot)].store(j.ok ? (int64_t) j.gen : -(int64_t) j.gen,
+                                                                std::memory_order_release);
                     rc_pending.fetch_sub(1);
                     fly[i] = fly.back();
                     fly.pop_back();
@@ -18754,7 +18779,7 @@ struct Model::Impl {
                 return false;
             };
             for (size_t i = 0; i < held.size();) {
-                const RcJob j = held[i];
+                RcJob j = held[i];
                 Layer& l = L[(size_t) j.layer];
                 bool open = true;   // (a layer's members are one group's)
                 for (int m = 0; m < l.nm && open; ++m) open = copy_open(member(l, m).dev, j.win);
@@ -18762,11 +18787,6 @@ struct Model::Impl {
                     ++i;
                     continue;
                 }
-                // (a failed fill: the event still records - a member's copy may be partly under way - but the job never
-                // reaches fly, so nothing stores rc_done and the tick's rc_done != rc_gen check never publishes the
-                // slot: its mapping stays as it was, the expert routes over the RAM lane (correct, slower), and the
-                // slot retires (rc_fill keeps holding it out of the free list).  Before, the return value was
-                // discarded, rc_done was stored on the event alone, and the tick published the slot over stale bytes.)
                 const int fault_rate = rc_fill_fault_rate();
                 bool injected = false;
                 if (fault_rate > 0) {
@@ -18783,40 +18803,29 @@ struct Model::Impl {
                     if (injected) {
                         err = "DS4_FAULT_RC_FILL: injected recent-slot fill failure (nothing was copied)";
                         ok = false;
-                    } else if (!stream_expert(l, m, j.expert, sat(l, x, l.rc_base + j.slot, unit(x)), rc_cs[(size_t) di], err))
+                    } else if (ok && !stream_expert(l, m, j.expert, sat(l, x, l.rc_base + j.slot, unit(x)),
+                                                    rc_cs[(size_t) di], err))
                         ok = false;
                     cudaEventRecord(l.rc_ev[(size_t) j.slot * l.nm + m], rc_cs[(size_t) di]);
                 }
-                if (ok)
-                    fly.push_back(j);
-                else {
+                j.ok = ok;
+                if (!ok) {
                     if (injected)
                         std::fprintf(stderr, "ds4: FAULT recent-slot fill: layer %d expert %d slot %d fails at issue\n",
                                      l.il, j.expert, l.rc_base + j.slot);
                     std::fprintf(stderr, "ds4: recent-slot fill failed, slot left unmapped: layer %d expert %d slot %d: %s\n",
                                  l.il, j.expert, l.rc_base + j.slot, err.c_str());
-                    rc_pending.fetch_sub(1);   // (nothing will store rc_done for it: rc_drain must not count it)
                 }
+                // Wait for recorded completion events in fly even on failure before publishing -gen so no
+                // partial member DMA can race slot reuse while never publishing stale bytes.
+                fly.push_back(j);
                 held.erase(held.begin() + (std::ptrdiff_t) i);
             }
             if (!fly.empty() || !held.empty()) std::this_thread::sleep_for(std::chrono::microseconds(held.empty() ? 200 : 50));
         }
     }
 
-    // before a run of chunks borrows the tail (borrow_begin): the recent slots lie in it, so no fill may still be
-    // writing there - every one waited for, then the fills done and the window's landings mapped (no new fills): the
-    // run's buffers then cover only mapped experts, which borrow_end reads back like any other VRAM one
-    // At most kRcDrainMs: a fill held for its device's next turn (copy_open - none comes while the prompt waits here) or
-    // a stalled copy must not hang the prompt, so past it the prompt goes on as in v1.1.27 (no wait, nothing mapped
-    // now: the next tick maps what landed).  The wait itself makes no GPU call.
     static constexpr double kRcDrainMs = 5000.0;
-    // for_lend (an EXL3 lender: the recent slots its run borrows): the held fills issued now, and every one waited for -
-    // one still to come could land in the run's buffers, or be mapped over what the run wrote there
-    // the recent slots in use (set up at the load while the one-GPU path was on - one_gpu_plan may turn that path off
-    // after its timing, and the slots and their fills stay): they lie in the tail a run of chunks or a picture borrows.
-    // A fill done but not yet mapped, or still to be issued, left there by a lend landed in the buffers or under them,
-    // and the tick after the hand-back mapped its expert over what the run wrote: the decode read garbage (NaN routing,
-    // then an illegal memory access) - a 32K prompt on one GPU after a few shorter ones
     bool rc_in_tail() const { return recent_n > 0 && !rc_cs.empty(); }
     void rc_drain(bool for_lend = false) {
         if (recent_n <= 0 || rc_cs.empty()) return;
@@ -18865,27 +18874,79 @@ struct Model::Impl {
                 l.rc_off = off;
                 off += l.rc_n;
             }
-            rc_done.reset(new std::atomic<unsigned>[(size_t) std::max(1, off)]);
-            for (int i = 0; i < off; ++i) rc_done[(size_t) i].store(0u);
+            rc_done.reset(new std::atomic<int64_t>[(size_t) std::max(1, off)]);
+            for (int i = 0; i < off; ++i) rc_done[(size_t) i].store(0);
+            rc_dev_qmax.assign(devs.size(), 0);
+            rc_dev_prev_sent.assign(devs.size(), 0);
             rc_th = std::thread([this] { rc_loop(); });
         }
         const unsigned now = rc_clock.fetch_add(1, std::memory_order_relaxed) + 1;
         std::vector<std::vector<unsigned long long>>& upd = tick_upd;
         std::vector<RcJob>& jobs = tick_jobs;
+        const bool fills = start_fills && !lend_held.load(std::memory_order_relaxed);
+        std::vector<int> dev_leftover(devs.size(), 0);
+        std::vector<int> dev_layer_cap(devs.size(), 0);
+        std::vector<RcDispatchCand> all_cands;
+        auto set_tab_l = [&](Layer& l, int e, int i) {   // (i < 0: out of VRAM)
+            const int nm = l.nm;
+            for (int m = 0; m < nm; ++m) {
+                Layer& x = member(l, m);
+                upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + e));
+                upd[(size_t) x.dev].push_back(i < 0 ? 0ull : l.rc_pin[(size_t) i * nm + m]);
+                if (rh_follows(x, e)) {   // (MAYA_MIXED_HELPER's lead: its decode table follows)
+                    upd[(size_t) x.dev].push_back((unsigned long long) (x.rh_tab + e));
+                    upd[(size_t) x.dev].push_back(i < 0 ? 0ull : l.rc_pin[(size_t) i * nm + m]);
+                }
+            }
+        };
+        auto check_slot_bytes = [&](const Layer& l, int e, int slot_idx, const char* tag) {
+            const int nm = l.nm;
+            if (l.vram_mxp2 && nm == 1) {
+                std::vector<uint8_t> want(l.mxp2_blob), dev(l.mxp2_blob);
+                bool ok = pk.read_at(l.mxp2_file, l.mxp2_off + (uint64_t) e * l.mxp2_stride, l.mxp2_blob, want.data());
+                cudaSetDevice(devs[(size_t) l.dev].id);
+                ok = ok && cudaMemcpy(dev.data(), sat(l, l, slot_idx, unit(l)), l.mxp2_blob,
+                                      cudaMemcpyDeviceToHost) == cudaSuccess && want == dev;
+                std::fprintf(stderr, "ds4 %s (MXFP4P2): layer %d expert %d in slot %d: %s\n", tag, l.il, e,
+                             slot_idx, ok ? "matches the model file" : "MISMATCH");
+            } else if (l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {
+                std::vector<uint8_t> want(l.blob), dev(l.blob);
+                bool ok = read_mx_file(l, e, want.data());
+                cudaSetDevice(devs[(size_t) l.dev].id);
+                cudaMemcpy(dev.data(), sat(l, l, slot_idx, unit(l)), l.blob, cudaMemcpyDeviceToHost);
+                for (int r = 0; r < 3; ++r)
+                    ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
+                                           mx_part_bytes(l, r)) == 0;
+                std::fprintf(stderr, "ds4 %s: layer %d expert %d in slot %d: %s\n", tag, l.il, e,
+                             slot_idx, ok ? "matches the model file" : "MISMATCH");
+            } else {
+                std::vector<uint8_t> reg(l.region_bytes[(size_t) e]), want(l.blob), dev(l.blob);
+                pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
+                repack(l, e, reg.data(), want.data());
+                if (nm == 1) {
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    cudaMemcpy(dev.data(), sat(l, l, slot_idx, unit(l)), l.blob, cudaMemcpyDeviceToHost);
+                } else
+                    for (int m = 0; m < nm; ++m) {
+                        std::vector<uint8_t> h(member(l, m).hblob);
+                        cudaSetDevice(devs[(size_t) member(l, m).dev].id);
+                        cudaMemcpy(h.data(), sat(l, member(l, m), slot_idx, member(l, m).hblob),
+                                   member(l, m).hblob, cudaMemcpyDeviceToHost);
+                        half_to_blob(l, h.data(), m, dev.data());
+                    }
+                bool ok = true;
+                for (int r = 0; r < 3; ++r)
+                    ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r], l.piece_bytes[r][0]) == 0 &&
+                         std::memcmp(dev.data() + l.lay.suh[r], want.data() + l.lay.suh[r], l.piece_bytes[r][1]) == 0 &&
+                         std::memcmp(dev.data() + l.lay.svh[r], want.data() + l.lay.svh[r], l.piece_bytes[r][2]) == 0;
+                std::fprintf(stderr, "ds4 %s: layer %d expert %d in slot %d: %s\n", tag, l.il, e,
+                             slot_idx, ok ? "matches the model file" : "MISMATCH");
+            }
+        };
         for (Layer& l : L) {
             if (l.rc_n == 0) continue;
             const int nm = l.nm;
-            auto set_tab = [&](int e, int i) {   // (i < 0: out of VRAM)
-                for (int m = 0; m < nm; ++m) {
-                    Layer& x = member(l, m);
-                    upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + e));
-                    upd[(size_t) x.dev].push_back(i < 0 ? 0ull : l.rc_pin[(size_t) i * nm + m]);
-                    if (rh_follows(x, e)) {   // (MAYA_MIXED_HELPER's lead: its decode table follows)
-                        upd[(size_t) x.dev].push_back((unsigned long long) (x.rh_tab + e));
-                        upd[(size_t) x.dev].push_back(i < 0 ? 0ull : l.rc_pin[(size_t) i * nm + m]);
-                    }
-                }
-            };
+            for (int m = 0; m < nm; ++m) ++dev_layer_cap[(size_t) member(l, m).dev];
             for (int i = 0; i < l.rc_n; ++i) {   // the window's landings (rc_land): the slot's old expert out, the new in
                 const int e = l.rc_land[(size_t) i];
                 if (e < 0) continue;
@@ -18893,7 +18954,7 @@ struct Model::Impl {
                 const int old = l.rc_exp[(size_t) i];
                 if (old >= 0 && l.slot[(size_t) old] == l.rc_base + i) {   // (its bytes are gone either way)
                     l.slot[(size_t) old] = -1;
-                    set_tab(old, -1);
+                    set_tab_l(l, old, -1);
                 }
                 l.rc_exp[(size_t) i] = -1;
                 const pcie::Pull* P = ln_pull + l.rc_lseq[(size_t) i] % kRing;
@@ -18905,72 +18966,28 @@ struct Model::Impl {
                 l.rc_exp[(size_t) i] = e;
                 l.rc_stamp[(size_t) i] = now;
                 if (nm == 1) set_vm(l, e, l.rc_base + i);
-                set_tab(e, i);
+                set_tab_l(l, e, i);
                 ++rc_lands;
-                if (check_swaps) {   // DS4_CHECK_SWAPS: the landed slot against the model file, byte for byte
-                    std::vector<uint8_t> want(l.blob), dev(l.blob);
-                    bool ok = read_mx_file(l, e, want.data());
-                    cudaSetDevice(devs[(size_t) l.dev].id);
-                    cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.blob, cudaMemcpyDeviceToHost);
-                    for (int r = 0; r < 3; ++r)
-                        ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
-                                               mx_part_bytes(l, r)) == 0;
-                    std::fprintf(stderr, "ds4 landing: layer %d expert %d in slot %d: %s\n", l.il, e, l.rc_base + i,
-                                 ok ? "matches the model file" : "MISMATCH");
-                }
+                if (check_swaps) check_slot_bytes(l, e, l.rc_base + i, "landing");
             }
-            for (int i = 0; i < l.rc_n; ++i) {   // the fills done: mapped (unless a swap took the expert in meanwhile)
+            for (int i = 0; i < l.rc_n; ++i) {   // active fills completed
                 const int e = l.rc_fill[(size_t) i];
-                if (e < 0 || rc_done[(size_t) (l.rc_off + i)].load(std::memory_order_acquire) != l.rc_gen[(size_t) i]) continue;
+                if (e < 0) continue;
+                const RcFillDone sd =
+                    rc_fill_status(rc_done[(size_t) (l.rc_off + i)].load(std::memory_order_acquire), l.rc_gen[(size_t) i]);
+                if (sd == RcFillDone::kPending) {
+                    for (int m = 0; m < nm; ++m) ++dev_leftover[(size_t) member(l, m).dev];
+                    continue;
+                }
                 l.rc_fill[(size_t) i] = -1;
-                if (l.slot[(size_t) e] >= 0) continue;
+                if (sd == RcFillDone::kFailed || l.slot[(size_t) e] >= 0) continue;
                 l.slot[(size_t) e] = l.rc_base + i;
                 l.rc_exp[(size_t) i] = e;
                 l.rc_stamp[(size_t) i] = now;
                 if (nm == 1) set_vm(l, e, l.rc_base + i);
-                set_tab(e, i);
+                set_tab_l(l, e, i);
                 ++rc_fills_done;
-                if (check_swaps && l.vram_mxp2 && nm == 1) {
-                    std::vector<uint8_t> want(l.mxp2_blob), dev(l.mxp2_blob);
-                    bool ok = pk.read_at(l.mxp2_file, l.mxp2_off + (uint64_t) e * l.mxp2_stride, l.mxp2_blob, want.data());
-                    cudaSetDevice(devs[(size_t) l.dev].id);
-                    ok = ok && cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.mxp2_blob,
-                                          cudaMemcpyDeviceToHost) == cudaSuccess && want == dev;
-                    std::fprintf(stderr, "ds4 recent (MXFP4P2): layer %d expert %d in slot %d: %s\n", l.il, e,
-                                 l.rc_base + i, ok ? "matches the model file" : "MISMATCH");
-                } else if (check_swaps && l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {   // (a GGUF's: its blob, as a landing's)
-                    std::vector<uint8_t> want(l.blob), dev(l.blob);
-                    bool ok = read_mx_file(l, e, want.data());
-                    cudaSetDevice(devs[(size_t) l.dev].id);
-                    cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.blob, cudaMemcpyDeviceToHost);
-                    for (int r = 0; r < 3; ++r)
-                        ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
-                                               mx_part_bytes(l, r)) == 0;
-                    std::fprintf(stderr, "ds4 recent: layer %d expert %d in slot %d: %s\n", l.il, e, l.rc_base + i,
-                                 ok ? "matches the model file" : "MISMATCH");
-                } else if (check_swaps) {   // DS4_CHECK_SWAPS: the slot against the model file, byte for byte
-                    std::vector<uint8_t> reg(l.region_bytes[(size_t) e]), want(l.blob), dev(l.blob);
-                    pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
-                    repack(l, e, reg.data(), want.data());
-                    if (nm == 1) {
-                        cudaSetDevice(devs[(size_t) l.dev].id);
-                        cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) i], l.blob, cudaMemcpyDeviceToHost);
-                    } else
-                        for (int m = 0; m < nm; ++m) {
-                            std::vector<uint8_t> h(member(l, m).hblob);
-                            cudaSetDevice(devs[(size_t) member(l, m).dev].id);
-                            cudaMemcpy(h.data(), (const void*) l.rc_pin[(size_t) i * nm + m],
-                                       member(l, m).hblob, cudaMemcpyDeviceToHost);
-                            half_to_blob(l, h.data(), m, dev.data());
-                        }
-                    bool ok = true;
-                    for (int r = 0; r < 3; ++r)
-                        ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r], l.piece_bytes[r][0]) == 0 &&
-                             std::memcmp(dev.data() + l.lay.suh[r], want.data() + l.lay.suh[r], l.piece_bytes[r][1]) == 0 &&
-                             std::memcmp(dev.data() + l.lay.svh[r], want.data() + l.lay.svh[r], l.piece_bytes[r][2]) == 0;
-                    std::fprintf(stderr, "ds4 recent: layer %d expert %d in slot %d: %s\n", l.il, e, l.rc_base + i,
-                                 ok ? "matches the model file" : "MISMATCH");
-                }
+                if (check_swaps) check_slot_bytes(l, e, l.rc_base + i, "recent");
             }
             {   // this tick's CPU-lane experts into the history (sorted, preserving multi-token miss counts in a window)
                 std::vector<int> cur(l.cpu_hits.begin(), l.cpu_hits.end());
@@ -18988,19 +19005,16 @@ struct Model::Impl {
                     l.rc_hist_t.pop_front();
                 }
             }
-            // (none while a prompt's room is kept between its parts - recent slots may lie under it)
-            const bool fills = start_fills && !lend_held.load(std::memory_order_relaxed);
             if (fills && !l.cpu_hits.empty()) {
+                int n_empty = 0;
+                for (int i = 0; i < l.rc_n; ++i)
+                    if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0) ++n_empty;
+                const int eff_need = rc_eff_need(recent_need, l.rc_hist_toks, recent_win * 3, recent_need_scale);
                 std::vector<int> uniq(l.cpu_hits.begin(), l.cpu_hits.end());
                 std::sort(uniq.begin(), uniq.end());
                 uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-                struct Cand {
-                    int uses;
-                    float heat;
-                    int e;
-                };
-                std::vector<Cand> cands;
-                cands.reserve(uniq.size());
+                std::vector<RcDispatchCand> lcands;
+                lcands.reserve(uniq.size());
                 for (int e : uniq) {
                     if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in) continue;
                     bool filling = false;
@@ -19011,41 +19025,73 @@ struct Model::Impl {
                         auto rng = std::equal_range(hv.begin(), hv.end(), e);
                         uses += (int) (rng.second - rng.first);
                     }
+                    const bool evict_ok = rc_prefill_warm || uses >= eff_need;
+                    if (n_empty <= 0 && !evict_ok) continue;
                     const float ht = (size_t) e < l.heat.size() ? l.heat[(size_t) e] : 0.0f;
-                    cands.push_back({uses, ht, e});
+                    lcands.push_back({l.il, e, uses, ht, false, evict_ok});
                 }
-                std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-                    if (a.uses != b.uses) return a.uses > b.uses;
-                    if (a.heat != b.heat) return a.heat > b.heat;
-                    return a.e < b.e;
-                });
-                int started = 0;
-                for (const Cand& cd : cands) {
-                    if (started >= recent_fills) break;
-                    int v_empty = -1;
-                    for (int i = 0; i < l.rc_n && v_empty < 0; ++i)
-                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0) v_empty = i;
-                    if (v_empty < 0 && !rc_prefill_warm && cd.uses < recent_need) continue;
-                    int v = v_empty;   // an empty slot, else the least recently used one not filling
-                    if (v < 0)
-                        for (int i = 0; i < l.rc_n; ++i)
-                            if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 &&
-                                !(l.swap_pending && l.rc_exp[(size_t) i] == l.sw_in) &&
-                                (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
-                                v = i;
-                    if (v < 0) break;
-                    if (l.rc_exp[(size_t) v] >= 0) {   // (out: its table entry, before the next window)
+                rc_sort_candidates(lcands);
+                int kept = 0;
+                for (RcDispatchCand& cd : lcands) {
+                    if (kept >= recent_fills) break;
+                    if (kept < n_empty) {
+                        cd.empty_slot = true;
+                    } else if (!cd.evict_ok) {
+                        continue;
+                    }
+                    all_cands.push_back(cd);
+                    ++kept;
+                }
+            }
+        }
+        if (fills) {
+            // Strictly bound active in-flight fills per device so we only unmap victims that rc_loop
+            // actively copies in the current window (zero dead queued slots across ticks behind
+            // DS4_RECENT_INFLIGHT=1, zero D2D overhead, zero swap_tick contention).
+            std::vector<int> eff_qmax(devs.size(), 0);
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (recent_qmax_cfg > 0) {
+                    rc_dev_qmax[di] = recent_qmax_cfg;
+                } else {
+                    rc_update_dev_qmax(rc_dev_qmax[di], rc_dev_prev_sent[di], dev_leftover[di], dev_layer_cap[di]);
+                }
+                eff_qmax[di] = rc_prefill_warm ? std::max(rc_dev_qmax[di], std::min(40, dev_layer_cap[di]))
+                                               : rc_dev_qmax[di];
+            }
+            if (!all_cands.empty()) {
+                rc_sort_candidates(all_cands);
+                std::vector<int> dev_inflight = dev_leftover;
+                std::vector<int> layer_started(L.size(), 0);
+                const unsigned cur_win = win_now.load(std::memory_order_relaxed);
+                for (const RcDispatchCand& cd : all_cands) {
+                    Layer& l = L[(size_t) cd.layer];
+                    if (layer_started[(size_t) l.il] >= recent_fills) continue;
+                    if (l.slot[(size_t) cd.expert] >= 0) continue;
+                    bool dev_room = true;
+                    for (int m = 0; m < l.nm && dev_room; ++m) {
+                        const size_t di = (size_t) member(l, m).dev;
+                        dev_room = dev_inflight[di] < eff_qmax[di];
+                    }
+                    if (!dev_room) continue;
+                    const int v = rc_select_slot(l.rc_exp, l.rc_fill, l.rc_land, l.rc_stamp,
+                                                 l.swap_pending, l.sw_in, cd.evict_ok);
+                    if (v < 0) continue;
+                    if (l.rc_exp[(size_t) v] >= 0) {   // unmap ONLY when actively dispatched (before rc_go + next window)
                         const int old = l.rc_exp[(size_t) v];
                         l.slot[(size_t) old] = -1;
-                        set_tab(old, -1);
+                        set_tab_l(l, old, -1);
                         l.rc_exp[(size_t) v] = -1;
                     }
-                    l.rc_fill[(size_t) v] = cd.e;
+                    l.rc_fill[(size_t) v] = cd.expert;
                     l.rc_gen[(size_t) v] = now;
-                    jobs.push_back({l.il, v, cd.e, now, win_now.load(std::memory_order_relaxed)});
-                    ++started;
+                    jobs.push_back({l.il, v, cd.expert, now, cur_win, true});
+                    ++layer_started[(size_t) l.il];
+                    for (int m = 0; m < l.nm; ++m) ++dev_inflight[(size_t) member(l, m).dev];
                     ++rc_fills_started;
                 }
+                for (size_t di = 0; di < devs.size(); ++di) rc_dev_prev_sent[di] = dev_inflight[di];
+            } else {
+                for (size_t di = 0; di < devs.size(); ++di) rc_dev_prev_sent[di] = dev_leftover[di];
             }
         }
         rc_prefill_warm = false;
