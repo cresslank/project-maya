@@ -37,6 +37,7 @@ inline bool gp_needs_host_copy(int gp_cls, int sl, int n_slots) {
 enum class GpEvictPolicy : int {
     kLru = 0,
     kSlru = 1,
+    kHazard = 2,   // v2: multi-timescale log-age + fast/slow frequency + profile/heat/distinct-hit hazard score
 };
 
 // DS4_GLOBAL_POOL=1 only supports shared-spare swap modes: 1 (shared-local) and 2 (shared-cross).
@@ -54,12 +55,15 @@ struct GpLayerSpec {
 
 struct GpPlanConfig {
     int recent_n = 32;
-    double k25_share = 0.50;    // fraction of nominal dynamic slots kept by smaller-unit classes
-    int extra_carve = 0;        // optional extra static slots shifted into dynamic pool
-    double cost_exp = 1.0;      // CPU-miss-cost exponent (1.0 equalizes ms/byte across K=2.5/K=3.0)
-    bool global_swap = true;    // shared per-class spares + cross-layer static swap
-    int max_inflight_swaps = 4; // cap on shared spares per class
-    size_t lend_need = 0;       // bytes needed by MAYA_DS4_EXL3_LEND (0 if lend off)
+    double k25_share = 0.50;         // fraction of nominal dynamic slots kept by smaller-unit classes
+    int extra_carve = 0;             // optional extra static slots shifted into dynamic pool
+    double cost_exp = 1.0;           // CPU-miss-cost exponent (1.0 equalizes ms/byte across K=2.5/K=3.0)
+    bool global_swap = true;         // shared per-class spares + cross-layer static swap
+    int max_inflight_swaps = 4;      // cap on shared spares per class
+    size_t lend_need = 0;            // bytes needed by MAYA_DS4_EXL3_LEND (0 if lend off)
+    double dyn_frac = 0.0;           // v2: optional fractional dynamic pool share (0 = legacy recent_n formula; >0 clamped [0.05, 0.60])
+    size_t elastic_reserve_bytes = 0;   // v2: static bytes preserved above min_static_per_layer for DS4_KV_ELASTIC
+    int min_static_per_layer = 1;    // v2: minimum static slots per layer (>= 1)
 };
 
 struct GpClassPlan {
@@ -114,27 +118,6 @@ inline GpPlanResult gp_plan_classes(const std::vector<GpLayerSpec>& specs, size_
         res.classes[c].layers.push_back((int) i);
     }
 
-    // Total nominal dynamic bytes = sum_l recent_n * unit(l) + optional extra_carve * max_unit.
-    size_t nominal_dyn_bytes = 0;
-    for (const GpLayerSpec& sp : specs) nominal_dyn_bytes += (size_t) cfg.recent_n * sp.unit;
-    if (cfg.extra_carve > 0) nominal_dyn_bytes += (size_t) cfg.extra_carve * res.classes[0].unit;
-
-    // Split dynamic bytes across classes: smaller-unit classes keep k25_share of their nominal slots
-    // (floor 32 slots, or 4 * n_layers if smaller), donating the saved bytes to class 0 (max unit).
-    const double k25_sh = std::clamp(cfg.k25_share, 0.1, 1.0);
-    size_t non_primary_dyn_bytes = 0;
-    for (size_t c = 1; c < res.classes.size(); ++c) {
-        const int nl_c = (int) res.classes[c].layers.size();
-        const int nom = nl_c * cfg.recent_n;
-        const int floor_c = std::min(nom, std::max(32, nl_c * 4));
-        const int want = std::max(floor_c, (int) std::llround((double) nom * k25_sh));
-        res.classes[c].dyn_n = std::clamp(want, floor_c, nom);
-        non_primary_dyn_bytes += (size_t) res.classes[c].dyn_n * res.classes[c].unit;
-    }
-    const size_t primary_dyn_bytes =
-        nominal_dyn_bytes > non_primary_dyn_bytes ? nominal_dyn_bytes - non_primary_dyn_bytes : 0;
-    res.classes[0].dyn_n = std::max(1, (int) (primary_dyn_bytes / res.classes[0].unit));
-
     // Shared spares per class: cap at max_inflight_swaps (2 for smaller classes, 4 for primary) when
     // global_swap is enabled, otherwise 1 per layer.
     size_t spare_bytes = 0;
@@ -147,6 +130,70 @@ inline GpPlanResult gp_plan_classes(const std::vector<GpLayerSpec>& specs, size_
             res.classes[c].spare_n = nl_c;
         }
         spare_bytes += (size_t) res.classes[c].spare_n * res.classes[c].unit;
+    }
+
+    const int min_st_l = std::max(1, cfg.min_static_per_layer);
+    size_t min_static_bytes = 0;
+    size_t min_static_floor_bytes = 0;
+    for (const GpLayerSpec& sp : specs) {
+        min_static_bytes += sp.unit;
+        min_static_floor_bytes += (size_t) std::min(sp.n_exp - 1, min_st_l) * sp.unit;
+    }
+
+    if (cfg.dyn_frac > 0.0) {
+        // v2 fractional dynamic pool share: scales uniformly across 1-class and 2-class packs while
+        // preserving min_static_per_layer, optional elastic KV reserve, and EXL3 prefill lend_need.
+        const double df = std::clamp(cfg.dyn_frac, 0.05, 0.60);
+        const double k25_sh = std::clamp(cfg.k25_share, 0.1, 1.5);
+        const size_t st_reserve = min_static_floor_bytes + cfg.elastic_reserve_bytes;
+        if (spare_bytes + min_static_bytes >= budget_bytes) return res;
+        const size_t hard_max_dyn = budget_bytes - spare_bytes - min_static_bytes;
+        const size_t safe_max_dyn =
+            (spare_bytes + st_reserve < budget_bytes) ? (budget_bytes - spare_bytes - st_reserve) : hard_max_dyn;
+        size_t target_dyn_bytes = std::min(safe_max_dyn, (size_t) std::llround((double) budget_bytes * df));
+        if (cfg.lend_need > 0 && target_dyn_bytes < cfg.lend_need)
+            target_dyn_bytes = std::min(hard_max_dyn, cfg.lend_need + res.classes[0].unit);
+
+        double w_sum = 0.0;
+        std::vector<double> weights(res.classes.size(), 0.0);
+        for (size_t c = 0; c < res.classes.size(); ++c) {
+            weights[c] = (double) res.classes[c].layers.size() * (double) res.classes[c].unit * (c == 0 ? 1.0 : k25_sh);
+            w_sum += weights[c];
+        }
+        size_t non_primary_dyn_bytes = 0;
+        for (size_t c = 1; c < res.classes.size(); ++c) {
+            const int nl_c = (int) res.classes[c].layers.size();
+            const int floor_c = std::min(nl_c * cfg.recent_n, std::max(32, nl_c * 4));
+            const size_t b_c = w_sum > 0.0 ? (size_t) std::llround((double) target_dyn_bytes * (weights[c] / w_sum)) : 0;
+            const int max_c = (int) (target_dyn_bytes / res.classes[c].unit);
+            const int want = std::max(floor_c, (int) (b_c / res.classes[c].unit));
+            res.classes[c].dyn_n = std::clamp(want, std::min(floor_c, std::max(1, max_c)), std::max(1, max_c));
+            non_primary_dyn_bytes += (size_t) res.classes[c].dyn_n * res.classes[c].unit;
+        }
+        const size_t primary_dyn_bytes =
+            target_dyn_bytes > non_primary_dyn_bytes ? target_dyn_bytes - non_primary_dyn_bytes : 0;
+        res.classes[0].dyn_n = std::max(1, (int) (primary_dyn_bytes / res.classes[0].unit));
+    } else {
+        // Legacy v1 formula: total nominal dynamic bytes = sum_l recent_n * unit(l) + optional extra_carve * max_unit.
+        size_t nominal_dyn_bytes = 0;
+        for (const GpLayerSpec& sp : specs) nominal_dyn_bytes += (size_t) cfg.recent_n * sp.unit;
+        if (cfg.extra_carve > 0) nominal_dyn_bytes += (size_t) cfg.extra_carve * res.classes[0].unit;
+
+        // Split dynamic bytes across classes: smaller-unit classes keep k25_share of their nominal slots
+        // (floor 32 slots, or 4 * n_layers if smaller), donating the saved bytes to class 0 (max unit).
+        const double k25_sh = std::clamp(cfg.k25_share, 0.1, 1.0);
+        size_t non_primary_dyn_bytes = 0;
+        for (size_t c = 1; c < res.classes.size(); ++c) {
+            const int nl_c = (int) res.classes[c].layers.size();
+            const int nom = nl_c * cfg.recent_n;
+            const int floor_c = std::min(nom, std::max(32, nl_c * 4));
+            const int want = std::max(floor_c, (int) std::llround((double) nom * k25_sh));
+            res.classes[c].dyn_n = std::clamp(want, floor_c, nom);
+            non_primary_dyn_bytes += (size_t) res.classes[c].dyn_n * res.classes[c].unit;
+        }
+        const size_t primary_dyn_bytes =
+            nominal_dyn_bytes > non_primary_dyn_bytes ? nominal_dyn_bytes - non_primary_dyn_bytes : 0;
+        res.classes[0].dyn_n = std::max(1, (int) (primary_dyn_bytes / res.classes[0].unit));
     }
 
     // Ensure EXL3 lend fits inside the largest-byte dynamic pool (class 0).
@@ -164,8 +211,6 @@ inline GpPlanResult gp_plan_classes(const std::vector<GpLayerSpec>& specs, size_
 
     size_t dyn_bytes = 0;
     for (const GpClassPlan& cp : res.classes) dyn_bytes += (size_t) cp.dyn_n * cp.unit;
-    size_t min_static_bytes = 0;
-    for (const GpLayerSpec& sp : specs) min_static_bytes += sp.unit;
     if (dyn_bytes + spare_bytes + min_static_bytes > budget_bytes) return res;
 
     // Allocate remaining bytes across layers' static slots using place::queue (fit=0 with 1-static floor
@@ -174,6 +219,10 @@ inline GpPlanResult gp_plan_classes(const std::vector<GpLayerSpec>& specs, size_
     const size_t st_budget = budget_bytes - dyn_bytes - spare_bytes;
     std::vector<int> s(specs.size(), 1);
     size_t used_st = min_static_bytes;
+    if (cfg.dyn_frac > 0.0 && min_st_l > 1 && min_static_floor_bytes <= st_budget) {
+        for (size_t i = 0; i < specs.size(); ++i) s[i] = std::min(specs[i].n_exp - 1, min_st_l);
+        used_st = min_static_floor_bytes;
+    }
     const double inv_exp = std::clamp(1.0 - cfg.cost_exp, 0.0, 2.0);
     auto price = [&](size_t i, int k) -> double {
         const double sh = specs[i].share.empty() ? (1.0 / specs[i].n_exp)
@@ -284,6 +333,59 @@ struct GpDynState {
             const uint64_t sc = (pol == GpEvictPolicy::kSlru && uses[(size_t) i] >= 2u)
                                     ? (uint64_t) st + 12ull
                                     : (uint64_t) st;
+            const Cand c{sc, st, i};
+            if ((int) best.size() < need_ev) {
+                best.push_back(c);
+                size_t k = best.size() - 1;
+                while (k > 0 && better(best[k], best[k - 1])) {
+                    std::swap(best[k], best[k - 1]);
+                    --k;
+                }
+            } else if (better(c, best.back())) {
+                best.back() = c;
+                size_t k = best.size() - 1;
+                while (k > 0 && better(best[k], best[k - 1])) {
+                    std::swap(best[k], best[k - 1]);
+                    --k;
+                }
+            }
+        }
+        for (const Cand& c : best) out.push_back(c.idx);
+    }
+
+    // Select up to `max_k` slots in a single linear pass using a caller-supplied keep-score callback
+    // (lower float score evicted first; exact deterministic tie-break on (score, stamp, idx)).
+    template <class ProtectedFn, class ScoreFn>
+    void select_victims_batch_scored(int max_k, bool allow_evict, ProtectedFn&& is_protected, ScoreFn&& score_of,
+                                     std::vector<int>& out) const {
+        out.clear();
+        if (max_k <= 0 || n <= 0) return;
+        out.reserve((size_t) max_k);
+        for (int i = 0; i < n && (int) out.size() < max_k; ++i) {
+            if (fill_layer[(size_t) i] < 0 && exp_layer[(size_t) i] < 0) out.push_back(i);
+        }
+        if ((int) out.size() >= max_k || !allow_evict) return;
+        const int need_ev = max_k - (int) out.size();
+        struct Cand {
+            float score;
+            unsigned st;
+            int idx;
+        };
+        std::vector<Cand> best;
+        best.reserve((size_t) need_ev + 1);
+        auto better = [](const Cand& a, const Cand& b) {
+            if (a.score != b.score) return a.score < b.score;
+            if (a.st != b.st) return a.st < b.st;
+            return a.idx < b.idx;
+        };
+        for (int i = 0; i < n; ++i) {
+            if (fill_layer[(size_t) i] >= 0) continue;
+            const int oil = exp_layer[(size_t) i];
+            const int oe = exp_id[(size_t) i];
+            if (oil < 0) continue;
+            if (is_protected(oil, oe)) continue;
+            const unsigned st = stamp[(size_t) i];
+            const float sc = score_of(oil, oe, st, uses[(size_t) i]);
             const Cand c{sc, st, i};
             if ((int) best.size() < need_ev) {
                 best.push_back(c);
@@ -506,5 +608,132 @@ inline int gp_eff_need(int recent_need, int hist_toks, int tok_target, int scale
     if (scale_bump > 0 && tick_t >= 8) return recent_need + scale_bump;
     return rc_eff_need(recent_need, hist_toks, tok_target, scale_bump);
 }
+
+// v2: Concurrency- and miss-spike-aware global-pool admission & fill throttling.
+// Keeps warm single-stream N=1 conservative (avoiding DDR5-4000 DMA contention during warm steady state)
+// while shifting automatically to aggressive admission during cold-start / topic-shift miss spikes.
+struct GpAdaptState {
+    float miss_ema = 0.10f;   // starts cold so initial warmup stays aggressive
+
+    void reset(float init_ema = 0.10f) { miss_ema = init_ema; }
+
+    void update(int step_misses, int step_picks, float alpha = 0.15f) {
+        if (step_picks <= 0) return;
+        const float r = std::clamp((float) step_misses / (float) step_picks, 0.0f, 1.0f);
+        miss_ema = (1.0f - alpha) * miss_ema + alpha * r;
+    }
+
+    int eff_need(int adapt_mode, int recent_need, int hist_toks, int tok_target, int scale_bump, int tick_t,
+                 float warm_thresh) const {
+        if (adapt_mode <= 0) return gp_eff_need(recent_need, hist_toks, tok_target, scale_bump, tick_t);
+        if (tick_t < 8) {
+            return miss_ema < warm_thresh ? (recent_need + 1) : recent_need;
+        }
+        if (scale_bump > 0 && miss_ema >= warm_thresh + 0.018f) return recent_need;
+        return gp_eff_need(recent_need, hist_toks, tok_target, scale_bump, tick_t);
+    }
+
+    int eff_qmax(int adapt_mode, int base_qmax, int warm_qmax, int tick_t, float warm_thresh) const {
+        if (adapt_mode > 0 && warm_qmax > 0 && tick_t < 8 && miss_ema < warm_thresh)
+            return std::min(base_qmax, warm_qmax);
+        return base_qmax;
+    }
+};
+
+// v2: Lightweight multi-timescale frequency-recency hazard tracker and TinyLFU admission filter
+// for DS4_GLOBAL_POOL_EVICT=2 (kHazard) / DS4_GP_ADMIT_AGE>0.
+// Updated lock-free once per rc_tick from per-layer routing profile deltas (~15K floats, <10 us/tick):
+//   - f16 (half-life 16 ticks): captures current-prompt active working set
+//   - f256 (half-life 256 ticks, negative weight): penalizes stale previous-prompt bursts that went quiet
+//   - dist_hits + prof_log + heat: preserves genuinely popular cross-domain experts against one-shot churn
+//   - -log1p(age): power-law recency hazard matching MoE heavy-tailed reuse distributions
+struct GpFreqState {
+    int nl = 0;
+    int n_exp = 0;
+    std::vector<float> f16;
+    std::vector<float> f256;
+    std::vector<float> prof_log;
+    std::vector<uint32_t> dist_hits;
+    std::vector<uint32_t> prev_prof;
+
+    static constexpr float kDecay16 = 0.95760328f;    // 0.5^(1/16)
+    static constexpr float kDecay256 = 0.99729606f;   // 0.5^(1/256)
+    static constexpr float kMaxTickDelta = 32.0f;     // cap prefill burst so f256 stays well-scaled
+
+    bool active() const { return nl > 0 && n_exp > 0; }
+
+    void init(int num_layers, int num_experts, const uint32_t* init_prof, size_t init_prof_size) {
+        nl = std::max(0, num_layers);
+        n_exp = std::max(0, num_experts);
+        const size_t total = (size_t) nl * (size_t) n_exp;
+        f16.assign(total, 0.0f);
+        f256.assign(total, 0.0f);
+        prof_log.assign(total, 0.0f);
+        dist_hits.assign(total, 0u);
+        prev_prof.assign(total, 0u);
+        if (init_prof == nullptr || total == 0) return;
+        const size_t avail = std::min(total, init_prof_size);
+        for (size_t i = 0; i < avail; ++i) prev_prof[i] = init_prof[i];
+        for (int il = 0; il < nl; ++il) {
+            const size_t base = (size_t) il * (size_t) n_exp;
+            double sum = 0.0;
+            for (int e = 0; e < n_exp && base + (size_t) e < avail; ++e) sum += (double) init_prof[base + (size_t) e];
+            const double inv = sum > 0.0 ? (10000.0 / sum) : 0.0;
+            for (int e = 0; e < n_exp && base + (size_t) e < avail; ++e)
+                prof_log[base + (size_t) e] = std::log1p((float) ((double) init_prof[base + (size_t) e] * inv));
+        }
+    }
+
+    void tick_from_profile(const uint32_t* cur_prof, size_t cur_prof_size) {
+        if (!active() || cur_prof == nullptr) return;
+        const size_t total = std::min((size_t) nl * (size_t) n_exp, cur_prof_size);
+        for (size_t i = 0; i < total; ++i) {
+            float v16 = f16[i] * kDecay16;
+            float v256 = f256[i] * kDecay256;
+            const uint32_t cur = cur_prof[i];
+            const uint32_t prev = prev_prof[i];
+            if (cur != prev) {
+                prev_prof[i] = cur;
+                const uint32_t dn = cur >= prev ? (cur - prev) : 0u;
+                if (dn > 0u) {
+                    const float df = std::min((float) dn, kMaxTickDelta);
+                    v16 += df;
+                    v256 += df;
+                    if (dist_hits[i] < UINT32_MAX) ++dist_hits[i];
+                }
+            }
+            f16[i] = v16 > 1e-4f ? v16 : 0.0f;
+            f256[i] = v256 > 1e-4f ? v256 : 0.0f;
+        }
+    }
+
+    // Frequency/utility component independent of recency age (higher = more valuable to retain/admit).
+    float freq_score(int il, int e, float heat) const {
+        if (il < 0 || il >= nl || e < 0 || e >= n_exp) return 0.0f;
+        const size_t idx = (size_t) il * (size_t) n_exp + (size_t) e;
+        return 0.50f * std::log1p(f16[idx]) + 0.35f * prof_log[idx] +
+               0.40f * std::log1p(std::max(0.0f, heat)) + 0.45f * std::log1p((float) dist_hits[idx]) -
+               0.60f * std::log1p(f256[idx]);
+    }
+
+    // Combined power-law recency + multi-timescale frequency hazard keep-score (lower = evicted first).
+    float hazard_score(int il, int e, float heat, unsigned stamp, unsigned now_clk) const {
+        const float age = stamp == 0u ? 500.0f : (now_clk >= stamp ? (float) (now_clk - stamp) : 0.0f);
+        return -std::log1p(age) + freq_score(il, e, heat);
+    }
+
+    // TinyLFU-style admission guard: always allow empty slots, unhit preseeds (stamp==0), or stale
+    // victims (age > admit_age_guard) so topic shifts adapt immediately; only reject low-utility
+    // candidates attempting to evict a recently-active higher-utility resident.
+    bool should_admit(int cand_il, int cand_e, float cand_heat, int vic_il, int vic_e, float vic_heat,
+                      unsigned vic_stamp, unsigned now_clk, int admit_age_guard, float admit_margin = 1.0f) const {
+        if (admit_age_guard <= 0 || vic_il < 0 || vic_e < 0 || vic_stamp == 0u) return true;
+        const unsigned age = now_clk >= vic_stamp ? (now_clk - vic_stamp) : 0u;
+        if ((int) age > admit_age_guard) return true;
+        const float c_sc = freq_score(cand_il, cand_e, cand_heat);
+        const float v_sc = freq_score(vic_il, vic_e, vic_heat);
+        return c_sc + 1e-6f >= v_sc + (admit_margin - 1.0f);
+    }
+};
 
 }  // namespace maya::ds4

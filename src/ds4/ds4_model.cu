@@ -3139,10 +3139,14 @@ struct Model::Impl {
     // in one launch a device (tab_set, from rc_upd: pinned, kTabIn inputs of [2 x kRcUpd], each freed by its tab_ev)
     // DS4_GLOBAL_POOL (opt-in: 1 on, default 0 off): global layer-unpinned VRAM expert pool per geometry class
     const bool gp_wanted = env_f("DS4_GLOBAL_POOL", 0.0f) != 0.0f;
-    const double gp_k25_share = std::clamp((double) env_f("DS4_GLOBAL_POOL_K25_SHARE", 0.50f), 0.10, 1.0);
+    const double gp_dyn_frac = (double) env_f("DS4_GP_DYN_FRAC", 0.0f);
+    const double gp_k25_share =
+        std::clamp((double) env_f("DS4_GLOBAL_POOL_K25_SHARE", 0.50f), 0.10, gp_dyn_frac > 0.0 ? 1.50 : 1.0);
     const int gp_extra_carve = std::max(0, (int) env_f("DS4_GLOBAL_POOL_CARVE", 0.0f));
-    const GpEvictPolicy gp_evict_pol =
-        ((int) env_f("DS4_GLOBAL_POOL_EVICT", 1.0f) == 0) ? GpEvictPolicy::kLru : GpEvictPolicy::kSlru;
+    const int gp_evict_raw = (int) env_f("DS4_GLOBAL_POOL_EVICT", 1.0f);
+    const GpEvictPolicy gp_evict_pol = gp_evict_raw == 0   ? GpEvictPolicy::kLru
+                                       : gp_evict_raw >= 2 ? GpEvictPolicy::kHazard
+                                                           : GpEvictPolicy::kSlru;
     const int gp_swap_raw = (int) env_f("DS4_GLOBAL_POOL_SWAP", 1.0f);
     const int gp_swap_mode = gp_clamp_swap_mode(gp_swap_raw);
     const bool gp_swap_wanted = true;
@@ -3155,9 +3159,18 @@ struct Model::Impl {
     const int gp_qmin = std::max(1, (int) env_f("DS4_GLOBAL_POOL_QMIN", 6.0f));
     const int gp_lfills = std::max(1, (int) env_f("DS4_GLOBAL_POOL_LFILLS", 4.0f));
     const int gp_min_static = std::max(1, (int) env_f("DS4_GLOBAL_POOL_MIN_STATIC", 16.0f));
+    // DS4_GLOBAL_POOL v2 opt-in knobs (all default 0/off for 100% v1 backward compatibility)
+    const int gp_adapt_need = std::max(0, (int) env_f("DS4_GP_ADAPT_NEED", 0.0f));
+    const float gp_warm_miss = std::clamp(env_f("DS4_GP_WARM_MISS", 0.068f), 0.005f, 0.50f);
+    const int gp_warm_qmax = std::max(0, (int) env_f("DS4_GP_WARM_QMAX", 0.0f));
+    const int gp_admit_age = std::max(0, (int) env_f("DS4_GP_ADMIT_AGE", 0.0f));
+    const float gp_admit_margin = std::clamp(env_f("DS4_GP_ADMIT_MARGIN", 1.0f), 0.1f, 5.0f);
     bool gp_active = false;
     bool gp_swap_on = false;
     int gp_lend_cls = -1;
+    GpFreqState gp_freq;
+    GpAdaptState gp_adapt;
+    int64_t gp_admit_rejected = 0;
     struct GlobalPoolClass {
         size_t stride = 0;
         size_t hl_bytes = 0;
@@ -12059,6 +12072,13 @@ struct Model::Impl {
                     cfg.cost_exp = gp_cost_exp;
                     cfg.global_swap = gp_swap_wanted;
                     cfg.max_inflight_swaps = c_inflight;
+                    cfg.dyn_frac = gp_dyn_frac > 0.0 ? std::clamp(gp_dyn_frac, 0.05, 0.60) : 0.0;
+#if !defined(MAYA_USE_HIP)
+                    if (cfg.dyn_frac > 0.0 && kv_elastic) {
+                        cfg.elastic_reserve_bytes = kv_unmapped_max_bytes + 44 * kv_pool.gran;
+                        cfg.min_static_per_layer = std::max(2, gp_min_static);
+                    }
+#endif
                     if (chunk > 0 && !chunks.empty() && chunks[0] != nullptr && chunks[0]->borrow && chunks[0]->x3_lend) {
                         const size_t need = lay_chunk(*chunks[0], chunk, nullptr, 2) + 256;
                         const size_t vneed = vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
@@ -12069,6 +12089,9 @@ struct Model::Impl {
                         gp_active = true;
                         gp_swap_on = cfg.global_swap;
                         gp_lend_cls = plan.lend_cls;
+                        if (gp_evict_pol == GpEvictPolicy::kHazard || gp_admit_age > 0)
+                            gp_freq.init(g.nl, g.n_exp, prof.data(), prof.size());
+                        gp_adapt.reset();
                         gp_classes.clear();
                         gp_classes.resize(plan.classes.size());
                         for (size_t c = 0; c < plan.classes.size(); ++c) {
@@ -12918,13 +12941,15 @@ struct Model::Impl {
                 tot_dyn += gp.dyn.n;
                 tot_sp += gp.sp_n;
             }
+            const char* ev_name = gp_evict_pol == GpEvictPolicy::kHazard ? "hazard"
+                                  : gp_evict_pol == GpEvictPolicy::kSlru ? "slru"
+                                                                         : "lru";
             std::fprintf(stderr,
                          "ds4: global expert pool active (DS4_GLOBAL_POOL=1): %zu classes, %d static + %d dynamic + %d spare slots "
-                         "(swap=%s, evict=%s, k25_share=%.2f, cost_exp=%.2f, qmin=%d, lfills=%d)\n",
+                         "(swap=%s, evict=%s, k25_share=%.2f, cost_exp=%.2f, qmin=%d, lfills=%d, dyn_frac=%.2f, adapt=%d, admit_age=%d)\n",
                          gp_classes.size(), tot_st, tot_dyn, tot_sp,
                          !gp_swap_on ? "per-layer" : (gp_swap_cross ? "shared-cross" : "shared-local"),
-                         gp_evict_pol == GpEvictPolicy::kSlru ? "slru" : "lru", gp_k25_share, gp_cost_exp, gp_qmin,
-                         gp_lfills);
+                         ev_name, gp_k25_share, gp_cost_exp, gp_qmin, gp_lfills, gp_dyn_frac, gp_adapt_need, gp_admit_age);
         }
 #if !defined(MAYA_USE_HIP)
         if (kv_elastic) {
@@ -19427,7 +19452,17 @@ struct Model::Impl {
                     if (check_swaps) check_slot_bytes(l, out_e, sl, "gp_recent");
                 }
             }
-            // 2) Update per-layer miss history and gather global cross-layer candidates
+            // 2) Update v2 frequency/adapt state, per-layer miss history, and gather global cross-layer candidates
+            if (start_fills && gp_freq.active()) gp_freq.tick_from_profile(prof.data(), prof.size());
+            if (gp_adapt_need > 0 && start_fills && !rc_prefill_warm) {
+                int step_misses = 0, n_gp_l = 0;
+                for (const Layer& l : L) {
+                    if (l.gp_cls < 0) continue;
+                    ++n_gp_l;
+                    step_misses += (int) l.cpu_hits.size();
+                }
+                gp_adapt.update(step_misses, n_gp_l * std::max(1, T) * g.k_exp);
+            }
             std::vector<int> cls_empty(gp_classes.size(), 0);
             for (size_t c = 0; c < gp_classes.size(); ++c) cls_empty[c] = gp_classes[c].dyn.count_empty();
             for (Layer& l : L) {
@@ -19451,7 +19486,8 @@ struct Model::Impl {
                 }
                 if (fills && !l.cpu_hits.empty()) {
                     const GlobalPoolClass& gp = gp_classes[(size_t) l.gp_cls];
-                    const int eff_need = gp_eff_need(recent_need, l.rc_hist_toks, recent_win * 3, recent_need_scale, T);
+                    const int eff_need = gp_adapt.eff_need(gp_adapt_need, recent_need, l.rc_hist_toks, recent_win * 3,
+                                                           recent_need_scale, T, gp_warm_miss);
                     std::vector<int> uniq(l.cpu_hits.begin(), l.cpu_hits.end());
                     std::sort(uniq.begin(), uniq.end());
                     uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
@@ -19488,7 +19524,9 @@ struct Model::Impl {
                 } else {
                     gp_update_dev_qmax(rc_dev_qmax[0], rc_dev_prev_sent[0], dev_leftover[0], cap_max, gp_qmin, 48);
                 }
-                const int eff_qmax = rc_prefill_warm ? std::max(rc_dev_qmax[0], 48) : rc_dev_qmax[0];
+                const int eff_qmax = rc_prefill_warm
+                                         ? std::max(rc_dev_qmax[0], 48)
+                                         : gp_adapt.eff_qmax(gp_adapt_need, rc_dev_qmax[0], gp_warm_qmax, T, gp_warm_miss);
                 int dev_inflight = dev_leftover[0];
                 const int budget_rem = std::max(0, eff_qmax - dev_inflight);
                 if (!all_cands.empty() && budget_rem > 0) {
@@ -19516,13 +19554,24 @@ struct Model::Impl {
                     for (size_t c = 0; c < gp_classes.size(); ++c) {
                         if (cls_need[c] <= 0) continue;
                         const GlobalPoolClass& gp = gp_classes[c];
-                        gp.dyn.select_victims_batch(
-                            cls_need[c], cls_allow_ev[c], gp_evict_pol,
-                            [&](int oil, int oe) {
-                                return (L[(size_t) oil].swap_pending && L[(size_t) oil].sw_in == oe) ||
-                                       (gp_swap_on && gp.st.is_active_in(oil, oe));
-                            },
-                            cls_victims[c]);
+                        auto is_prot = [&](int oil, int oe) {
+                            return (L[(size_t) oil].swap_pending && L[(size_t) oil].sw_in == oe) ||
+                                   (gp_swap_on && gp.st.is_active_in(oil, oe));
+                        };
+                        if (gp_evict_pol == GpEvictPolicy::kHazard && gp_freq.active()) {
+                            gp.dyn.select_victims_batch_scored(
+                                cls_need[c], cls_allow_ev[c], is_prot,
+                                [&](int oil, int oe, unsigned st, uint8_t) {
+                                    const float vh = (size_t) oe < L[(size_t) oil].heat.size()
+                                                         ? L[(size_t) oil].heat[(size_t) oe]
+                                                         : 0.0f;
+                                    return gp_freq.hazard_score(oil, oe, vh, st, now);
+                                },
+                                cls_victims[c]);
+                        } else {
+                            gp.dyn.select_victims_batch(cls_need[c], cls_allow_ev[c], gp_evict_pol, is_prot,
+                                                        cls_victims[c]);
+                        }
                     }
                     const unsigned cur_win = win_now.load(std::memory_order_relaxed);
                     for (const RcDispatchCand& cd : chosen) {
@@ -19531,9 +19580,32 @@ struct Model::Impl {
                         const int c = l.gp_cls;
                         int v = -1;
                         while (cls_vpos[(size_t) c] < cls_victims[(size_t) c].size()) {
-                            const int cand_v = cls_victims[(size_t) c][cls_vpos[(size_t) c]++];
-                            if (gp.dyn.fill_layer[(size_t) cand_v] >= 0) continue;
-                            if (!cd.evict_ok && gp.dyn.exp_layer[(size_t) cand_v] >= 0) continue;
+                            const int cand_v = cls_victims[(size_t) c][cls_vpos[(size_t) c]];
+                            if (gp.dyn.fill_layer[(size_t) cand_v] >= 0) {
+                                ++cls_vpos[(size_t) c];
+                                continue;
+                            }
+                            if (!cd.evict_ok && gp.dyn.exp_layer[(size_t) cand_v] >= 0) {
+                                ++cls_vpos[(size_t) c];
+                                continue;
+                            }
+                            if (gp_admit_age > 0 && gp_freq.active() && !rc_prefill_warm &&
+                                gp.dyn.exp_layer[(size_t) cand_v] >= 0) {
+                                const int oil = gp.dyn.exp_layer[(size_t) cand_v];
+                                const int oe = gp.dyn.exp_id[(size_t) cand_v];
+                                const float ch = (size_t) cd.expert < l.heat.size() ? l.heat[(size_t) cd.expert] : 0.0f;
+                                const float vh = (size_t) oe < L[(size_t) oil].heat.size()
+                                                     ? L[(size_t) oil].heat[(size_t) oe]
+                                                     : 0.0f;
+                                if (!gp_freq.should_admit(l.il, cd.expert, ch, oil, oe, vh,
+                                                          gp.dyn.stamp[(size_t) cand_v], now, gp_admit_age,
+                                                          gp_admit_margin)) {
+                                    ++gp_admit_rejected;
+                                    v = -1;
+                                    break;
+                                }
+                            }
+                            ++cls_vpos[(size_t) c];
                             v = cand_v;
                             break;
                         }
@@ -38727,11 +38799,13 @@ struct Model::Impl {
                                  "bands %.3f, down %.3f, down bands %.3f\n", cpu_calls, (double) cpu_ents / cpu_calls,
                          (double) cpu_rows / cpu_calls, cpu_ph_ms[0] / cpu_calls, cpu_ph_ms[1] / cpu_calls,
                          cpu_ph_ms[2] / cpu_calls, cpu_ph_ms[3] / cpu_calls);
-        if (std::getenv("DS4_CPU_STATS") != nullptr && rc_ticks > 0)
-            std::fprintf(stderr, "recent slots: %lld ticks, %.3f ms a tick, %.2f fills started and %.2f mapped a tick, "
-                                 "%.2f streamed experts landed a tick\n",
+        if ((std::getenv("DS4_CPU_STATS") != nullptr || std::getenv("DS4_GP_STATS") != nullptr) && rc_ticks > 0)
+            std::fprintf(stderr, "ds4: recent slots: %lld ticks, %.3f ms a tick, %.2f fills started (%lld total) and %.2f mapped (%lld total) a tick, "
+                                 "%.2f streamed experts landed a tick, gp_admit_rej=%lld, swaps=%lld, miss_ema=%.4f\n",
                          (long long) rc_ticks, rc_tick_ms / rc_ticks, (double) rc_fills_started / rc_ticks,
-                         (double) rc_fills_done / rc_ticks, (double) rc_lands / rc_ticks);
+                         (long long) rc_fills_started, (double) rc_fills_done / rc_ticks, (long long) rc_fills_done,
+                         (double) rc_lands / rc_ticks, (long long) gp_admit_rejected, (long long) st.swaps,
+                         (double) gp_adapt.miss_ema);
         if (std::getenv("DS4_CPU_STATS") != nullptr && cpu_calls > 0) {
             const int thr = cpu_threads();
             for (int i = 0; i < 4; ++i)
