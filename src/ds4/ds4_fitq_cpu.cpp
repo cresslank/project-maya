@@ -672,32 +672,87 @@ FITQ_AVX512_ATTR static void strip_avx512(int8_t code, const uint8_t* strip_data
 }
 
 // AVX-512 VNNI path (single vpdpbusd per quad!)
+// Specializes TN=1..4 to keep accumulators and tile-decode constants register-resident (zero ZMM spills at TN=1)
+// and issues byte-normalized non-temporal prefetches (~1024 B ahead) so streaming cold-DRAM weights stay
+// near memory-bandwidth roofline without polluting L3 cache.
+template <int8_t Code>
+FITQ_VNNI_ATTR static inline void prefetch_tile_vnni_nta(const uint8_t* p) {
+    if constexpr (Code >= 0) {
+        constexpr int    kW[7]   = {16, 20, 24, 28, 32, 40, 48};
+        constexpr size_t tstride = (size_t) kW[Code] * 4u;
+        const char* pf = reinterpret_cast<const char*>(p);
+        _mm_prefetch(pf, _MM_HINT_NTA);
+        if constexpr (tstride > 64)  _mm_prefetch(pf + 64, _MM_HINT_NTA);
+        if constexpr (tstride > 128) _mm_prefetch(pf + 128, _MM_HINT_NTA);
+    } else {
+        (void) p;
+    }
+}
+
+template <int8_t Code, int TN>
+FITQ_VNNI_ATTR static inline void strip_avx512vnni_fixed(const uint8_t* strip_data, int64_t K, const int8_t* a_q,
+                                                         int32_t* acc_out) {
+    constexpr int     kW[7]   = {16, 20, 24, 28, 32, 40, 48};
+    constexpr size_t  tstride = (Code >= 0) ? (size_t) kW[Code >= 0 ? Code : 0] * 4u : 0u;
+    constexpr size_t  pf_raw  = (Code >= 0) ? (1024u / (tstride > 0u ? tstride : 64u)) : 0u;
+    constexpr int64_t pf_dist = (Code >= 0) ? (pf_raw > 4u ? (int64_t) pf_raw : 4) : 0;
+    const int64_t     tiles_k = K / 16;
+
+    __m512i acc[TN][4];
+    for (int t = 0; t < TN; ++t)
+        for (int g = 0; g < 4; ++g) acc[t][g] = _mm512_setzero_si512();
+
+    if constexpr (pf_dist > 0) {
+        const int64_t pmax = tiles_k < pf_dist ? tiles_k : pf_dist;
+        for (int64_t p = 0; p < pmax; ++p) prefetch_tile_vnni_nta<Code>(strip_data + (size_t) p * tstride);
+    }
+
+    for (int64_t tc = 0; tc < tiles_k; ++tc) {
+        if constexpr (pf_dist > 0) {
+            if (tc + pf_dist < tiles_k)
+                prefetch_tile_vnni_nta<Code>(strip_data + (size_t) (tc + pf_dist) * tstride);
+        }
+        __m512i q4[4];
+        if constexpr (Code < 0) load_plain_512(strip_data, K, tc, q4);
+        else decode_tile_avx512<Code>(strip_data + (size_t) tc * tstride, q4);
+        for (int t = 0; t < TN; ++t) {
+            const __m512i va = _mm512_broadcast_i32x4(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a_q + (int64_t) t * K + tc * 16)));
+            acc[t][0] = _mm512_dpbusd_epi32(acc[t][0], q4[0], va);
+            acc[t][1] = _mm512_dpbusd_epi32(acc[t][1], q4[1], va);
+            acc[t][2] = _mm512_dpbusd_epi32(acc[t][2], q4[2], va);
+            acc[t][3] = _mm512_dpbusd_epi32(acc[t][3], q4[3], va);
+        }
+    }
+
+    for (int t = 0; t < TN; ++t) {
+        store_quad_512(acc[t][0], 0, acc_out + t * 16 + 0);
+        store_quad_512(acc[t][1], 0, acc_out + t * 16 + 4);
+        store_quad_512(acc[t][2], 0, acc_out + t * 16 + 8);
+        store_quad_512(acc[t][3], 0, acc_out + t * 16 + 12);
+    }
+}
+
 template <int8_t Code>
 FITQ_VNNI_ATTR static void strip_avx512vnni_code(const uint8_t* strip_data, int64_t K, const int8_t* a_q,
                                                  const int32_t* xsum, int64_t nt, int32_t* acc_out) {
     (void) xsum;
-    constexpr int    kW[7]   = {16, 20, 24, 28, 32, 40, 48};
-    constexpr size_t tstride = (Code >= 0) ? (size_t) kW[Code >= 0 ? Code : 0] * 4u : 0u;
-    const int64_t    tiles_k = K / 16;
-
-    constexpr int64_t TB = 8;
-    for (int64_t t0 = 0; t0 < nt; t0 += TB) {
-        const int64_t tn = (nt - t0) < TB ? (nt - t0) : TB;
-        __m512i acc[TB][4];
-        for (int64_t t = 0; t < tn; ++t)
-            for (int g = 0; g < 4; ++g) acc[t][g] = _mm512_setzero_si512();
-        for (int64_t tc = 0; tc < tiles_k; ++tc) {
-            __m512i q4[4];
-            if constexpr (Code < 0) load_plain_512(strip_data, K, tc, q4);
-            else decode_tile_avx512<Code>(strip_data + (size_t) tc * tstride, q4);
-            for (int64_t t = 0; t < tn; ++t) {
-                const __m512i va = _mm512_broadcast_i32x4(
-                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(a_q + (t0 + t) * K + tc * 16)));
-                for (int g = 0; g < 4; ++g) acc[t][g] = _mm512_dpbusd_epi32(acc[t][g], q4[g], va);
-            }
+    int64_t t0 = 0;
+    while (t0 < nt) {
+        const int64_t rem = nt - t0;
+        if (rem >= 4) {
+            strip_avx512vnni_fixed<Code, 4>(strip_data, K, a_q + t0 * K, acc_out + t0 * 16);
+            t0 += 4;
+        } else if (rem == 3) {
+            strip_avx512vnni_fixed<Code, 3>(strip_data, K, a_q + t0 * K, acc_out + t0 * 16);
+            t0 += 3;
+        } else if (rem == 2) {
+            strip_avx512vnni_fixed<Code, 2>(strip_data, K, a_q + t0 * K, acc_out + t0 * 16);
+            t0 += 2;
+        } else {
+            strip_avx512vnni_fixed<Code, 1>(strip_data, K, a_q + t0 * K, acc_out + t0 * 16);
+            t0 += 1;
         }
-        for (int64_t t = 0; t < tn; ++t)
-            for (int g = 0; g < 4; ++g) store_quad_512(acc[t][g], 0, acc_out + (t0 + t) * 16 + 4 * g);
     }
 }
 

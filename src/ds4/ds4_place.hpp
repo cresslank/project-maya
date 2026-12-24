@@ -60,8 +60,11 @@ inline int fit_floor(int n_exp, int recent_n) { return std::min(n_exp, std::max(
 // the per-byte queue: one slot at a time to the layer whose next slot's share a byte is the largest, while the budget
 // holds it (a layer whose next one does not fit drops out; smaller ones may still).  slots[i] for q[i].  fit < 2:
 // the engine's queue.  fit 2: the floor first, then the split's prices; false (slots untouched) when the floor's
-// bytes are over the budget - the caller then places as at fit 1
-inline bool queue(const std::vector<QLayer>& q, double budget, int recent_n, int fit, std::vector<int>& slots) {
+// bytes are over the budget - the caller then places as at fit 1.  cost_exp (default 0.0): optional CPU-miss-cost
+// weighting where miss cost scales as unit^cost_exp (0.0 = pure hits/byte; 1.0 = equalizes ms/byte when CPU miss
+// time scales linearly with expert weight bytes).
+inline bool queue(const std::vector<QLayer>& q, double budget, int recent_n, int fit, std::vector<int>& slots,
+                  double cost_exp = 0.0) {
     std::vector<int> s(q.size(), 0);
     double used = 0;
     if (fit >= 2) {
@@ -77,9 +80,12 @@ inline bool queue(const std::vector<QLayer>& q, double budget, int recent_n, int
     for (size_t i = 0; i < q.size(); ++i) at[(size_t) q[i].il] = (int) i;
     // the price of layer i's slot k + 1 (it holds k): the k-th expert's share, or (fit 2) the share of the static it
     // adds, k - 1 - recent_n (a layer at its floor or above holds at least one)
+    const double inv_exp = std::clamp(1.0 - cost_exp, 0.0, 2.0);
     auto price = [&](size_t i, int k) {
         const int j = fit >= 2 ? std::clamp(k - 1 - std::max(0, recent_n), 0, q[i].n_exp - 1) : k;
-        return q[i].share[(size_t) j] / q[i].unit;
+        if (cost_exp == 0.0) return q[i].share[(size_t) j] / q[i].unit;
+        if (inv_exp == 0.0) return q[i].share[(size_t) j];
+        return q[i].share[(size_t) j] / std::pow(q[i].unit, inv_exp);
     };
     using Top = std::pair<double, int>;   // (the next slot's share a byte, layer)
     std::priority_queue<Top> pq;
