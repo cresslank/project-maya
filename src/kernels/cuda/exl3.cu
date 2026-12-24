@@ -2498,6 +2498,7 @@ __device__ __forceinline__ void store_acc(const float (&acc)[MT_T][2][4], float*
 
 struct GArgs {
     const uint8_t* wbase;     // expert e's blob at wbase + e * stride (dense: 0, the offsets are pointers)
+    const unsigned long long* eptr;   // optional per-expert device pointer table (null: wbase + e * stride)
     size_t stride;
     size_t tr[3], suh[3], svh[3];
     int ld[3];                // tiles per 16-row slice of each matrix
@@ -2537,7 +2538,7 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const EXL3_GRID_CONST
     const int ne = a.bounds != nullptr ? a.bounds[e + 1] - a.bounds[e] : a.m;
     const int r0 = e0 + rb * BM_T, nrows = min(BM_T, ne - rb * BM_T);
     if (nrows <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? reinterpret_cast<const uint8_t*>(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     const uint32_t* tr = (const uint32_t*) (blob + a.tr[0]);
     const uint16_t* suh = (const uint16_t*) (blob + a.suh[0]);
     const uint16_t* svh = (const uint16_t*) (blob + a.svh[0]);
@@ -2652,7 +2653,7 @@ __global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(c
     const int e0 = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
     const int r0 = e0 + rb * BM_T, nrows = min(BM_T, ne - rb * BM_T);
     if (nrows <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? reinterpret_cast<const uint8_t*>(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     const uint16_t* suh0 = (const uint16_t*) (blob + a.suh[0]);
     const uint16_t* suh1 = (const uint16_t*) (blob + a.suh[1]);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -2772,13 +2773,13 @@ __global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(c
             }
         }
     }
-    const uint16_t* svg = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[0]) + g * 128;
-    const uint16_t* svu = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[1]) + g * 128;
+    const uint16_t* svg = (const uint16_t*) (blob + a.svh[0]) + g * 128;
+    const uint16_t* svu = (const uint16_t*) (blob + a.svh[1]) + g * 128;
     float sv_g[4], sv_u[4], su_d[4];
     load_suh4(svg + lane * 4, sv_g);
     load_suh4(svu + lane * 4, sv_u);
     if (a.pre_rot_down) {
-        const uint16_t* sud = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.suh[2]) + g * 128;
+        const uint16_t* sud = (const uint16_t*) (blob + a.suh[2]) + g * 128;
         load_suh4(sud + lane * 4, su_d);
     }
     float gv_reg[BM_T / kWarps][4];
@@ -2855,7 +2856,7 @@ __global__ void __launch_bounds__(kThreads) hip_set_kernel(SetArgs a, const floa
     const int row = start - a.row0 + (int) blockIdx.x * kTok;
     const int nc = min(kTok, end - start - (int) blockIdx.x * kTok);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? reinterpret_cast<const uint8_t*>(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     if constexpr (gate_up) {
         Xin in;
         if (warp < nc) in.f = x + (size_t) idx[row + warp] * ldx;
@@ -2996,7 +2997,7 @@ __global__ void __launch_bounds__(kThreads) hip_scalar_set_kernel(SetArgs a, con
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? reinterpret_cast<const uint8_t*>(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     if constexpr (gate_up) {
         Xin in[(NR + 7) / 8];
         for (int j = 0; j < (NR + 7) / 8; ++j)
@@ -3547,7 +3548,7 @@ __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, 
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? reinterpret_cast<const uint8_t*>(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     auto gemm = [&](int r, const auto& in) -> const float* {
         const int ld = r < 2 ? a.n_ff / 16 : a.n_embd / 16, k1 = r < 2 ? a.n_embd : a.n_ff;
         block_gemm_w<K2, cb, K2, NR, Perm, Shaped>((const uint32_t*) (blob + a.lay.trellis[r]), ld, g * 8, 0, k1, in,
@@ -5213,6 +5214,7 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     tc::GArgs a{};
     a.wbase = sa.wbase;
+    a.eptr = sa.eptr;
     a.stride = sa.stride;
     for (int r = 0; r < 2; ++r) {
         a.tr[r] = sa.lay.trellis[r];
@@ -5293,6 +5295,7 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
     }
     tc::GArgs a{};
     a.wbase = sa.wbase;
+    a.eptr = sa.eptr;
     a.stride = sa.stride;
     a.tr[0] = sa.lay.trellis[2];
     a.suh[0] = sa.lay.suh[2];
