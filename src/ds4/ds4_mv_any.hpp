@@ -3,7 +3,53 @@
 // Shared by src/ds4/ds4_model.cu and tests/ds4_mv_any_test.cpp (CPU-only, no GPU headers).
 #pragma once
 
+#include <cstddef>
+
 namespace maya::ds4 {
+
+/// Slice a GEMV batch along columns into chunks of at most kMaxCols so backends with a per-launch column cap
+/// (e.g. EXL3 / GGUF kMaxMvCols = 16) serve windows up to kWin = 32 without extra kernel templates or OOB scratch.
+/// When every job already has ncol <= kMaxCols, forwards (j, n, pre) untouched with zero copying.
+template <int kMaxJobs, int kMaxCols, class Job, class Pre, class RunFn>
+bool mv_any_chunked(const Job* j, int n, const Pre* pre, RunFn&& run) {
+    if (n <= 0 || n > kMaxJobs) return false;
+    int max_c = 0;
+    for (int i = 0; i < n; ++i) {
+        if (j[i].ncol < 1) return false;
+        if (j[i].ncol > max_c) max_c = j[i].ncol;
+    }
+    if (max_c <= kMaxCols) return run(j, n, pre);
+    Job sub[kMaxJobs];
+    for (int c0 = 0; c0 < max_c; c0 += kMaxCols) {
+        int ns = 0;
+        int slice_c = 0;
+        for (int i = 0; i < n; ++i) {
+            if (c0 >= j[i].ncol) continue;
+            Job s = j[i];
+            if (s.m == nullptr || s.xf == nullptr || s.y == nullptr) return false;
+            const int nc = j[i].ncol - c0 < kMaxCols ? j[i].ncol - c0 : kMaxCols;
+            const size_t xcs = s.xf_cs != 0 ? s.xf_cs : (size_t) s.m->k;
+            const size_t ycs = s.y_cs != 0 ? s.y_cs : (size_t) s.m->n;
+            s.xf = s.xf + (size_t) c0 * xcs;
+            s.y = s.y + (size_t) c0 * ycs;
+            s.ncol = nc;
+            if (nc > slice_c) slice_c = nc;
+            sub[ns++] = s;
+        }
+        Pre sp{};
+        const Pre* p = nullptr;
+        if (pre != nullptr && c0 + slice_c <= pre->rows) {
+            sp = *pre;
+            sp.x = pre->x + (size_t) c0 * (size_t) pre->k;
+            sp.q = pre->q + (size_t) c0 * (size_t) pre->k;
+            sp.d = pre->d + (size_t) c0 * (size_t) (pre->k / 32);
+            sp.rows = slice_c;
+            p = &sp;
+        }
+        if (!run(sub, ns, p)) return false;
+    }
+    return true;
+}
 
 /// Run j[0..n) split by matrix format: jobs with fmt != 0 (GGUF / dense) go to dense_mv, jobs with fmt == 0 (EXL3)
 /// go to exl3_mv, each callback once with its jobs in their original order.  Homogeneous batches pass j through

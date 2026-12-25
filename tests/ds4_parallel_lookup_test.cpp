@@ -344,7 +344,8 @@ int main() {
         solo.observe_round_ms(4, 25.0);
         solo.observe_round_ms(4, std::numeric_limits<double>::quiet_NaN());
         solo.observe_round_ms(99, 30.0);
-        check(approx(solo.lookup_rate(16), low_r) && approx(solo.cost_ms(4), 25.0) && approx(solo.cost_ms(16), 30.0),
+        check(approx(solo.lookup_rate(16), low_r) && approx(solo.cost_ms(4), 25.0) &&
+                  approx(solo.cost_ms(DraftPolicy::kMaxT), 30.0),
               "observe_round_ms updates cost_ms, clamps t=99 to kMaxT, ignores NaN, preserves lookup_rate");
     }
 
