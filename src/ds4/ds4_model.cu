@@ -14,6 +14,7 @@
 #include "ds4_adapt.hpp"
 #include "ds4_ar_plan.hpp"
 #include "ds4_borrow.hpp"
+#include "ds4_kv_vmm.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_cpu_prefill_state.hpp"
@@ -1316,6 +1317,13 @@ struct Layer {
     // vram_base, [n_main, n_slots) in the tail region, xstep apart from xbase; pv_n: a run's VRAM slots - those past it
     // lie under the run's buffers (their experts streamed in like the CPU lane's, read back after it) - n_slots outside
     int n_main = 0, pv_n = 0;
+    int n_el_cap = 0, n_el_live = 0;            // (DS4_KV_ELASTIC) elastic VMM expert tail slots [n_slots, n_slots + n_el_live)
+    uint8_t* el_base = nullptr;
+    std::vector<int> el_experts;                // hottest [0] -> coldest [n_el_cap - 1]
+    std::vector<float> el_score;                // profile share/byte for each el_experts[j]
+#if !defined(MAYA_USE_HIP)
+    kv_vmm::ExpertSlab el_slab;
+#endif
     uint8_t* xbase = nullptr;
     size_t xstep = 0;
     // a prompt read in parts that keeps its lend between them (lend_hold): expert -> 1 while its slot lies under the
@@ -2505,6 +2513,19 @@ struct Model::Impl {
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
     std::vector<int> sq_base;
+    // ---- DS4_KV_ELASTIC=1: CUDA VMM elastic KV caches + shrinkable expert tail slabs (single-GPU EXL3)
+    bool kv_elastic = false;
+    int64_t kv_elastic_init = 65536;
+    int64_t kv_elastic_step = 65536;
+    size_t kv_unmapped_max_bytes = 0;
+    std::vector<int64_t> kv_seq_mapped_toks;
+    struct ElEvicted { int li = 0, slot = 0, e = 0; };
+    std::vector<ElEvicted> el_evicted_stack;
+#if !defined(MAYA_USE_HIP)
+    kv_vmm::ChunkPool kv_pool;
+    // Indexed by (seq * srcs.size() + src_idx)
+    std::vector<kv_vmm::ElasticBuf> kv_ckv_bufs, kv_ik_bufs;
+#endif
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
     // ... as loaded (--no-expert-cache: what the flow's early reads go by, so a prompt is streamed and summed in the
@@ -3687,6 +3708,17 @@ struct Model::Impl {
         }
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
+#if !defined(MAYA_USE_HIP)
+        if (kv_elastic) {
+            kv_ckv_bufs.clear();
+            kv_ik_bufs.clear();
+            for (Layer& l : L) {
+                l.el_slab.release();
+                l.el_base = nullptr;
+            }
+            kv_pool.release_free();
+        }
+#endif
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -3894,6 +3926,7 @@ struct Model::Impl {
     // VRAM slot s of layer l, member x's part of it: u bytes a slot in its own allocation, the tail's xstep apart
     static uint8_t* sat(const Layer& l, const Layer& x, int s, size_t u) {
         if (!l.maddr.empty()) return l.maddr[(size_t) s];   // (a mixed layer: slot s = expert s, in its class's arena)
+        if (s >= l.n_slots && x.el_base != nullptr) return x.el_base + (size_t) (s - l.n_slots) * u;
         return s < l.n_main ? x.vram_base + (size_t) s * u : x.xbase + (size_t) (s - l.n_main) * x.xstep;
     }
     // the members of a group of nm that take heads: the most the heads and the wo_a groups split among evenly (64
@@ -7057,6 +7090,62 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
+#if !defined(MAYA_USE_HIP)
+                if (di == 0 && &s == &srcs[0]) {
+                    const int kv_el_env = tri_of(ds4_env("DS4_KV_ELASTIC"));
+                    if (kv_el_env == 1 && devs.size() == 1 && groups.size() == 1 && groups[0].mem.size() == 1 &&
+                        helper_n == 0 && !pk.gguf && !pk.fitq && !file_experts && !part_srv && !front_only &&
+                        o.remote_part.empty() && !rh_lead && !rh_serve && vmm::api().ok) {
+                        const char* iv = ds4_env("DS4_KV_ELASTIC_INIT");
+                        const char* sv = ds4_env("DS4_KV_ELASTIC_STEP");
+                        const int64_t raw_init = (iv && *iv) ? std::atoll(iv) : 65536;
+                        const int64_t raw_step = (sv && *sv) ? std::atoll(sv) : 65536;
+                        kv_elastic_init = std::max<int64_t>(8192, std::min<int64_t>(o.max_context, raw_init));
+                        kv_elastic_step = std::max<int64_t>(8192, raw_step);
+                        if (o.max_context > kv_elastic_init) {
+                            std::string vwhy;
+                            if (kv_pool.init(d.id, vwhy)) {
+                                kv_elastic = true;
+                                kv_ckv_bufs.resize((size_t) std::max(1, o.seqs) * srcs.size());
+                                kv_ik_bufs.resize((size_t) std::max(1, o.seqs) * srcs.size());
+                                kv_seq_mapped_toks.assign((size_t) std::max(1, o.seqs), kv_elastic_init);
+                                kv_unmapped_max_bytes = 0;
+                                std::fprintf(stderr, "ds4: elastic VMM KV on (DS4_KV_ELASTIC=1, init=%lld, step=%lld, gran=%.1f MiB)\n",
+                                             (long long) kv_elastic_init, (long long) kv_elastic_step, kv_pool.gran / 1048576.0);
+                            } else {
+                                std::fprintf(stderr, "ds4: DS4_KV_ELASTIC=1 unavailable (%s); using static KV\n", vwhy.c_str());
+                            }
+                        }
+                    }
+                }
+                if (kv_elastic && di == 0) {
+                    const size_t j = (size_t) (&s - &srcs[0]);
+                    const size_t rdiv = (size_t) std::max(1, s.ratio);
+                    const size_t init_rows =
+                        std::min<size_t>((size_t) s.cap, (size_t) ((kv_elastic_init + (int64_t) rdiv - 1) / (int64_t) rdiv + 1));
+                    if (s.ckv[di] != nullptr) {
+                        std::string vwhy;
+                        if (!kv_ckv_bufs[j].init(kv_pool, (size_t) s.cap * ckv_rb(), init_rows * ckv_rb(), vwhy)) {
+                            err = "DS4_KV_ELASTIC ckv[0]: " + vwhy;
+                            return false;
+                        }
+                        s.ckv[di] = (uint8_t*) kv_ckv_bufs[j].ptr;
+                        d.caches += kv_ckv_bufs[j].mapped_bytes();
+                        kv_unmapped_max_bytes += kv_ckv_bufs[j].unmapped_bytes();
+                    }
+                    if (s.ik[di] != nullptr) {
+                        std::string vwhy;
+                        if (!kv_ik_bufs[j].init(kv_pool, (size_t) s.cap * ik_rb(), init_rows * ik_rb(), vwhy)) {
+                            err = "DS4_KV_ELASTIC ik[0]: " + vwhy;
+                            return false;
+                        }
+                        s.ik[di] = (uint8_t*) kv_ik_bufs[j].ptr;
+                        d.caches += kv_ik_bufs[j].mapped_bytes();
+                        kv_unmapped_max_bytes += kv_ik_bufs[j].unmapped_bytes();
+                    }
+                    continue;
+                }
+#endif
                 if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
                     return false;
                 if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
@@ -10754,6 +10843,11 @@ struct Model::Impl {
         if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, L0.pv_n, T, err)
                     : run_vram(d, c, L0, vx, vx, b.data(), v_done, L0.pv_n, T, err)))
             return false;
+        if (kv_elastic && L0.n_el_live > 0 && vx.el_base != nullptr) {
+            const int el_v0 = L0.pv_n + (int) L0.host_list.size();
+            if (!run_set(d, c, vx, vx.el_base, el_v0, unit(vx), c.bounds, b.data(), el_v0, el_v0 + L0.n_el_live, T, err))
+                return false;
+        }
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
             if (!flow_unpin(c.items.front())) break;
             c.items.pop_front();
@@ -12240,6 +12334,104 @@ struct Model::Impl {
         } fit_note;
         if (recent_fit > 0 && o.verbose) std::fprintf(stderr, "ds4: DS4_RECENT_FIT=%d, each layer:\n", recent_fit);
         std::vector<bool> dev_tight(devs.size(), false);
+        // DS4_KV_ELASTIC: carve the coldest static trunk experts out into separate shrinkable VMM ExpertSlabs
+        // (slots [l.n_slots, l.n_slots + k_el)), guaranteeing total reclaimable bytes >= kv_unmapped_max_bytes
+        // without touching vram_base, spare_vram, rc_base, Dev::tail, or cache_tick.
+        std::vector<int> el_k(L.size(), 0);
+#if !defined(MAYA_USE_HIP)
+        if (kv_elastic) {
+            bool all_ok = true;
+            for (const Layer& l : L)
+                if (!l.mtp && (l.n_cls > 1 || l.nm != 1 || l.dev != 0 || l.vram_mxp2)) all_ok = false;
+            if (!all_ok) {
+                err = "DS4_KV_ELASTIC=1 requires single-GPU uniform trunk layers";
+                return false;
+            }
+            auto eff_res_of = [&](const Layer& l) -> int {
+                if (o.expert_cache && l.n_vram >= 2 && l.n_vram < l.n_exp) {
+                    const int r = (recent_n > 0 && l.n_vram - 1 - recent_n >= 1) ? recent_n : 0;
+                    return 1 + r;
+                }
+                return 0;
+            };
+            std::vector<std::vector<int>> lord(L.size());
+            std::vector<std::vector<float>> lsh(L.size());
+            using ElCand = std::pair<float, int>;   // (neg score so max-heap pops lowest score first)
+            std::priority_queue<ElCand> pq;
+            for (const Layer& l : L) {
+                if (l.mtp) continue;
+                const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                double sum = 0;
+                for (int e = 0; e < l.n_exp; ++e) sum += p[e];
+                lord[(size_t) l.il].resize((size_t) l.n_exp);
+                std::iota(lord[(size_t) l.il].begin(), lord[(size_t) l.il].end(), 0);
+                std::stable_sort(lord[(size_t) l.il].begin(), lord[(size_t) l.il].end(),
+                                 [&](int a, int b) { return p[a] > p[b]; });
+                lsh[(size_t) l.il].resize((size_t) l.n_exp);
+                const float u_mb = (float) (unit(l) / 1e6);
+                for (int i = 0; i < l.n_exp; ++i) {
+                    const int e = lord[(size_t) l.il][(size_t) i];
+                    lsh[(size_t) l.il][(size_t) i] =
+                        (float) ((0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp) / std::max(0.01f, u_mb));
+                }
+                const int min_keep = std::max(2 + recent_n, n_tail[(size_t) l.il] + 2);
+                if (l.n_vram > min_keep) {
+                    const int eff_r = eff_res_of(l);
+                    pq.push({-lsh[(size_t) l.il][(size_t) std::max(0, l.n_vram - 1 - eff_r)], l.il});
+                }
+            }
+            const size_t gran = kv_pool.gran;
+            const size_t target_reclaim = kv_unmapped_max_bytes + 40 * gran;
+            auto cur_reclaim = [&]() -> size_t {
+                size_t tot = 0;
+                for (const Layer& l : L)
+                    if (!l.mtp && el_k[(size_t) l.il] > 0)
+                        tot += kv_vmm::align_up((size_t) el_k[(size_t) l.il] * unit(l), gran);
+                return tot;
+            };
+            while (!pq.empty() && cur_reclaim() < target_reclaim) {
+                const int il = pq.top().second;
+                pq.pop();
+                Layer& l = L[(size_t) il];
+                const int min_keep = std::max(2 + recent_n, n_tail[(size_t) il] + 2);
+                if (l.n_vram <= min_keep) continue;
+                --l.n_vram;
+                ++el_k[(size_t) il];
+                if (l.n_vram > min_keep) {
+                    const int eff_r = eff_res_of(l);
+                    pq.push({-lsh[(size_t) il][(size_t) std::max(0, l.n_vram - 1 - eff_r)], il});
+                }
+            }
+            // Trim static n_vram by the 2 MiB VMM alignment slack across el_slabs so cold-start VRAM keeps reserve-mib headroom.
+            size_t vmm_pad_bytes = 0;
+            for (const Layer& l : L) {
+                if (l.mtp || el_k[(size_t) l.il] <= 0) continue;
+                const size_t raw_b = (size_t) el_k[(size_t) l.il] * unit(l);
+                vmm_pad_bytes += kv_vmm::align_up(raw_b, gran) - raw_b;
+            }
+            size_t trimmed_bytes = 0;
+            while (!pq.empty() && trimmed_bytes < vmm_pad_bytes) {
+                const int il = pq.top().second;
+                pq.pop();
+                Layer& l = L[(size_t) il];
+                const int min_keep = std::max(2 + recent_n, n_tail[(size_t) il] + 2);
+                if (l.n_vram <= min_keep) continue;
+                --l.n_vram;
+                trimmed_bytes += unit(l);
+                if (l.n_vram > min_keep) {
+                    const int eff_r = eff_res_of(l);
+                    pq.push({-lsh[(size_t) il][(size_t) std::max(0, l.n_vram - 1 - eff_r)], il});
+                }
+            }
+            const size_t got_reclaim = cur_reclaim();
+            if (got_reclaim < kv_unmapped_max_bytes) {
+                err = "DS4_KV_ELASTIC=1: insufficient shrinkable expert tail (" +
+                      std::to_string(got_reclaim >> 20) + " MiB < " +
+                      std::to_string(kv_unmapped_max_bytes >> 20) + " MiB unmapped KV)";
+                return false;
+            }
+        }
+#endif
         for (Layer& l : L) {
             // the hottest experts of the profile first, then by index
             std::vector<int> order((size_t) l.n_exp);
@@ -12565,6 +12757,64 @@ struct Model::Impl {
                 CK(cudaMemcpy(x.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
             }
         }
+#if !defined(MAYA_USE_HIP)
+        if (kv_elastic) {
+            Dev& d = devs[0];
+            cudaSetDevice(d.id);
+            int tot_el = 0;
+            size_t tot_el_b = 0;
+            for (Layer& l : L) {
+                if (l.mtp || el_k[(size_t) l.il] <= 0) continue;
+                int k = el_k[(size_t) l.il];
+                const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                double sum = 0;
+                for (int e = 0; e < l.n_exp; ++e) sum += p[e];
+                std::vector<int> ord((size_t) l.n_exp);
+                std::iota(ord.begin(), ord.end(), 0);
+                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return p[a] > p[b]; });
+                const float u_mb = (float) (unit(l) / 1e6);
+                l.el_experts.clear();
+                l.el_score.clear();
+                l.el_experts.reserve((size_t) k);
+                l.el_score.reserve((size_t) k);
+                for (int e : ord) {
+                    if ((int) l.el_experts.size() >= k) break;
+                    if (l.slot[(size_t) e] >= 0) continue;
+                    l.el_experts.push_back(e);
+                    l.el_score.push_back(
+                        (float) ((0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp) / std::max(0.01f, u_mb)));
+                }
+                if ((int) l.el_experts.size() < k) k = (int) l.el_experts.size();
+                if (k <= 0) continue;
+                const size_t full_b = (size_t) k * unit(l);
+                std::string vwhy;
+                if (!l.el_slab.init(kv_pool, full_b, 0, vwhy)) {
+                    err = "DS4_KV_ELASTIC layer " + std::to_string(l.il) + " el_slab: " + vwhy;
+                    return false;
+                }
+                l.el_base = (uint8_t*) l.el_slab.ptr;
+                l.n_el_cap = k;
+                l.n_el_live = k;
+                d.experts += l.el_slab.mapped_bytes();
+                tot_el += k;
+                tot_el_b += l.el_slab.mapped_bytes();
+                std::vector<unsigned long long> tab((size_t) l.n_exp, 0ull);
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] >= 0) tab[(size_t) e] = (unsigned long long) sat(l, l, l.slot[(size_t) e], unit(l));
+                for (int j = 0; j < k; ++j) {
+                    const int e = l.el_experts[(size_t) j];
+                    const int sl = l.n_slots + j;
+                    l.slot[(size_t) e] = sl;
+                    if (l.nm == 1) set_vm(l, e, sl);
+                    tab[(size_t) e] = (unsigned long long) sat(l, l, sl, unit(l));
+                }
+                CK(cudaMemcpy(l.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
+            }
+            std::fprintf(stderr,
+                         "ds4: elastic VMM expert tail: %d experts (%.2f GB mapped) covering %.2f GB unmapped KV VA (gran=%.1f MiB)\n",
+                         tot_el, tot_el_b / 1e9, kv_unmapped_max_bytes / 1e9, kv_pool.gran / 1048576.0);
+        }
+#endif
         {
             uint64_t exl3_huge_need = 0;
             size_t exl3_host_parts = 0;
@@ -12623,11 +12873,13 @@ struct Model::Impl {
                         host_maps.emplace_back(m, got);
                         int hi = 0;
                         for (int e = 0; e < l.n_exp; ++e)
-                            if (l.slot[(size_t) e] < 0) l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hls[X].bytes;
+                            if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.n_slots)
+                                l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + (size_t) (hi++) * l.hls[X].bytes;
                         if (l.spare_vram >= 0) l.spare_host[(size_t) X] = (uint8_t*) m + (size_t) hi * l.hls[X].bytes;
                     }
                     for (int e = 0; e < l.n_exp; ++e)
-                        if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = l.hh[(size_t) e][0];
+                        if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.n_slots)
+                            l.host[(size_t) e] = l.hh[(size_t) e][0];
                 }
                 host_maps_all_huge = (huge_parts == exl3_host_parts);
                 if (huge_parts > 0)
@@ -14735,9 +14987,10 @@ struct Model::Impl {
                             failed.store(true);
                             break;
                         }
-                        if (drop_cache)
+                        if (drop_cache && l.slot[(size_t) e] < l.n_slots)
                             os::advise(pk.fds[(size_t) l.region_file[(size_t) e]], l.region_off[(size_t) e], l.region_bytes[(size_t) e], false);
-                    } else if (!file_experts) {
+                    }
+                    if (!file_experts && (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.n_slots)) {
                         for (int X = 0; X < NH; ++X) repack_part(l, region.data(), X, l.hh[(size_t) e][(size_t) X]);
                         const int pi = (!preseed.empty() && (size_t) l.il < preseed.size() &&
                                         (size_t) e < preseed[(size_t) l.il].size())
@@ -14842,7 +15095,7 @@ struct Model::Impl {
                         if (a < 0) a = l.il;
                         if (l.back) a2 = l.il;
                         b = l.il;
-                        ev += l.n_vram;
+                        ev += l.n_vram + l.n_el_live;
                         et += l.n_exp;
                     }
             char two[40] = "";
@@ -14888,7 +15141,7 @@ struct Model::Impl {
         int nh = 0;
         size_t hb_ = 0;
         for (const Layer& l : L) {
-            int cpu_l = l.n_exp - l.n_vram;
+            int cpu_l = l.n_exp - l.n_vram - l.n_el_live;
             if (pk.fitq && !l.slot.empty()) {
                 cpu_l = 0;
                 for (int e = 0; e < l.n_exp; ++e) if (l.slot[(size_t) e] < 0) ++cpu_l;
@@ -15369,6 +15622,35 @@ struct Model::Impl {
                         continue;
                     }
                     Dev& d = devs[di];
+#if !defined(MAYA_USE_HIP)
+                    if (kv_elastic && di == 0) {
+                        const size_t bi = (size_t) s * srcs.size() + j;
+                        const size_t rdiv = (size_t) std::max(1, sr.ratio);
+                        const size_t init_rows =
+                            std::min<size_t>((size_t) sr.cap, (size_t) ((kv_elastic_init + (int64_t) rdiv - 1) / (int64_t) rdiv + 1));
+                        if (sr.ckv[di] != nullptr) {
+                            std::string vwhy;
+                            if (!kv_ckv_bufs[bi].init(kv_pool, (size_t) sr.cap * ckv_rb(), init_rows * ckv_rb(), vwhy)) {
+                                err = "DS4_KV_ELASTIC ckv[" + std::to_string(s) + "]: " + vwhy;
+                                return false;
+                            }
+                            q.ckv[j][di] = (uint8_t*) kv_ckv_bufs[bi].ptr;
+                            d.caches += kv_ckv_bufs[bi].mapped_bytes();
+                            kv_unmapped_max_bytes += kv_ckv_bufs[bi].unmapped_bytes();
+                        }
+                        if (sr.ik[di] != nullptr) {
+                            std::string vwhy;
+                            if (!kv_ik_bufs[bi].init(kv_pool, (size_t) sr.cap * ik_rb(), init_rows * ik_rb(), vwhy)) {
+                                err = "DS4_KV_ELASTIC ik[" + std::to_string(s) + "]: " + vwhy;
+                                return false;
+                            }
+                            q.ik[j][di] = (uint8_t*) kv_ik_bufs[bi].ptr;
+                            d.caches += kv_ik_bufs[bi].mapped_bytes();
+                            kv_unmapped_max_bytes += kv_ik_bufs[bi].unmapped_bytes();
+                        }
+                        continue;
+                    }
+#endif
                     if (sr.ckv[di] != nullptr && !dalloc(d, q.ckv[j][di], (size_t) sr.cap * ckv_rb(), err, &d.caches))
                         return false;
                     if (sr.ik[di] != nullptr && !dalloc(d, q.ik[j][di], (size_t) sr.cap * ik_rb(), err, &d.caches))
@@ -15458,6 +15740,206 @@ struct Model::Impl {
         return sqs.empty() || s == sq_bound ? toks : sqs[(size_t) s].toks;
     }
 
+    bool ensure_kv_mapped(int s, int64_t need_pos, std::string& err) {
+#if !defined(MAYA_USE_HIP)
+        if (!kv_elastic || s < 0 || (size_t) s >= kv_seq_mapped_toks.size()) return true;
+        if (need_pos <= kv_seq_mapped_toks[(size_t) s]) return true;
+        const int64_t target = std::min<int64_t>(o.max_context, ((need_pos + kv_elastic_step - 1) / kv_elastic_step) * kv_elastic_step);
+        if (target <= kv_seq_mapped_toks[(size_t) s]) return true;
+        size_t need_chunks = 0;
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            const size_t bi = (size_t) s * srcs.size() + j;
+            const size_t rdiv = (size_t) std::max(1, srcs[j].ratio);
+            const size_t rows =
+                std::min<size_t>((size_t) srcs[j].cap, (size_t) ((target + (int64_t) rdiv - 1) / (int64_t) rdiv + 1));
+            if (kv_ckv_bufs[bi].ptr) need_chunks += kv_ckv_bufs[bi].chunks_needed_for(rows * ckv_rb());
+            if (kv_ik_bufs[bi].ptr) need_chunks += kv_ik_bufs[bi].chunks_needed_for(rows * ik_rb());
+        }
+        if (need_chunks > 0) {
+            struct Unflush {
+                std::atomic<bool>& f;
+                ~Unflush() { f.store(false, std::memory_order_release); }
+            } unflush_{copy_flush};
+            const bool rc = rc_in_tail();
+            if (rc) copy_flush.store(true, std::memory_order_release);
+            cache_drain();
+            if (ln_one || ln_land || rc) rc_drain(rc);
+            Dev& d = devs[0];
+            cudaSetDevice(d.id);
+            CK(cudaDeviceSynchronize());
+            int evicted = 0;
+            while (kv_pool.free_h.size() < need_chunks) {
+                int best_li = -1;
+                float best_sc = 1e30f;
+                for (const Layer& l : L) {
+                    if (l.mtp || l.n_el_live <= 0) continue;
+                    const float sc = l.el_score[(size_t) (l.n_el_live - 1)];
+                    if (sc < best_sc) {
+                        best_sc = sc;
+                        best_li = l.il;
+                    }
+                }
+                if (best_li < 0) {
+                    err = "DS4_KV_ELASTIC: out of shrinkable elastic experts";
+                    return false;
+                }
+                Layer& l = L[(size_t) best_li];
+                const int idx = l.n_el_live - 1;
+                const int e = l.el_experts[(size_t) idx];
+                const int sl = l.n_slots + idx;
+                l.slot[(size_t) e] = -1;
+                l.vm[(size_t) e] = {};
+                const unsigned long long zero = 0ull;
+                CK(cudaMemcpy(l.vram_tab + e, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+                l.n_el_live = idx;
+                const size_t old_b = l.el_slab.mapped_bytes();
+                l.el_slab.shrink_to(kv_pool, (size_t) l.n_el_live * unit(l));
+                d.experts -= (old_b - l.el_slab.mapped_bytes());
+                el_evicted_stack.push_back({best_li, sl, e});
+                ++evicted;
+            }
+            std::string vwhy;
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                const size_t bi = (size_t) s * srcs.size() + j;
+                const size_t rdiv = (size_t) std::max(1, srcs[j].ratio);
+                const size_t rows =
+                    std::min<size_t>((size_t) srcs[j].cap, (size_t) ((target + (int64_t) rdiv - 1) / (int64_t) rdiv + 1));
+                if (kv_ckv_bufs[bi].ptr) {
+                    const size_t old_b = kv_ckv_bufs[bi].mapped_bytes();
+                    if (!kv_ckv_bufs[bi].grow_to(kv_pool, rows * ckv_rb(), vwhy)) {
+                        err = "DS4_KV_ELASTIC grow ckv: " + vwhy;
+                        return false;
+                    }
+                    d.caches += (kv_ckv_bufs[bi].mapped_bytes() - old_b);
+                }
+                if (kv_ik_bufs[bi].ptr) {
+                    const size_t old_b = kv_ik_bufs[bi].mapped_bytes();
+                    if (!kv_ik_bufs[bi].grow_to(kv_pool, rows * ik_rb(), vwhy)) {
+                        err = "DS4_KV_ELASTIC grow ik: " + vwhy;
+                        return false;
+                    }
+                    d.caches += (kv_ik_bufs[bi].mapped_bytes() - old_b);
+                }
+            }
+            std::fprintf(stderr, "ds4: elastic KV seq %d grew to %lld tokens (evicted %d tail experts, %zu free pool chunks)\n",
+                         s, (long long) target, evicted, kv_pool.free_h.size());
+        }
+        kv_seq_mapped_toks[(size_t) s] = target;
+#else
+        (void) s; (void) need_pos; (void) err;
+#endif
+        return true;
+    }
+
+    void maybe_shrink_kv(int s) {
+#if !defined(MAYA_USE_HIP)
+        if (!kv_elastic || s < 0 || (size_t) s >= kv_seq_mapped_toks.size()) return;
+        if (kv_seq_mapped_toks[(size_t) s] <= kv_elastic_init) return;
+        struct Unflush {
+            std::atomic<bool>& f;
+            ~Unflush() { f.store(false, std::memory_order_release); }
+        } unflush_{copy_flush};
+        const bool rc = rc_in_tail();
+        if (rc) copy_flush.store(true, std::memory_order_release);
+        cache_drain();
+        if (ln_one || ln_land || rc) rc_drain(rc);
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
+        (void) cudaDeviceSynchronize();
+        size_t freed_chunks = 0;
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            const size_t bi = (size_t) s * srcs.size() + j;
+            const size_t rdiv = (size_t) std::max(1, srcs[j].ratio);
+            const size_t rows =
+                std::min<size_t>((size_t) srcs[j].cap, (size_t) ((kv_elastic_init + (int64_t) rdiv - 1) / (int64_t) rdiv + 1));
+            if (kv_ckv_bufs[bi].ptr) {
+                const size_t old_b = kv_ckv_bufs[bi].mapped_bytes();
+                freed_chunks += kv_ckv_bufs[bi].shrink_to(kv_pool, rows * ckv_rb());
+                d.caches -= (old_b - kv_ckv_bufs[bi].mapped_bytes());
+            }
+            if (kv_ik_bufs[bi].ptr) {
+                const size_t old_b = kv_ik_bufs[bi].mapped_bytes();
+                freed_chunks += kv_ik_bufs[bi].shrink_to(kv_pool, rows * ik_rb());
+                d.caches -= (old_b - kv_ik_bufs[bi].mapped_bytes());
+            }
+        }
+        kv_seq_mapped_toks[(size_t) s] = kv_elastic_init;
+        int restored = 0;
+        std::vector<uint8_t> blob;
+        while (!el_evicted_stack.empty()) {
+            const ElEvicted top = el_evicted_stack.back();
+            Layer& l = L[(size_t) top.li];
+            if (l.n_el_live >= l.n_el_cap) {
+                el_evicted_stack.pop_back();
+                continue;
+            }
+            int cand = -1;
+            if (top.e >= 0 && top.e < l.n_exp && l.slot[(size_t) top.e] < 0 && l.hh[(size_t) top.e][0] != nullptr &&
+                !helper_owned(l, top.e)) {
+                cand = top.e;
+            } else {
+                float best_h = -1.0f;
+                uint32_t best_p = 0;
+                const uint32_t* pr = prof.empty() ? nullptr : prof.data() + (size_t) l.il * g.n_exp;
+                for (int c = 0; c < l.n_exp; ++c) {
+                    if (l.slot[(size_t) c] >= 0 || l.hh[(size_t) c][0] == nullptr || helper_owned(l, c)) continue;
+                    const float h = c < (int) l.heat.size() ? l.heat[(size_t) c] : 0.0f;
+                    const uint32_t pc = pr ? pr[c] : 0u;
+                    if (cand < 0 || h > best_h || (h == best_h && pc > best_p)) {
+                        cand = c;
+                        best_h = h;
+                        best_p = pc;
+                    }
+                }
+            }
+            if (cand < 0) {
+                el_evicted_stack.pop_back();
+                continue;
+            }
+            const int idx = l.n_el_live;
+            const size_t want_b = (size_t) (idx + 1) * unit(l);
+            const size_t need = l.el_slab.chunks_needed_for(want_b);
+            if (kv_pool.free_h.size() < need) break;
+            std::string vwhy;
+            const size_t old_b = l.el_slab.mapped_bytes();
+            if (!l.el_slab.grow_to(kv_pool, want_b, vwhy)) break;
+            d.experts += (l.el_slab.mapped_bytes() - old_b);
+            const int sl = l.n_slots + idx;
+            uint8_t* dst = sat(l, l, sl, unit(l));
+            blob.resize(l.blob);
+            parts_to_blob(l, l.hh[(size_t) cand], blob.data());
+            if (cudaMemcpy(dst, blob.data(), l.blob, cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaGetLastError();
+                const size_t cur_b = l.el_slab.mapped_bytes();
+                l.el_slab.shrink_to(kv_pool, (size_t) l.n_el_live * unit(l));
+                d.experts -= (cur_b - l.el_slab.mapped_bytes());
+                break;
+            }
+            double sum = 0.0;
+            const uint32_t* pr = prof.empty() ? nullptr : prof.data() + (size_t) l.il * g.n_exp;
+            if (pr) {
+                for (int i = 0; i < l.n_exp; ++i) sum += pr[i];
+            }
+            const float u_mb = (float) (unit(l) / 1e6);
+            l.el_experts[(size_t) idx] = cand;
+            l.el_score[(size_t) idx] =
+                (float) ((0.9 * (pr && sum > 0 ? pr[cand] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp) / std::max(0.01f, u_mb));
+            l.slot[(size_t) cand] = sl;
+            if (l.nm == 1) set_vm(l, cand, sl);
+            const unsigned long long addr = (unsigned long long) dst;
+            (void) cudaMemcpy(l.vram_tab + cand, &addr, sizeof(addr), cudaMemcpyHostToDevice);
+            ++l.n_el_live;
+            el_evicted_stack.pop_back();
+            ++restored;
+        }
+        (void) cudaDeviceSynchronize();
+        std::fprintf(stderr, "ds4: elastic KV seq %d shrunk to %lld tokens (freed %zu chunks, restored %d tail experts)\n",
+                     s, (long long) kv_elastic_init, freed_chunks, restored);
+#else
+        (void) s;
+#endif
+    }
+
     void reset() {
         const bool skip_gpu = is_drain_broken();
         if (!skip_gpu && part_link()) part_mirror(part::kReset, part::Writer());
@@ -15488,6 +15970,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        if (kv_elastic) maybe_shrink_kv(sqs.empty() ? 0 : sq_bound);
     }
 
     // the state at pos into checkpoint `slot` (the window rings and the compressors' partial groups: the rest of the
@@ -15963,6 +16446,7 @@ struct Model::Impl {
                 }
             }
         }
+        if (kv_elastic && !ensure_kv_mapped(sqs.empty() ? 0 : sq_bound, n_pos + 16, err)) return false;
         for (Dev& d : devs) {   // (their work ends before the state is written over)
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
@@ -19198,7 +19682,7 @@ struct Model::Impl {
                 int cold = -1;   // (of the layer's own slots: a recent slot's expert stays)
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int sl = l.slot[(size_t) e];
-                    if (sl >= 0 && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
+                    if (sl >= 0 && sl < l.n_slots && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
                         (cold < 0 || l.heat[(size_t) e] < l.heat[(size_t) cold]))
                         cold = e;
                 }
@@ -28521,6 +29005,9 @@ struct Model::Impl {
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
         if (hpp && !side && !hp_ensure(*stage, d, c.C, err)) return false;
+        const bool use_el = kv_elastic && L0.n_el_live > 0 && L0.el_base != nullptr && !hpp;
+        const int hp_v0 = L0.pv_n + (int) L0.host_list.size();
+        const int n_vs = hp_v0 + (hpp ? L0.hp_n : use_el ? L0.n_el_live : 0);
         if (l.n_exp <= 512) {
             VsPack512 vp{};
             std::memcpy(vp.v, l.vs_pin, (size_t) l.n_exp * 4);
@@ -28929,6 +29416,8 @@ struct Model::Impl {
             v_done = std::max(v_done, v_to);
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
+        if (use_el && !run_set(d, c, l, l.el_base, hp_v0, unit(l), c.bounds, b.data(), hp_v0, hp_v0 + L0.n_el_live, T, err))
+            return false;
         if (hp_ran && !hp_join(*stage, d, c, T, err)) return false;
         if (L0.yc_n > 0 && wp.k + 1 == wp.nk) {
             if (!yc_trigger_restore(di, L0.il, err)) return false;
@@ -29004,10 +29493,12 @@ struct Model::Impl {
         for (Layer& l : L) {
             if (l.mtp || l.vs_pin == nullptr) continue;
             const bool use_hp = hp_on && l.hp_n > 0 && l.hp_base != nullptr && l.hp_vs_dev != nullptr && l.nm == 1 && l.n_cls == 1;
+            const bool use_el = kv_elastic && l.n_el_live > 0 && l.el_base != nullptr && !use_hp;
             l.host_list.clear();
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) {
                     if (use_hp && l.hp_slot[(size_t) e] >= 0) continue;
+                    if (use_el && l.slot[(size_t) e] >= l.n_slots && l.slot[(size_t) e] < l.n_slots + l.n_el_live) continue;
                     l.host_list.push_back(e);
                 }
             // (the experts' outputs are summed in the virtual slots' order: with --no-expert-cache by the profile as
@@ -29024,6 +29515,9 @@ struct Model::Impl {
                 for (int e = 0; e < l.n_exp; ++e) {
                     if (l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n) x.vs_pin[e] = l.slot[(size_t) e];
                     else if (use_hp && l.hp_slot[(size_t) e] >= 0) x.vs_pin[e] = hp_v0 + l.hp_slot[(size_t) e];
+                    else if (use_el && l.slot[(size_t) e] >= l.n_slots && l.slot[(size_t) e] < l.n_slots + l.n_el_live)
+                        x.vs_pin[e] = hp_v0 + (l.slot[(size_t) e] - l.n_slots);
+                    else x.vs_pin[e] = l.pv_n + j++;
                 }
                 for (size_t j = 0; j < l.host_list.size(); ++j)
                     x.vs_pin[l.host_list[j]] = l.pv_n + (int) j;
@@ -30806,7 +31300,7 @@ struct Model::Impl {
             if (l.lent_copy.empty()) l.lent_copy.assign((size_t) l.n_exp, -1);
             for (int e = 0; e < l.n_exp; ++e) {
                 const int sl = l.slot[(size_t) e];
-                if (sl < pv) continue;
+                if (sl < pv || sl >= l.n_slots) continue;
                 int k = l.lent_copy[(size_t) e];
                 if (k < 0) {
                     k = lc_grab();
@@ -31522,7 +32016,7 @@ struct Model::Impl {
             if (only_dev >= 0 && l.dev != only_dev) continue;
             for (int e = 0; e < l.n_exp; ++e) {
                 const int sl = l.slot[(size_t) e];
-                if (sl < l.n_main) continue;
+                if (sl < l.n_main || sl >= l.n_slots) continue;
                 for (int m = 0; m < l.nm; ++m) {
                     const Layer& x = member(l, m);
                     LentCheck k{l.il, e, sl, m, std::vector<uint8_t>(unit(x))};
@@ -31656,7 +32150,7 @@ struct Model::Impl {
         for (const Layer& l : L) {
             if (l.mtp || l.pv_n >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4) continue;
             for (int e = 0; e < l.n_exp; ++e)
-                if (l.slot[(size_t) e] >= l.pv_n &&
+                if (l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] < l.n_slots &&
                     !(lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0))
                     for (int r = 0; r < 3; ++r)   // (DS4_LENT_RAM_GB: one with a RAM copy goes back from it, not read)
                         rg.push_back({pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
@@ -31729,7 +32223,7 @@ struct Model::Impl {
             if (l.lend_mark.size() != (size_t) l.n_exp) l.lend_mark.assign((size_t) l.n_exp, 0);
             for (int e = 0; e < l.n_exp; ++e) {
                 const int sl = l.slot[(size_t) e];
-                if (sl < l.pv_n) continue;   // (in VRAM before the buffers, or the CPU lane's already)
+                if (sl < l.pv_n || sl >= l.n_slots) continue;   // (in VRAM before the buffers, or the CPU lane's already)
                 held_list.push_back({l.il, e, sl});
                 l.lend_mark[(size_t) e] = 1;
                 l.slot[(size_t) e] = -1;
@@ -31808,7 +32302,7 @@ struct Model::Impl {
         for (Layer& l : L) {
             if (l.pv_n < l.n_slots)
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] >= l.pv_n) jobs.push_back({l.il, e});
+                    if (l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] < l.n_slots) jobs.push_back({l.il, e});
             l.pv_n = l.n_slots;
         }
         if (jobs.empty()) {
@@ -32583,6 +33077,7 @@ struct Model::Impl {
             err = "the context is full";
             return false;
         }
+        if (kv_elastic && !ensure_kv_mapped(sqs.empty() ? 0 : sq_bound, pos + n + 16, err)) return false;
         for (int t = 0; t < n; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";
@@ -33701,6 +34196,7 @@ struct Model::Impl {
             err = "the context is full";
             return false;
         }
+        if (kv_elastic && !ensure_kv_mapped(sqs.empty() ? 0 : sq_bound, pos + T + 16, err)) return false;
         for (int t = 0; t < T; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";
@@ -37124,6 +37620,7 @@ struct Model::Impl {
                 err = "the context is full";
                 return false;
             }
+            if (kv_elastic && !ensure_kv_mapped(sv[i], seq_pos(sv[i]) + lens[i] + 16, err)) return false;
         }
         seq_park();   // (every conversation's host state in sqs while the rows run)
         mrows.clear();
@@ -37668,7 +38165,7 @@ struct Model::Impl {
             if (pk.fitq && !l.slot.empty()) {
                 for (int e = 0; e < l.n_exp; ++e) if (l.slot[(size_t) e] < 0) ++nh;
             } else {
-                nh += l.n_exp - l.n_vram;
+                nh += l.n_exp - l.n_vram - l.n_el_live;
             }
         }
         char b[512];
@@ -37711,7 +38208,7 @@ struct Model::Impl {
                     }
                     if (a < 0) a = l.il;
                     z = l.il;
-                    slots += l.n_slots;
+                    slots += l.n_slots + l.n_el_live;
                 }
             const int di = (int) (&d - devs.data());
             if (g.n_mtp > 0) {
@@ -38386,7 +38883,7 @@ Model::Tiers Model::tiers() const {
     double cb = 0;
     for (const Layer& l : m.L) {
         if (l.mtp) continue;
-        int in_v = l.n_vram;
+        int in_v = l.n_vram + l.n_el_live;
         if (m.pk.fitq && !l.slot.empty()) {
             in_v = 0;
             for (int e = 0; e < l.n_exp; ++e) if (l.slot[(size_t) e] >= 0) ++in_v;
