@@ -15,7 +15,17 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#include <linux/io_uring.h>
+#define MAYA_HAVE_IO_URING 1
+#endif
+#endif
+#endif
+#ifndef MAYA_HAVE_IO_URING
+#define MAYA_HAVE_IO_URING 0
 #endif
 
 #include "ds4_engram_pin.hpp"
@@ -1186,6 +1196,7 @@ struct EgBatch {
     int64_t t0 = 0;                                                     // submitted (now_ns())
     std::atomic<int64_t> t1{0};                                         // the last read done
     bool live = false;                                                  // submitted and not yet finished
+    bool uring = false;                                                 // submitted to EgReader's io_uring ring
     int64_t lookups = 0;                                                // logical lookups before sorted dedup
     int io_reads = 0;                                                   // canonical read attempts submitted (after dedup)
     void clear() {
@@ -1195,6 +1206,7 @@ struct EgBatch {
         left.store(0);
         post.store(0);
         live = false;
+        uring = false;
         lookups = 0;
         io_reads = 0;
     }
@@ -1416,6 +1428,89 @@ public:
     uint64_t buffered_reads() const { return buffered_reads_.load(std::memory_order_relaxed); }
     uint64_t pinned_scale_hits() const { return pinned_scale_hits_.load(std::memory_order_relaxed); }
 
+    static constexpr uint32_t kUringEntries = 2048u;
+    static constexpr size_t kUringSlotBytes = 8192u;  // 2 x 4 KiB covers any <=4 KiB row crossing one 4 KiB boundary
+
+    bool enable_linux_uring(int* err_out = nullptr) {
+        close_linux_uring();
+#if MAYA_HAVE_IO_URING
+        if (direct_active_files() == 0) {
+            if (err_out != nullptr) *err_out = EINVAL;
+            return false;
+        }
+        struct io_uring_params p {};
+        const int rfd = static_cast<int>(::syscall(__NR_io_uring_setup, kUringEntries, &p));
+        if (rfd < 0) {
+            if (err_out != nullptr) *err_out = errno;
+            return false;
+        }
+        const size_t sq_ring_sz = p.sq_off.array + static_cast<size_t>(p.sq_entries) * sizeof(unsigned);
+        const size_t cq_ring_sz = p.cq_off.cqes + static_cast<size_t>(p.cq_entries) * sizeof(struct io_uring_cqe);
+        const size_t sqes_sz = static_cast<size_t>(p.sq_entries) * sizeof(struct io_uring_sqe);
+        void* sq_ptr = ::mmap(nullptr, sq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd,
+                              IORING_OFF_SQ_RING);
+        void* cq_ptr = ::mmap(nullptr, cq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd,
+                              IORING_OFF_CQ_RING);
+        void* sqes_ptr =
+            ::mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQES);
+        void* pool = nullptr;
+        const size_t pool_sz = static_cast<size_t>(kUringEntries) * kUringSlotBytes;
+        const bool pool_ok =
+            (::posix_memalign(&pool, static_cast<size_t>(kEngramDirectAlign), pool_sz) == 0 && pool != nullptr);
+        if (sq_ptr == MAP_FAILED || cq_ptr == MAP_FAILED || sqes_ptr == MAP_FAILED || !pool_ok) {
+            const int saved = errno != 0 ? errno : ENOMEM;
+            if (pool != nullptr) std::free(pool);
+            if (sqes_ptr != MAP_FAILED) ::munmap(sqes_ptr, sqes_sz);
+            if (cq_ptr != MAP_FAILED) ::munmap(cq_ptr, cq_ring_sz);
+            if (sq_ptr != MAP_FAILED) ::munmap(sq_ptr, sq_ring_sz);
+            ::close(rfd);
+            if (err_out != nullptr) *err_out = saved;
+            return false;
+        }
+        std::memset(pool, 0, pool_sz);
+        std::lock_guard<std::mutex> lk(uring_mu_);
+        uring_fd_ = rfd;
+        uring_sq_ptr_ = sq_ptr;
+        uring_sq_sz_ = sq_ring_sz;
+        uring_cq_ptr_ = cq_ptr;
+        uring_cq_sz_ = cq_ring_sz;
+        uring_sqes_ = static_cast<struct io_uring_sqe*>(sqes_ptr);
+        uring_sqes_sz_ = sqes_sz;
+        uring_sq_tail_ = reinterpret_cast<unsigned*>(static_cast<char*>(sq_ptr) + p.sq_off.tail);
+        uring_sq_mask_ = reinterpret_cast<unsigned*>(static_cast<char*>(sq_ptr) + p.sq_off.ring_mask);
+        uring_sq_array_ = reinterpret_cast<unsigned*>(static_cast<char*>(sq_ptr) + p.sq_off.array);
+        uring_cq_head_ = reinterpret_cast<unsigned*>(static_cast<char*>(cq_ptr) + p.cq_off.head);
+        uring_cq_tail_ = reinterpret_cast<unsigned*>(static_cast<char*>(cq_ptr) + p.cq_off.tail);
+        uring_cq_mask_ = reinterpret_cast<unsigned*>(static_cast<char*>(cq_ptr) + p.cq_off.ring_mask);
+        uring_cqes_ = reinterpret_cast<struct io_uring_cqe*>(static_cast<char*>(cq_ptr) + p.cq_off.cqes);
+        uring_sq_entries_ = p.sq_entries;
+        uring_pool_ = static_cast<uint8_t*>(pool);
+        uring_pool_sz_ = pool_sz;
+        uring_meta_.assign(kUringEntries, UringSlotMeta{});
+        uring_free_.clear();
+        uring_free_.reserve(kUringEntries);
+        for (uint32_t i = kUringEntries; i > 0; --i) uring_free_.push_back(i - 1u);
+        uring_bfds_.assign(linux_paths_.size(), os::kBadFd);
+        uring_active_.store(true, std::memory_order_release);
+        return true;
+#else
+        if (err_out != nullptr) *err_out = ENOSYS;
+        return false;
+#endif
+    }
+
+    bool uring_active() const {
+#if MAYA_HAVE_IO_URING
+        return uring_active_.load(std::memory_order_acquire);
+#else
+        return false;
+#endif
+    }
+    uint32_t uring_entries() const { return kUringEntries; }
+    size_t uring_slot_bytes() const { return kUringSlotBytes; }
+    uint64_t uring_reads() const { return uring_reads_.load(std::memory_order_relaxed); }
+    uint64_t uring_fallbacks() const { return uring_fallbacks_.load(std::memory_order_relaxed); }
+
     void require_ram() { ram_only_ = true; }
     /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
@@ -1436,6 +1531,7 @@ public:
         cv_.notify_all();
         for (auto& t : th_) t.join();
         th_.clear();
+        close_linux_uring();
         close_linux_odirect();
         if (check_n_.load() > 0)
             std::fprintf(stderr, "ds4 Engram check (DS4_EG_CHECK): %lld rows read unbuffered, %lld differed from a buffered read\n",
@@ -1447,12 +1543,20 @@ public:
         b.io_reads = (int) b.reads.size();
         b.ok.assign(b.reads.size(), 0);
         b.post.store(0);
+        b.uring = false;
         b.t0 = now_ns();
         b.t1.store(b.t0);
         b.live = true;
         b.left.store((int) b.reads.size(), std::memory_order_release);
         const int n = (int) b.reads.size();
         if (n == 0) return;
+#if MAYA_HAVE_IO_URING
+        static const bool eg_check = std::getenv("DS4_EG_CHECK") != nullptr;
+        if (!low && !ram_only_ && !eg_check && uring_active_.load(std::memory_order_acquire) &&
+            try_submit_uring(b)) {
+            return;
+        }
+#endif
         // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
         const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
         int jobs = 0;
@@ -1643,6 +1747,12 @@ public:
     /// Until every read of b is done.
     void wait(EgBatch& b) {
         if (b.left.load(std::memory_order_acquire) == 0) return;
+#if MAYA_HAVE_IO_URING
+        if (b.uring) {
+            wait_uring(b);
+            return;
+        }
+#endif
         std::unique_lock<std::mutex> lk(done_mu_);
         done_cv_.wait(lk, [&] { return b.left.load(std::memory_order_acquire) == 0; });
     }
@@ -1664,8 +1774,282 @@ private:
     std::atomic<uint64_t> direct_reads_{0};
     std::atomic<uint64_t> buffered_reads_{0};
     std::atomic<uint64_t> pinned_scale_hits_{0};
+    std::atomic<uint64_t> uring_reads_{0};
+    std::atomic<uint64_t> uring_fallbacks_{0};
+
+#if MAYA_HAVE_IO_URING
+    struct UringSlotMeta {
+        EgBatch* batch = nullptr;
+        size_t read_idx = 0;
+        size_t delta = 0;
+        uint32_t len = 0;
+    };
+    std::mutex uring_mu_;
+    std::atomic<bool> uring_active_{false};
+    int uring_fd_ = -1;
+    void* uring_sq_ptr_ = nullptr;
+    size_t uring_sq_sz_ = 0;
+    void* uring_cq_ptr_ = nullptr;
+    size_t uring_cq_sz_ = 0;
+    struct io_uring_sqe* uring_sqes_ = nullptr;
+    size_t uring_sqes_sz_ = 0;
+    unsigned* uring_sq_tail_ = nullptr;
+    unsigned* uring_sq_mask_ = nullptr;
+    unsigned* uring_sq_array_ = nullptr;
+    unsigned* uring_cq_head_ = nullptr;
+    unsigned* uring_cq_tail_ = nullptr;
+    unsigned* uring_cq_mask_ = nullptr;
+    struct io_uring_cqe* uring_cqes_ = nullptr;
+    unsigned uring_sq_entries_ = 0;
+    uint8_t* uring_pool_ = nullptr;
+    size_t uring_pool_sz_ = 0;
+    std::vector<UringSlotMeta> uring_meta_;
+    std::vector<uint32_t> uring_free_;
+    std::vector<os::fd_t> uring_bfds_;
+    std::vector<uint8_t> uring_mx_tmp_;
+
+    void close_linux_uring() {
+        std::lock_guard<std::mutex> lk(uring_mu_);
+        uring_active_.store(false, std::memory_order_release);
+        for (os::fd_t f : uring_bfds_) os::close_fd(f);
+        uring_bfds_.clear();
+        uring_free_.clear();
+        uring_meta_.clear();
+        if (uring_pool_ != nullptr) {
+            std::free(uring_pool_);
+            uring_pool_ = nullptr;
+            uring_pool_sz_ = 0;
+        }
+        if (uring_sqes_ != nullptr) {
+            ::munmap(uring_sqes_, uring_sqes_sz_);
+            uring_sqes_ = nullptr;
+            uring_sqes_sz_ = 0;
+        }
+        if (uring_cq_ptr_ != nullptr) {
+            ::munmap(uring_cq_ptr_, uring_cq_sz_);
+            uring_cq_ptr_ = nullptr;
+            uring_cq_sz_ = 0;
+        }
+        if (uring_sq_ptr_ != nullptr) {
+            ::munmap(uring_sq_ptr_, uring_sq_sz_);
+            uring_sq_ptr_ = nullptr;
+            uring_sq_sz_ = 0;
+        }
+        if (uring_fd_ >= 0) {
+            ::close(uring_fd_);
+            uring_fd_ = -1;
+        }
+        uring_sq_tail_ = uring_sq_mask_ = uring_sq_array_ = nullptr;
+        uring_cq_head_ = uring_cq_tail_ = uring_cq_mask_ = nullptr;
+        uring_cqes_ = nullptr;
+        uring_sq_entries_ = 0;
+    }
+
+    bool complete_uring_buffered_locked(const EgRead& r) {
+        if (r.file < 0 || static_cast<size_t>(r.file) >= linux_paths_.size()) return false;
+        const size_t fi = static_cast<size_t>(r.file);
+        if (fi >= uring_bfds_.size()) uring_bfds_.resize(linux_paths_.size(), os::kBadFd);
+        if (uring_bfds_[fi] == os::kBadFd) uring_bfds_[fi] = os::open_ro(linux_paths_[fi]);
+        const os::fd_t f = uring_bfds_[fi];
+        if (f == os::kBadFd) return false;
+        if (!r.mx8) {
+            if (!os::pread_full(f, r.dst, r.n, r.off)) return false;
+            buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+            if (r.n2 == 0) return true;
+            if (copy_pinned_scale(r.file2, r.off2, r.n2, r.scales)) return true;
+            if (r.file2 < 0 || static_cast<size_t>(r.file2) >= linux_paths_.size()) return false;
+            const size_t fi2 = static_cast<size_t>(r.file2);
+            if (fi2 >= uring_bfds_.size()) uring_bfds_.resize(linux_paths_.size(), os::kBadFd);
+            if (uring_bfds_[fi2] == os::kBadFd) uring_bfds_[fi2] = os::open_ro(linux_paths_[fi2]);
+            const os::fd_t f2 = uring_bfds_[fi2];
+            if (f2 == os::kBadFd || !os::pread_full(f2, r.scales, r.n2, r.off2)) return false;
+            buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        uring_mx_tmp_.resize(r.n);
+        if (!os::pread_full(f, uring_mx_tmp_.data(), r.n, r.off)) return false;
+        buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+        for (uint32_t k = 0; k < r.n / 33u; ++k) {
+            r.scales[k] = uring_mx_tmp_[static_cast<size_t>(k) * 33u];
+            std::memcpy(r.dst + static_cast<size_t>(k) * 32u, uring_mx_tmp_.data() + static_cast<size_t>(k) * 33u + 1u,
+                        32u);
+        }
+        return true;
+    }
+
+    void finish_uring_slot_locked(UringSlotMeta& meta, uint32_t slot, int res) {
+        EgBatch* tb = meta.batch;
+        if (tb == nullptr) {
+            uring_free_.push_back(slot);
+            return;
+        }
+        const size_t ri = meta.read_idx;
+        meta.batch = nullptr;
+        const EgRead& r = tb->reads[ri];
+        bool ok = false;
+        if (res >= 0 && static_cast<size_t>(res) >= meta.delta + static_cast<size_t>(meta.len)) {
+            const uint8_t* src = uring_pool_ + static_cast<size_t>(slot) * kUringSlotBytes + meta.delta;
+            if (r.mx8) {
+                for (uint32_t k = 0; k < r.n / 33u; ++k) {
+                    r.scales[k] = src[static_cast<size_t>(k) * 33u];
+                    std::memcpy(r.dst + static_cast<size_t>(k) * 32u, src + static_cast<size_t>(k) * 33u + 1u, 32u);
+                }
+                ok = true;
+            } else {
+                std::memcpy(r.dst, src, r.n);
+                ok = (r.n2 == 0) || copy_pinned_scale(r.file2, r.off2, r.n2, r.scales);
+            }
+            direct_reads_.fetch_add(1, std::memory_order_relaxed);
+            uring_reads_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            uring_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            ok = complete_uring_buffered_locked(r);
+        }
+        tb->ok[ri] = ok ? 1 : 0;
+        const int64_t t = now_ns();
+        for (int64_t prev = tb->t1.load(); t > prev && !tb->t1.compare_exchange_weak(prev, t);) {
+        }
+        uring_free_.push_back(slot);
+        tb->left.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    size_t drain_uring_cqes_locked() {
+        size_t drained = 0;
+        unsigned head = *uring_cq_head_;
+        const unsigned tail = __atomic_load_n(uring_cq_tail_, __ATOMIC_ACQUIRE);
+        while (head != tail) {
+            const struct io_uring_cqe& cqe = uring_cqes_[head & *uring_cq_mask_];
+            const uint32_t slot = static_cast<uint32_t>(cqe.user_data);
+            const int res = cqe.res;
+            ++head;
+            ++drained;
+            if (slot < kUringEntries) {
+                finish_uring_slot_locked(uring_meta_[slot], slot, res);
+            }
+        }
+        if (drained > 0) __atomic_store_n(uring_cq_head_, head, __ATOMIC_RELEASE);
+        return drained;
+    }
+
+    bool try_submit_uring(EgBatch& b) {
+        const size_t cnt = b.reads.size();
+        if (cnt == 0 || cnt > kUringEntries) return false;
+        const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+        for (const EgRead& r : b.reads) {
+            if (r.file < 0 || !file_direct_active(static_cast<size_t>(r.file))) return false;
+            if (r.n == 0 || r.dst == nullptr) return false;
+            if (r.mx8 && (r.scales == nullptr || (r.n % 33u) != 0u)) return false;
+            if (r.n2 > 0 && (r.scales == nullptr || !has_pinned_scale(r.file2, r.off2, r.n2))) return false;
+            const uint64_t n64 = static_cast<uint64_t>(r.n);
+            if (r.off > UINT64_MAX - n64 || r.off + n64 > UINT64_MAX - (kEngramDirectAlign - 1ULL)) return false;
+            const uint64_t lo = r.off & ~(kEngramDirectAlign - 1ULL);
+            const uint64_t hi = (r.off + n64 + kEngramDirectAlign - 1ULL) & ~(kEngramDirectAlign - 1ULL);
+            const uint64_t span64 = hi - lo;
+            if (span64 == 0 || span64 > kUringSlotBytes || lo > max_off || span64 > max_off - lo) return false;
+        }
+        std::lock_guard<std::mutex> lk(uring_mu_);
+        if (!uring_active_.load(std::memory_order_acquire) || uring_fd_ < 0) return false;
+        (void) drain_uring_cqes_locked();
+        if (uring_free_.size() < cnt) return false;
+
+        unsigned tail = *uring_sq_tail_;
+        const unsigned mask = *uring_sq_mask_;
+        std::vector<uint32_t> slots;
+        slots.reserve(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+            const EgRead& r = b.reads[i];
+            const uint64_t lo = r.off & ~(kEngramDirectAlign - 1ULL);
+            const uint64_t delta = r.off - lo;
+            const uint64_t hi = (r.off + static_cast<uint64_t>(r.n) + kEngramDirectAlign - 1ULL) &
+                                ~(kEngramDirectAlign - 1ULL);
+            const uint32_t span = static_cast<uint32_t>(hi - lo);
+            const uint32_t slot = uring_free_.back();
+            uring_free_.pop_back();
+            slots.push_back(slot);
+            uring_meta_[slot] = UringSlotMeta{&b, i, static_cast<size_t>(delta), r.n};
+            const unsigned idx = (tail + static_cast<unsigned>(i)) & mask;
+            struct io_uring_sqe& sqe = uring_sqes_[idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode = IORING_OP_READ;
+            sqe.fd = linux_dfds_[static_cast<size_t>(r.file)];
+            sqe.off = lo;
+            sqe.addr = reinterpret_cast<uint64_t>(uring_pool_ + static_cast<size_t>(slot) * kUringSlotBytes);
+            sqe.len = span;
+            sqe.user_data = static_cast<uint64_t>(slot);
+            uring_sq_array_[idx] = idx;
+        }
+        b.uring = true;
+        __atomic_store_n(uring_sq_tail_, tail + static_cast<unsigned>(cnt), __ATOMIC_RELEASE);
+
+        unsigned to_submit = static_cast<unsigned>(cnt);
+        size_t submitted = 0;
+        while (to_submit > 0) {
+            const long ret = ::syscall(__NR_io_uring_enter, uring_fd_, to_submit, 0u, 0u, nullptr, 0);
+            if (ret < 0 && errno == EINTR) continue;
+            if (ret < 0) {
+                // Disable future io_uring submissions; drain anything accepted and finish the rest buffered.
+                uring_active_.store(false, std::memory_order_release);
+                for (size_t i = submitted; i < cnt; ++i) {
+                    const uint32_t slot = slots[i];
+                    if (uring_meta_[slot].batch == &b) {
+                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
+                    }
+                }
+                break;
+            }
+            if (ret == 0) {
+                uring_active_.store(false, std::memory_order_release);
+                for (size_t i = submitted; i < cnt; ++i) {
+                    const uint32_t slot = slots[i];
+                    if (uring_meta_[slot].batch == &b) {
+                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
+                    }
+                }
+                break;
+            }
+            const unsigned adv = (std::min)(to_submit, static_cast<unsigned>(ret));
+            submitted += static_cast<size_t>(adv);
+            to_submit -= adv;
+        }
+        return true;
+    }
+
+    void wait_uring(EgBatch& b) {
+        std::lock_guard<std::mutex> lk(uring_mu_);
+        while (b.left.load(std::memory_order_acquire) > 0) {
+            const size_t drained = drain_uring_cqes_locked();
+            if (b.left.load(std::memory_order_acquire) == 0) break;
+            if (drained > 0) continue;
+            if (uring_fd_ < 0) {
+                // Emergency fallback: complete any remaining slots belonging to b via buffered pread.
+                for (uint32_t slot = 0; slot < kUringEntries; ++slot) {
+                    if (uring_meta_[slot].batch == &b) {
+                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
+                    }
+                }
+                break;
+            }
+            const long ret =
+                ::syscall(__NR_io_uring_enter, uring_fd_, 0u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
+            if (ret < 0 && errno == EINTR) continue;
+            if (ret < 0) {
+                uring_active_.store(false, std::memory_order_release);
+                (void) drain_uring_cqes_locked();
+                for (uint32_t slot = 0; slot < kUringEntries; ++slot) {
+                    if (uring_meta_[slot].batch == &b) {
+                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
+                    }
+                }
+                break;
+            }
+        }
+    }
+#else
+    void close_linux_uring() {}
+#endif
 
     void close_linux_odirect() {
+        close_linux_uring();
 #if defined(__linux__)
         for (size_t i = 0; i < n_linux_files_; ++i) {
             if (linux_direct_active_) linux_direct_active_[i].store(false, std::memory_order_release);

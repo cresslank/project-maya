@@ -7765,6 +7765,16 @@ struct Model::Impl {
                     }
                 }
                 (void) eg_io.enable_linux_odirect(paths, eg_file, probe_offs, probe_lens);
+                const bool want_uring =
+                    eg_io.direct_active_files() > 0 && EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_IOURING"), true);
+                if (want_uring) {
+                    int uerr = 0;
+                    if (!eg_io.enable_linux_uring(&uerr)) {
+                        std::fprintf(stderr,
+                                     "ds4: engram io_uring unavailable (errno %d: %s) - using O_DIRECT pread threads\n",
+                                     uerr, std::strerror(uerr));
+                    }
+                }
                 for (size_t i = 0; i < pk.files.size(); ++i) {
                     if (eg_file[i] && !other[i] && eg_io.file_direct_active(i)) {
                         if (i < pk.maps.size() && pk.maps[i].first != nullptr) {
@@ -7818,6 +7828,16 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: engram O_DIRECT: off (unsupported on this platform/pack, DS4_ENGRAM_ODIRECT=0)\n");
             } else {
                 std::fprintf(stderr, "ds4: engram O_DIRECT: off (DS4_ENGRAM_ODIRECT=0)\n");
+            }
+
+            if (eg_io.uring_active()) {
+                std::fprintf(stderr, "ds4: engram io_uring: active (ring=%u, slot=%zu B, DS4_ENGRAM_IOURING=1)\n",
+                             eg_io.uring_entries(), eg_io.uring_slot_bytes());
+            } else if (eg_io.direct_active_files() > 0 &&
+                       !EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_IOURING"), true)) {
+                std::fprintf(stderr, "ds4: engram io_uring: off (DS4_ENGRAM_IOURING=0)\n");
+            } else if (eg_io.direct_active_files() > 0) {
+                std::fprintf(stderr, "ds4: engram io_uring: off (unavailable, using O_DIRECT pread threads)\n");
             }
 
             if (eg_lru.enabled()) {

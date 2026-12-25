@@ -691,6 +691,141 @@ void test_odirect_parity_pinned_scales_and_fallback() {
     }
 }
 
+void test_linux_uring_odirect_overlapping_and_fallbacks() {
+#if defined(__linux__)
+    const char* probe_dir = "/srv/gen5/tmp";
+    if (access(probe_dir, W_OK) != 0) probe_dir = "/tmp";
+    const std::string spath = make_temp_path(probe_dir, "uring_test.bin");
+
+    // Layout: non-4KiB weight start (off=664), 256 B rows crossing 4 KiB boundaries,
+    // unaligned scale tensor at off=664 + 128*256 = 33432, and unaligned EOF (total % 4096 != 0).
+    constexpr uint64_t kRows = 256;
+    constexpr uint64_t kWeightOff = 664ULL;
+    constexpr size_t kWeightBytes = 256;
+    constexpr size_t kScaleBytes = 8;
+    constexpr uint64_t kScaleOff = kWeightOff + kRows * kWeightBytes;
+    constexpr uint64_t kScaleTotal = kRows * kScaleBytes;
+    constexpr uint64_t kFileTotal = kScaleOff + kScaleTotal + 137ULL;  // unaligned tail
+
+    // Include one extra row right at the unaligned EOF to test short-tail O_DIRECT handling.
+    constexpr uint64_t kTailOff = kFileTotal - kWeightBytes;
+    std::vector<uint8_t> raw(static_cast<size_t>(kFileTotal), 0xA5);
+    for (uint64_t r = 0; r < kRows; ++r) {
+        for (size_t j = 0; j < kWeightBytes; ++j)
+            raw[static_cast<size_t>(kWeightOff + r * kWeightBytes + j)] = weight_byte(r, j);
+        for (size_t j = 0; j < kScaleBytes; ++j)
+            raw[static_cast<size_t>(kScaleOff + r * kScaleBytes + j)] = scale_byte(r, j);
+    }
+    {
+        std::ofstream f(spath, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+
+    EgReader rd;
+    std::string perr;
+    CHECK(rd.pin_scale_range(spath, 0, kScaleOff, kScaleTotal, kScaleBytes, true, perr),
+          "uring test: pin_scale_range succeeds");
+    const size_t act = rd.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes});
+    int uerr = 0;
+    const bool uring_ok = act == 1u && rd.enable_linux_uring(&uerr);
+    std::printf("ds4_engram_io_test: io_uring=%s (odirect_files=%zu, errno=%d)\n",
+                uring_ok ? "active" : "fallback", act, uerr);
+    rd.start({spath}, 4);
+
+    // 1. Two overlapping EgBatches submitted back-to-back (Layer 1 + Layer 14 simulation),
+    //    including unaligned/cross-4KiB rows and pinned scales.
+    constexpr size_t kN = 128;
+    std::vector<uint8_t> dst1(kN * kWeightBytes, 0), sc1(kN * kScaleBytes, 0);
+    std::vector<uint8_t> dst2(kN * kWeightBytes, 0), sc2(kN * kScaleBytes, 0);
+    EgBatch b1, b2;
+    for (size_t i = 0; i < kN; ++i) {
+        const uint64_t r1 = (i * 19ULL) % kRows;
+        const uint64_t r2 = (i * 31ULL + 7ULL) % kRows;
+        EgRead q1;
+        q1.file = 0; q1.off = kWeightOff + r1 * kWeightBytes; q1.n = kWeightBytes;
+        q1.file2 = 0; q1.off2 = kScaleOff + r1 * kScaleBytes; q1.n2 = kScaleBytes;
+        q1.dst = dst1.data() + i * kWeightBytes; q1.scales = sc1.data() + i * kScaleBytes;
+        b1.reads.push_back(q1);
+
+        EgRead q2;
+        q2.file = 0; q2.off = kWeightOff + r2 * kWeightBytes; q2.n = kWeightBytes;
+        q2.file2 = 0; q2.off2 = kScaleOff + r2 * kScaleBytes; q2.n2 = kScaleBytes;
+        q2.dst = dst2.data() + i * kWeightBytes; q2.scales = sc2.data() + i * kScaleBytes;
+        b2.reads.push_back(q2);
+    }
+    rd.submit(b1);
+    rd.submit(b2);
+    rd.wait(b1);
+    rd.wait(b2);
+    if (uring_ok) {
+        CHECK(b1.uring && b2.uring, "overlapping batches used io_uring");
+        CHECK(rd.uring_reads() == 2ULL * kN && rd.uring_fallbacks() == 0ULL,
+              "all overlapping reads completed cleanly on io_uring with 0 fallbacks");
+    }
+    for (size_t i = 0; i < kN; ++i) {
+        const uint64_t r1 = (i * 19ULL) % kRows;
+        const uint64_t r2 = (i * 31ULL + 7ULL) % kRows;
+        CHECK(b1.ok[i] == 1 && b2.ok[i] == 1, "overlapping reads ok");
+        CHECK(std::memcmp(dst1.data() + i * kWeightBytes, raw.data() + kWeightOff + r1 * kWeightBytes, kWeightBytes) == 0,
+              "b1 weight byte-exact");
+        CHECK(std::memcmp(sc1.data() + i * kScaleBytes, raw.data() + kScaleOff + r1 * kScaleBytes, kScaleBytes) == 0,
+              "b1 pinned scale byte-exact");
+        CHECK(std::memcmp(dst2.data() + i * kWeightBytes, raw.data() + kWeightOff + r2 * kWeightBytes, kWeightBytes) == 0,
+              "b2 weight byte-exact");
+        CHECK(std::memcmp(sc2.data() + i * kScaleBytes, raw.data() + kScaleOff + r2 * kScaleBytes, kScaleBytes) == 0,
+              "b2 pinned scale byte-exact");
+    }
+
+    // 2. Unaligned EOF tail row (file size % 4096 != 0).
+    {
+        std::vector<uint8_t> tdst(kWeightBytes, 0);
+        EgBatch tb;
+        EgRead q;
+        q.file = 0; q.off = kTailOff; q.n = kWeightBytes;
+        q.dst = tdst.data();
+        tb.reads.push_back(q);
+        rd.submit(tb);
+        rd.wait(tb);
+        CHECK(tb.ok[0] == 1, "EOF tail read ok");
+        CHECK(std::memcmp(tdst.data(), raw.data() + kTailOff, kWeightBytes) == 0, "EOF tail read byte-exact");
+    }
+
+    // 3. Overflow batch (> kUringEntries = 2048) falls back cleanly to pread worker pool.
+    {
+        constexpr size_t kBig = EgReader::kUringEntries + 52u;
+        std::vector<uint8_t> bdst(kBig * kWeightBytes, 0);
+        std::vector<uint8_t> bsc(kBig * kScaleBytes, 0);
+        EgBatch big;
+        for (size_t i = 0; i < kBig; ++i) {
+            const uint64_t r = i % kRows;
+            EgRead q;
+            q.file = 0; q.off = kWeightOff + r * kWeightBytes; q.n = kWeightBytes;
+            q.file2 = 0; q.off2 = kScaleOff + r * kScaleBytes; q.n2 = kScaleBytes;
+            q.dst = bdst.data() + i * kWeightBytes; q.scales = bsc.data() + i * kScaleBytes;
+            big.reads.push_back(q);
+        }
+        rd.submit(big);
+        rd.wait(big);
+        CHECK(!big.uring, "batch > kUringEntries fell back cleanly to pread pool");
+        for (size_t i = 0; i < kBig; ++i) {
+            const uint64_t r = i % kRows;
+            CHECK(big.ok[i] == 1, "overflow read ok");
+            CHECK(std::memcmp(bdst.data() + i * kWeightBytes, raw.data() + kWeightOff + r * kWeightBytes, kWeightBytes) == 0,
+                  "overflow weight exact");
+        }
+    }
+
+    rd.stop();
+
+    // 4. Env parser check for DS4_ENGRAM_IOURING.
+    CHECK(EngramIo::parse_bool_env(nullptr, true) == true, "DS4_ENGRAM_IOURING default true when O_DIRECT on");
+    CHECK(EngramIo::parse_bool_env("0", true) == false, "DS4_ENGRAM_IOURING=0 disables");
+    CHECK(EngramIo::parse_bool_env("1", false) == true, "DS4_ENGRAM_IOURING=1 enables");
+
+    std::remove(spath.c_str());
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -699,6 +834,7 @@ int main() {
     test_zero_ram_lru_disabled();
     test_exact_8way_lru_and_64stripe_stress();
     test_odirect_parity_pinned_scales_and_fallback();
+    test_linux_uring_odirect_overlapping_and_fallbacks();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_engram_io_test: %d failure(s)\n", g_fail);
         return 1;
