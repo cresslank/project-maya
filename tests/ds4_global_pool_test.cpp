@@ -393,6 +393,141 @@ static void test_v2_hazard_eviction_and_tinylfu_admit() {
     assert(fq.should_admit(1, 2, 1.0f, 0, 1, 20.0f, 100u, 105u, 0, 1.0f));
 }
 
+static void test_2gpu_mxfp4_per_device_plan_and_isolation() {
+    // 2-GPU kdesk DS4.1 Flash MXFP4 geometry: CUDA0 owns L00-L19 (20 layers), CUDA1 owns L20-L39 (20 layers),
+    // 384 experts/layer, uniform 18,800,640 B (aligned 256) MXFP4/MXFP4/MXFP4, independent per-GPU elastic KV
+    // reserves (~4.1 GB GPU0, ~2.8 GB GPU1), dyn_frac=0.35, kHazard + admit_age=24, cross-layer static swap=2.
+    constexpr int kNL_GPU = 20, kNL_TOT = 40, kNE = 384;
+    constexpr size_t kMxUnit = 18800640ull;
+    constexpr size_t kMxKey = (size_t(39) << 16) | (size_t(39) << 8) | size_t(39);   // MXFP4/MXFP4/MXFP4 type key
+    constexpr size_t kBudget0 = 78000000000ull;   // ~78 GB expert budget on GPU 0
+    constexpr size_t kBudget1 = 80000000000ull;   // ~80 GB expert budget on GPU 1
+    constexpr size_t kElRes0 = 4150000000ull;     // ~4.15 GB unmapped KV + slack + cold pad on GPU 0
+    constexpr size_t kElRes1 = 2850000000ull;     // ~2.85 GB unmapped KV + slack + cold pad on GPU 1
+
+    std::vector<GpLayerSpec> specs0, specs1;
+    std::vector<uint32_t> prof((size_t) kNL_TOT * kNE, 0u);
+    for (int il = 0; il < kNL_TOT; ++il) {
+        std::vector<uint32_t> p((size_t) kNE);
+        for (int e = 0; e < kNE; ++e) {
+            const uint32_t v = (uint32_t) (10000000 / (e + 3 + (il % 5)));
+            p[(size_t) e] = v;
+            prof[(size_t) il * kNE + (size_t) e] = v;
+        }
+        GpLayerSpec sp{il, kNE, kMxUnit, kMxKey, place::shares(p.data(), kNE)};
+        if (il < kNL_GPU) specs0.push_back(std::move(sp));
+        else specs1.push_back(std::move(sp));
+    }
+
+    GpPlanConfig cfg0;
+    cfg0.recent_n = 32;
+    cfg0.dyn_frac = 0.35;
+    cfg0.global_swap = true;
+    cfg0.max_inflight_swaps = 8;
+    cfg0.min_static_per_layer = 16;
+    cfg0.elastic_reserve_bytes = kElRes0;
+
+    GpPlanConfig cfg1 = cfg0;
+    cfg1.elastic_reserve_bytes = kElRes1;
+
+    const GpPlanResult r0 = gp_plan_classes(specs0, kBudget0, cfg0);
+    const GpPlanResult r1 = gp_plan_classes(specs1, kBudget1, cfg1);
+    assert(r0.ok && r1.ok);
+    assert(r0.classes.size() == 1 && r1.classes.size() == 1);   // uniform MXFP4: 1 zero-padding class per GPU
+    assert(r0.total_bytes <= kBudget0 && r1.total_bytes <= kBudget1);
+    assert(r0.classes[0].spare_n == 8 && r1.classes[0].spare_n == 8);
+
+    // Dynamic share lands cleanly near 35% of each GPU's independent budget, and static sum leaves full elastic reserve.
+    const size_t dyn_b0 = (size_t) r0.classes[0].dyn_n * kMxUnit;
+    const size_t dyn_b1 = (size_t) r1.classes[0].dyn_n * kMxUnit;
+    assert((double) dyn_b0 / (double) kBudget0 > 0.33 && (double) dyn_b0 / (double) kBudget0 < 0.37);
+    assert((double) dyn_b1 / (double) kBudget1 > 0.33 && (double) dyn_b1 / (double) kBudget1 < 0.37);
+    size_t st_b0 = 0, st_b1 = 0;
+    for (int i = 0; i < kNL_GPU; ++i) {
+        assert(r0.layer_statics[(size_t) i] >= 16 && r0.layer_statics[(size_t) i] < kNE);
+        assert(r1.layer_statics[(size_t) i] >= 16 && r1.layer_statics[(size_t) i] < kNE);
+        st_b0 += (size_t) r0.layer_statics[(size_t) i] * kMxUnit;
+        st_b1 += (size_t) r1.layer_statics[(size_t) i] * kMxUnit;
+    }
+    assert(st_b0 >= (size_t) kNL_GPU * 16 * kMxUnit + kElRes0);
+    assert(st_b1 >= (size_t) kNL_GPU * 16 * kMxUnit + kElRes1);
+
+    // Mixed per-role ggml type key separates incompatible MXFP4/IQ layers into distinct classes on the same GPU.
+    std::vector<GpLayerSpec> mixed = specs0;
+    mixed[0].hl_bytes = (size_t(39) << 16) | (size_t(39) << 8) | size_t(12);   // Q4_K down
+    const GpPlanResult rm = gp_plan_classes(mixed, kBudget0, cfg0);
+    assert(rm.ok && rm.classes.size() == 2);
+    assert(rm.layer_cls[0] != rm.layer_cls[1]);
+
+    // Independent per-GPU static swap pools (class 0 -> L00-L19 on GPU0, class 1 -> L20-L39 on GPU1):
+    // cross-layer static swap within a class NEVER selects a victim from the other GPU's layers.
+    GpStaticState st0, st1;
+    st0.init(8, kNL_TOT);
+    st1.init(8, kNL_TOT);
+    for (int i = 0; i < 6; ++i) {
+        st0.assign_initial(i, i / 3, i);          // L00 (3 slots), L01 (3 slots) on GPU 0
+        st1.assign_initial(i, 20 + i / 3, i);     // L20 (3 slots), L21 (3 slots) on GPU 1
+    }
+    st0.add_spare(6);
+    st0.add_spare(7);
+    st1.add_spare(6);
+    st1.add_spare(7);
+
+    // Give GPU 1's L20:e0 the coldest heat globally (0.1), while GPU 0's coldest is L01:e5 (1.5).
+    auto heat = [](int il, int e) -> float {
+        if (il == 20 && e == 0) return 0.1f;
+        if (il == 1 && e == 5) return 1.5f;
+        return 10.0f + (float) e;
+    };
+    int oil0 = -1, oe0 = -1, oil1 = -1, oe1 = -1;
+    float oh0 = 0.0f, oh1 = 0.0f;
+    const int vs0 = st0.select_coldest_victim(2, heat, oil0, oe0, oh0);
+    const int vs1 = st1.select_coldest_victim(2, heat, oil1, oe1, oh1);
+    assert(vs0 == 5 && oil0 == 1 && oe0 == 5 && oil0 < kNL_GPU);
+    assert(vs1 == 0 && oil1 == 20 && oe1 == 0 && oil1 >= kNL_GPU);
+
+    // Cross-layer swap on GPU 0 (L00:e99 -> L01:e5) and failure rollback on GPU 1 keep per-GPU invariants intact.
+    const int sp0 = st0.reserve_swap(0, 99, oil0, oe0);
+    assert(sp0 >= 6);
+    assert(st0.is_active_in(0, 99) && st0.is_active_out(1, 5));
+    assert(!st1.is_active_in(0, 99));
+    st0.complete_swap(true, 0, 99, oil0, oe0, sp0, vs0);
+    assert(st0.layer_count[0] == 4 && st0.layer_count[1] == 2);
+    assert(st0.free_vram.size() == 2);
+    const int sp1 = st1.reserve_swap(21, 88, oil1, oe1);
+    assert(sp1 >= 6);
+    st1.complete_swap(false, 21, 88, oil1, oe1, sp1, -1);
+    assert(st1.layer_count[20] == 3 && st1.layer_count[21] == 3);
+    assert(st1.free_vram.size() == 2);
+
+    // 2-GPU kHazard + admit_age=24 over full 40-layer profile + gp_needs_host_copy across static/elastic/dyn/CPU slots.
+    GpFreqState fq;
+    fq.init(kNL_TOT, kNE, prof.data(), prof.size());
+    assert(fq.active());
+    for (int t = 0; t < 8; ++t) {
+        prof[25 * kNE + 40] += 3u;   // hot expert on GPU 1 (L25)
+        fq.tick_from_profile(prof.data(), prof.size());
+    }
+    assert(fq.hazard_score(25, 40, 15.0f, 50u, 55u) > fq.hazard_score(25, 300, 1.0f, 50u, 55u));
+    assert(!fq.should_admit(25, 300, 1.0f, 25, 40, 15.0f, 50u, 55u, 24, 1.0f));   // recent hot GPU1 victim protected
+    assert(fq.should_admit(25, 300, 1.0f, 25, 40, 15.0f, 20u, 55u, 24, 1.0f));    // stale GPU1 victim (>24 ticks) admitted
+
+    // gp_needs_host_copy invariants for MXFP4 copy_mode + Track F elastic tail composition:
+    // - Static GP slots (< kGpElBase): NO RAM copy needed.
+    // - Elastic GP tail slots [kGpElBase, kGpDynBase): MUST get permanent HugeTLB RAM copy!
+    // - Dynamic GP slots (>= kGpDynBase) and off-card (-1): MUST get permanent HugeTLB RAM copy!
+    // - Legacy non-GP static (< n_slots): NO RAM copy; legacy elastic (>= n_slots) and off-card (-1): MUST get RAM copy!
+    assert(!gp_needs_host_copy(0, 0, 100));
+    assert(!gp_needs_host_copy(1, 2999, 100));
+    assert(gp_needs_host_copy(0, kGpElBase, 100));
+    assert(gp_needs_host_copy(1, kGpElBase + 15, 100));
+    assert(gp_needs_host_copy(0, kGpDynBase, 100));
+    assert(gp_needs_host_copy(1, -1, 100));
+    assert(!gp_needs_host_copy(-1, 99, 100));
+    assert(gp_needs_host_copy(-1, 100, 100));
+    assert(gp_needs_host_copy(-1, -1, 100));
+}
+
 int main() {
     test_slot_domain_encoding();
     test_geometry_class_planner_ds41();
@@ -403,6 +538,7 @@ int main() {
     test_v2_dyn_frac_one_and_two_class_invariants();
     test_v2_adapt_need_and_warm_qmax();
     test_v2_hazard_eviction_and_tinylfu_admit();
+    test_2gpu_mxfp4_per_device_plan_and_isolation();
     std::puts("ds4_global_pool_test: ok");
     return 0;
 }

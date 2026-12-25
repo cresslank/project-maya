@@ -3216,11 +3216,12 @@ struct Model::Impl {
     const float gp_admit_margin = std::clamp(env_f("DS4_GP_ADMIT_MARGIN", 1.0f), 0.1f, 5.0f);
     bool gp_active = false;
     bool gp_swap_on = false;
-    int gp_lend_cls = -1;
+    std::vector<int> gp_lend_cls;   // per device [di]: lending class index (-1: none)
     GpFreqState gp_freq;
     GpAdaptState gp_adapt;
     int64_t gp_admit_rejected = 0;
     struct GlobalPoolClass {
+        int dev = 0;
         size_t stride = 0;
         size_t hl_bytes = 0;
         int first_layer = -1;
@@ -3232,7 +3233,8 @@ struct Model::Impl {
         std::vector<cudaEvent_t> ev;         // [dyn.n]: fill completion events
         GpDynState dyn;
         GpStaticState st;
-        std::vector<uint8_t*> st_free_host;  // shared HugeTLB host spare buffers for cross-layer static swaps
+        std::vector<uint8_t*> st_free_host;  // EXL3: shared HugeTLB host spare buffers for static swaps
+        std::vector<int> st_free_ram;        // MXFP4 copy_mode: shared HugeTLB ram_part spare indices for static swaps
     };
     std::vector<GlobalPoolClass> gp_classes;
     struct RcJob {
@@ -3807,7 +3809,7 @@ struct Model::Impl {
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
         for (GlobalPoolClass& gp : gp_classes) {
-            if (!devs.empty() && cudaSetDevice(devs[0].id) == cudaSuccess)
+            if (gp.dev >= 0 && (size_t) gp.dev < devs.size() && cudaSetDevice(devs[(size_t) gp.dev].id) == cudaSuccess)
                 for (cudaEvent_t e : gp.ev)
                     if (e != nullptr) (void) cudaEventDestroy(e);
             gp.ev.clear();
@@ -6586,8 +6588,10 @@ struct Model::Impl {
         }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
-        // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM)
-        recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || (pk.gguf && ln_land) || pk.fitq) ? 32.0f : 0.0f));
+        // (a GGUF: 32 too while streamed experts land in them, DS4_LAND, or under DS4_GLOBAL_POOL=1 copy_mode)
+        recent_n = std::max(0, (int) env_f(
+            "DS4_RECENT",
+            chunk > 0 && (!file_experts || (pk.gguf && (ln_land || (gp_wanted && o.mmap_experts <= 0))) || pk.fitq) ? 32.0f : 0.0f));
         if (chunk > 0) {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
@@ -8951,7 +8955,9 @@ struct Model::Impl {
                              d.id, c.A, c.w16_elems >> 19);
             const size_t C = (size_t) chunk;
             c.C = chunk;
-            bool has_eg = false, has_first = false, lend = borrow_on || x3l, x3 = false;
+            const bool mx_gp_no_borrow = gp_wanted && pk.gguf && o.mmap_experts <= 0 && !pk.fitq;
+            const bool mx_borrow = borrow_on && !mx_gp_no_borrow;
+            bool has_eg = false, has_first = false, lend = mx_borrow || x3l, x3 = false;
             size_t stride = 0;
             for (const Layer& l : L)
                 for (int m = 0; m < l.nm; ++m)
@@ -8959,7 +8965,7 @@ struct Model::Impl {
                         has_eg = has_eg || l.eg >= 0;
                         has_first = has_first || l.il == 0;
                         stride = std::max(stride, ring_unit(member(l, m)));
-                        lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
+                        lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? mx_borrow : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
                         x3 = x3 || l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ;
                     }
             c.has_eg = has_eg, c.has_first = has_first;
@@ -11318,8 +11324,8 @@ struct Model::Impl {
                                               std::atoi(std::getenv("MAYA_DS4_FAT_MXFP4")) != 0;
                 const bool fat_type_ok = fat_mxfp4 || (gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
                                                        gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4);
-                if (sa.lay.fmt == gg::kFmtMXFP4 && fat_type_ok && sa.mix.n == 0 && (!ringed || chunk_par()) &&
-                    fat_ready(d, c, D, FF)) {
+                if (sa.lay.fmt == gg::kFmtMXFP4 && fat_type_ok && sa.mix.n == 0 && sa.eptr == nullptr &&
+                    (!ringed || chunk_par()) && fat_ready(d, c, D, FF)) {
                     int rest = 0;
                     for (int i = i0; i < j; ++i) {
                         const int r = b[i + 1] - b[i];
@@ -12259,6 +12265,25 @@ struct Model::Impl {
             return (size_t) di < chunks.size() && chunks[(size_t) di] != nullptr && chunks[(size_t) di]->x3_lend;
         };
         std::vector<int> fit0(recent_fit >= 2 ? L.size() : 0, -1);
+        gp_active = false;
+        gp_swap_on = false;
+        gp_lend_cls.assign(devs.size(), -1);
+        gp_classes.clear();
+        // Multi-GPU DS4_GLOBAL_POOL=1 is all-or-nothing across pipeline groups so rc_tick/borrow_begin never
+        // observe a half-global, half-per-layer model (e.g. heterogeneous TP + pipeline topologies).
+        bool gp_all_eligible = gp_wanted && !groups.empty() && NH == 1 && !pk.fitq && o.expert_cache &&
+                               recent_n > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr;
+        const bool gp_exl3_mode = devs.size() == 1 && groups.size() == 1 && !file_experts && !pk.gguf;
+        const bool gp_mx_mode = pk.gguf && o.mmap_experts <= 0 && !ram_tier;
+        gp_all_eligible = gp_all_eligible && (gp_exl3_mode || gp_mx_mode);
+        for (const Group& G : groups) gp_all_eligible = gp_all_eligible && G.mem.size() == 1;
+        for (const Layer& l : L) {
+            if (!gp_all_eligible || l.mtp) continue;
+            const bool fmt_ok = gp_exl3_mode ? (l.lay.fmt == 0) : (l.lay.fmt == gg::kFmtMXFP4);
+            const int di = (l.grp >= 0 && (size_t) l.grp < groups.size()) ? groups[(size_t) l.grp].mem[0] : -1;
+            gp_all_eligible = l.nm == 1 && l.dev == di && l.n_cls <= 1 && !l.vram_mxp2 && fmt_ok && !away(l.il) &&
+                              l.blob > 0 && (unit(l) & 255u) == 0u;
+        }
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             std::vector<double> mroom;   // each member's
             bool charged = false;
@@ -12415,31 +12440,33 @@ struct Model::Impl {
                     want += (double) ucount(l) * l.n_exp;
                     for (int e = 0; e < l.n_exp; ++e) seen += prof[(size_t) l.il * g.n_exp + e];
                 }
-            // DS4_GLOBAL_POOL=1 (opt-in, default OFF): single-GPU uniform EXL3 global layer-unpinned pool per
-            // geometry class (zero padding, shared per-class swap spares, dynamic cross-layer recent pool,
-            // and EXL3 prefill lend directly from the primary dynamic pool tail).
+            // DS4_GLOBAL_POOL=1 (opt-in, default OFF): per-GPU global layer-unpinned pool per geometry class
+            // (zero padding, shared per-class swap spares, dynamic cross-layer recent pool, and EXL3 prefill lend
+            // directly from the primary dynamic pool tail). Supports single-GPU uniform EXL3 (bailey) and
+            // 1-GPU or multi-GPU single-device pipeline uniform MXFP4 GGUF copy_mode (kdesk).
             bool gp_placed = false;
             if (gp_wanted && gi == 0 && gp_swap_raw < 1) {
                 std::fprintf(stderr,
                              "ds4: DS4_GLOBAL_POOL_SWAP=%d is unsupported with DS4_GLOBAL_POOL=1; clamping to 1 (shared-local)\n",
                              gp_swap_raw);
             }
-            if (gp_wanted && gi == 0 && devs.size() == 1 && groups.size() == 1 && groups[0].mem.size() == 1 &&
-                NH == 1 && !file_experts && !pk.gguf && !pk.fitq && o.expert_cache && recent_n > 0 &&
-                std::getenv("DS4_PLACE_UNIFORM") == nullptr) {
-                bool eligible = true;
+            const bool gp_mx_ok = gp_mx_mode;
+            if (gp_all_eligible) {
+                const int di = groups[gi].mem[0];
                 std::vector<GpLayerSpec> specs;
                 for (const Layer& l : L) {
-                    if (l.mtp) continue;
-                    if (l.grp != 0 || l.nm != 1 || l.dev != 0 || l.n_cls > 1 || l.vram_mxp2 || l.lay.fmt != 0 ||
-                        away(l.il) || l.blob == 0 || (unit(l) & 255u) != 0u) {
-                        eligible = false;
-                        break;
-                    }
-                    specs.push_back({l.il, l.n_exp, align256(unit(l)), l.blob,
+                    if (l.mtp || l.grp != (int) gi) continue;
+                    // On MXFP4, key geometry classes by per-role ggml types too so every layer in a class shares
+                    // identical cp_lay and trellis offsets for cross-layer static swaps.
+                    const size_t hl_key =
+                        gp_mx_ok ? (((size_t) gg::expert_type(l.lay, 0) << 16) |
+                                    ((size_t) gg::expert_type(l.lay, 1) << 8) |
+                                    (size_t) gg::expert_type(l.lay, 2))
+                                 : l.blob;
+                    specs.push_back({l.il, l.n_exp, align256(unit(l)), hl_key,
                                      place::shares(prof.data() + (size_t) l.il * g.n_exp, l.n_exp)});
                 }
-                if (eligible && !specs.empty()) {
+                if (!specs.empty()) {
                     GpPlanConfig cfg;
                     cfg.recent_n = recent_n;
                     cfg.k25_share = gp_k25_share;
@@ -12449,28 +12476,34 @@ struct Model::Impl {
                     cfg.max_inflight_swaps = c_inflight;
                     cfg.dyn_frac = gp_dyn_frac > 0.0 ? std::clamp(gp_dyn_frac, 0.05, 0.60) : 0.0;
 #if !defined(MAYA_USE_HIP)
-                    if (cfg.dyn_frac > 0.0 && kv_elastic && !kv_unmapped_max_bytes.empty() && !kv_pools.empty()) {
-                        cfg.elastic_reserve_bytes = kv_unmapped_max_bytes[0] + 44 * kv_pools[0].gran;
+                    if (cfg.dyn_frac > 0.0 && kv_elastic && (size_t) di < kv_unmapped_max_bytes.size() &&
+                        (size_t) di < kv_pools.size() && kv_unmapped_max_bytes[(size_t) di] > 0) {
+                        size_t el_res = kv_unmapped_max_bytes[(size_t) di] + 44 * kv_pools[(size_t) di].gran;
+                        if (pk.gguf && late_fixed() == nullptr && o.reserve_mib > 0 && chunk > 0) {
+                            constexpr size_t kColdPostPlacePad = (size_t) 320u << 20;
+                            if (devs[(size_t) di].late < kColdPostPlacePad)
+                                el_res += kColdPostPlacePad - devs[(size_t) di].late;
+                        }
+                        cfg.elastic_reserve_bytes = el_res;
                         cfg.min_static_per_layer = std::max(2, gp_min_static);
                     }
 #endif
-                    if (chunk > 0 && !chunks.empty() && chunks[0] != nullptr && chunks[0]->borrow && chunks[0]->x3_lend) {
-                        const size_t need = lay_chunk(*chunks[0], chunk, nullptr, 2) + 256;
-                        const size_t vneed = vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
+                    if (chunk > 0 && (size_t) di < chunks.size() && chunks[(size_t) di] != nullptr &&
+                        chunks[(size_t) di]->borrow && chunks[(size_t) di]->x3_lend) {
+                        const size_t need = lay_chunk(*chunks[(size_t) di], chunk, nullptr, 2) + 256;
+                        const size_t vneed = (di == 0 && vis_mode == kVisTail) ? vt.room_bytes() + 256 : 0;
                         cfg.lend_need = std::max(need, vneed);
                     }
                     const GpPlanResult plan = gp_plan_classes(specs, (size_t) std::max(0.0, budget), cfg);
                     if (plan.ok) {
+                        const int cls_base = (int) gp_classes.size();
                         gp_active = true;
                         gp_swap_on = cfg.global_swap;
-                        gp_lend_cls = plan.lend_cls;
-                        if (gp_evict_pol == GpEvictPolicy::kHazard || gp_admit_age > 0)
-                            gp_freq.init(g.nl, g.n_exp, prof.data(), prof.size());
-                        gp_adapt.reset();
-                        gp_classes.clear();
-                        gp_classes.resize(plan.classes.size());
+                        if (plan.lend_cls >= 0) gp_lend_cls[(size_t) di] = cls_base + plan.lend_cls;
+                        gp_classes.resize((size_t) cls_base + plan.classes.size());
                         for (size_t c = 0; c < plan.classes.size(); ++c) {
-                            GlobalPoolClass& gp = gp_classes[c];
+                            GlobalPoolClass& gp = gp_classes[(size_t) cls_base + c];
+                            gp.dev = di;
                             gp.stride = plan.classes[c].unit;
                             gp.hl_bytes = plan.classes[c].hl_bytes;
                             gp.sp_n = plan.classes[c].spare_n;
@@ -12479,25 +12512,23 @@ struct Model::Impl {
                         }
                         for (size_t i = 0; i < specs.size(); ++i) {
                             Layer& l = L[(size_t) specs[i].il];
-                            l.gp_cls = plan.layer_cls[i];
+                            l.gp_cls = cls_base + plan.layer_cls[i];
                             l.n_vram = plan.layer_statics[i];
                         }
                         gp_placed = true;
                     } else {
-                        std::fprintf(stderr, "ds4: DS4_GLOBAL_POOL=1: budget %.2f GB too small for global pool; falling back to per-layer placement\n",
-                                     budget / 1e9);
+                        std::fprintf(stderr, "ds4: CUDA%d DS4_GLOBAL_POOL=1: budget %.2f GB too small for global pool; falling back to per-layer placement\n",
+                                     devs[(size_t) di].id, budget / 1e9);
                     }
-                } else {
-                    std::fprintf(stderr,
-                                 "ds4: DS4_GLOBAL_POOL=1: ineligible layer geometry (%zu layers); falling back to per-layer placement\n",
-                                 specs.size());
                 }
             } else if (gp_wanted && gi == 0 && !gp_active) {
                 std::fprintf(stderr,
-                             "ds4: DS4_GLOBAL_POOL=1: preconditions unmet (devs=%zu, groups=%zu, NH=%d, file_experts=%d, "
-                             "gguf=%d, fitq=%d, expert_cache=%d, recent_n=%d, place_uniform=%d); falling back to per-layer placement\n",
-                             devs.size(), groups.size(), NH, (int) file_experts, (int) pk.gguf, (int) pk.fitq,
-                             (int) o.expert_cache, recent_n, std::getenv("DS4_PLACE_UNIFORM") != nullptr ? 1 : 0);
+                             "ds4: DS4_GLOBAL_POOL=1: preconditions or layer geometry unmet (devs=%zu, groups=%zu, NH=%d, "
+                             "file_experts=%d, gguf=%d, mmap_experts=%d, fitq=%d, expert_cache=%d, recent_n=%d, "
+                             "place_uniform=%d); falling back to per-layer placement\n",
+                             devs.size(), groups.size(), NH, (int) file_experts, (int) pk.gguf, o.mmap_experts,
+                             (int) pk.fitq, (int) o.expert_cache, recent_n,
+                             std::getenv("DS4_PLACE_UNIFORM") != nullptr ? 1 : 0);
             }
             // DS4_RECENT_FIT=2 (ds4_place.hpp): by the profile, each layer first its recent set, a static and the spare,
             // then the queue below with each slot priced at the static it adds (the split keeps recent_n + 1 of a
@@ -12591,6 +12622,24 @@ struct Model::Impl {
             //  against its own room from the same snapshot; over it, trim a split slot at a time, MTP last, until every
             //  member fits)
             if (groups[gi].mem.size() > 1 && !trim_to_fit((int) gi, own, err)) return false;
+        }
+        if (gp_active) {
+            bool all_trunk_gp = true;
+            for (const Layer& l : L)
+                if (!l.mtp && !away(l.il) && l.gp_cls < 0) all_trunk_gp = false;
+            if (!all_trunk_gp) {
+                std::fprintf(stderr,
+                             "ds4: DS4_GLOBAL_POOL=1: not all pipeline groups fit the global pool; disabling global pool cleanly\n");
+                gp_active = false;
+                gp_swap_on = false;
+                gp_lend_cls.assign(devs.size(), -1);
+                gp_classes.clear();
+                for (Layer& l : L) l.gp_cls = -1;
+            } else {
+                if (gp_evict_pol == GpEvictPolicy::kHazard || gp_admit_age > 0)
+                    gp_freq.init(g.nl, g.n_exp, prof.data(), prof.size());
+                gp_adapt.reset();
+            }
         }
         if (tp_auto_redo) {   // (#766: the first pass ends here - Model::load makes the load again with the parts)
             err = "tensor parallel: the load is made again with the FFN parts from the members' rooms";
@@ -12897,7 +12946,9 @@ struct Model::Impl {
                     }
                 }
                 if (pk.gguf) {
-                    if (gp_active) vmm_pad_bytes += 2 * gran;
+                    if (gp_active)
+                        for (const GlobalPoolClass& gp : gp_classes)
+                            if (gp.dev == (int) di) vmm_pad_bytes += 2 * gran;
                     // Cold-start post-placement load (~236 MiB: bc/vs/peer/cuBLAS workspaces) + lazy first-request
                     // allocations (~74 MiB: index TC / prompt attention / DICE) exceed d.late on Run 1 (d.late == 0)
                     // and exceed converged vram-late.txt (~256 MiB) by the lazy first-request delta.
@@ -12935,20 +12986,20 @@ struct Model::Impl {
 #endif
         std::vector<int> gp_st_cursor(gp_classes.size(), 0);
         if (gp_active) {
-            Dev& d = devs[0];
-            cudaSetDevice(d.id);
             std::vector<int> st_sum(gp_classes.size(), 0);
             for (const Layer& l : L)
                 if (l.gp_cls >= 0) st_sum[(size_t) l.gp_cls] += l.n_vram;
             for (size_t c = 0; c < gp_classes.size(); ++c) {
                 GlobalPoolClass& gp = gp_classes[c];
+                Dev& d = devs[(size_t) gp.dev];
+                cudaSetDevice(d.id);
                 const int st_total = st_sum[c] + gp.sp_n;
                 gp.st.init(st_total, (int) L.size());
                 void* vs = nullptr;
                 if (st_total > 0) {
                     if (!arena_alloc(d, vs, (size_t) st_total * gp.stride,
-                                     "global pool class " + std::to_string(c) + " static (" +
-                                         std::to_string(st_total) + " slots)", err))
+                                     "CUDA" + std::to_string(d.id) + " global pool class " + std::to_string(c) +
+                                         " static (" + std::to_string(st_total) + " slots)", err))
                         return false;
                     d.allocs.push_back(vs);
                     d.experts += (size_t) st_total * gp.stride;
@@ -12957,8 +13008,8 @@ struct Model::Impl {
                 void* vd = nullptr;
                 if (gp.dyn.n > 0) {
                     if (!arena_alloc(d, vd, (size_t) gp.dyn.n * gp.stride,
-                                     "global pool class " + std::to_string(c) + " dynamic (" +
-                                         std::to_string(gp.dyn.n) + " slots)", err))
+                                     "CUDA" + std::to_string(d.id) + " global pool class " + std::to_string(c) +
+                                         " dynamic (" + std::to_string(gp.dyn.n) + " slots)", err))
                         return false;
                     d.allocs.push_back(vd);
                     d.experts += (size_t) gp.dyn.n * gp.stride;
@@ -12971,16 +13022,20 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&gp.ev[(size_t) i], cudaEventDisableTiming));
                 }
             }
-            if (gp_lend_cls >= 0 && (size_t) gp_lend_cls < gp_classes.size() && !chunks.empty() &&
-                chunks[0] != nullptr && chunks[0]->borrow && chunks[0]->x3_lend) {
-                GlobalPoolClass& gp = gp_classes[(size_t) gp_lend_cls];
-                d.tail = gp.gp_base;
-                d.tail_bytes = (size_t) gp.dyn.n * gp.stride;
-                d.tail_step = gp.stride;
-                d.tail_k = gp.dyn.n;
-                if (o.verbose)
-                    std::fprintf(stderr, "ds4: CUDA%d global pool class %d lends up to %.2f GB (%d slots) for prompt chunks of up to %d tokens\n",
-                                 d.id, gp_lend_cls, d.tail_bytes / 1e9, gp.dyn.n, chunk);
+            for (size_t di = 0; di < devs.size(); ++di) {
+                const int lc = di < gp_lend_cls.size() ? gp_lend_cls[di] : -1;
+                if (lc >= 0 && (size_t) lc < gp_classes.size() && di < chunks.size() && chunks[di] != nullptr &&
+                    chunks[di]->borrow && chunks[di]->x3_lend) {
+                    Dev& d = devs[di];
+                    GlobalPoolClass& gp = gp_classes[(size_t) lc];
+                    d.tail = gp.gp_base;
+                    d.tail_bytes = (size_t) gp.dyn.n * gp.stride;
+                    d.tail_step = gp.stride;
+                    d.tail_k = gp.dyn.n;
+                    if (o.verbose)
+                        std::fprintf(stderr, "ds4: CUDA%d global pool class %d lends up to %.2f GB (%d slots) for prompt chunks of up to %d tokens\n",
+                                     d.id, lc, d.tail_bytes / 1e9, gp.dyn.n, chunk);
+                }
             }
         }
         for (Layer& l : L) {
@@ -13680,6 +13735,108 @@ struct Model::Impl {
                 }
             }
         }
+        if (gp_active) {
+            const char* pre_env = ds4_env("DS4_RECENT_PRESEED");
+            const bool preseed_on = copy_mode && (pre_env == nullptr || std::atoi(pre_env) != 0);
+            if (preseed_on) {
+                struct PreJob {
+                    int il, e, cls, gs;
+                };
+                std::vector<PreJob> pjobs;
+                for (size_t c = 0; c < gp_classes.size(); ++c) {
+                    const GlobalPoolClass& gp = gp_classes[c];
+                    if (gp.dyn.n <= 0) continue;
+                    struct PreCand {
+                        float heat;
+                        int il, e;
+                    };
+                    std::vector<PreCand> cand;
+                    for (const Layer& l : L) {
+                        if (l.gp_cls != (int) c) continue;
+                        for (int e = 0; e < l.n_exp; ++e)
+                            if (l.slot[(size_t) e] < 0 && !l.ram.empty() && l.ram[(size_t) e] >= 0 &&
+                                !helper_owned(l, e))
+                                cand.push_back({l.heat[(size_t) e], l.il, e});
+                    }
+                    std::stable_sort(cand.begin(), cand.end(), [](const PreCand& a, const PreCand& b) {
+                        if (a.heat != b.heat) return a.heat > b.heat;
+                        if (a.il != b.il) return a.il < b.il;
+                        return a.e < b.e;
+                    });
+                    const int take = std::min(gp.dyn.n, (int) cand.size());
+                    // Place coldest pre-seeded expert at slot 0 and hottest at slot take-1 so stamp==0 tie-break
+                    // evicts the coldest pre-seeded experts first.
+                    for (int i = 0; i < take; ++i)
+                        pjobs.push_back({cand[(size_t) i].il, cand[(size_t) i].e, (int) c, take - 1 - i});
+                }
+                if (!pjobs.empty()) {
+                    std::atomic<size_t> pnext{0};
+                    std::atomic<bool> pfail{false};
+                    std::mutex pmu;
+                    std::string pferr;
+                    std::vector<std::thread> pth;
+                    const int npth = (int) std::min<size_t>(8, pjobs.size());
+                    for (int t = 0; t < npth; ++t)
+                        pth.emplace_back([&] {
+                            uint8_t* pstage = nullptr;
+                            cudaHostAlloc((void**) &pstage, maxb, cudaHostAllocPortable);
+                            for (;;) {
+                                const size_t i = pnext.fetch_add(1);
+                                if (i >= pjobs.size() || pfail.load()) break;
+                                const PreJob& pj = pjobs[i];
+                                const Layer& l = L[(size_t) pj.il];
+                                const GlobalPoolClass& gp = gp_classes[(size_t) pj.cls];
+                                bool ok = pstage != nullptr && read_mx(l, pj.e, pstage);
+                                if (ok) {
+                                    cudaSetDevice(devs[(size_t) gp.dev].id);
+                                    const cudaError_t ce =
+                                        cudaMemcpy(gp.gp_base + (size_t) pj.gs * gp.stride, pstage, l.blob,
+                                                   cudaMemcpyHostToDevice);
+                                    ok = ce == cudaSuccess;
+                                }
+                                if (!ok) {
+                                    std::lock_guard<std::mutex> lk(pmu);
+                                    pferr = "pre-seeding global pool layer " + std::to_string(l.il) + " expert " +
+                                            std::to_string(pj.e) + " on CUDA" +
+                                            std::to_string(devs[(size_t) gp.dev].id) + " failed";
+                                    pfail.store(true);
+                                    break;
+                                }
+                            }
+                            if (pstage) cudaFreeHost(pstage);
+                        });
+                    for (auto& t : pth) t.join();
+                    if (pfail.load()) {
+                        err = pferr;
+                        return false;
+                    }
+                    std::vector<char> dirty(L.size(), 0);
+                    for (const PreJob& pj : pjobs) {
+                        Layer& l = L[(size_t) pj.il];
+                        GlobalPoolClass& gp = gp_classes[(size_t) pj.cls];
+                        const int sl = kGpDynBase + pj.gs;
+                        l.slot[(size_t) pj.e] = sl;
+                        gp.dyn.exp_layer[(size_t) pj.gs] = l.il;
+                        gp.dyn.exp_id[(size_t) pj.gs] = pj.e;
+                        gp.dyn.stamp[(size_t) pj.gs] = 0u;
+                        gp.dyn.uses[(size_t) pj.gs] = 0u;
+                        if (l.nm == 1) set_vm(l, pj.e, sl);
+                        dirty[(size_t) l.il] = 1;
+                    }
+                    for (Layer& l : L) {
+                        if (!dirty[(size_t) l.il] || l.vram_tab == nullptr) continue;
+                        std::vector<unsigned long long> tab((size_t) l.n_exp, 0ull);
+                        for (int e = 0; e < l.n_exp; ++e)
+                            if (l.slot[(size_t) e] >= 0)
+                                tab[(size_t) e] = (unsigned long long) sat(l, l, l.slot[(size_t) e], unit(l));
+                        cudaSetDevice(devs[(size_t) l.dev].id);
+                        CK(cudaMemcpy(l.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
+                    }
+                    std::fprintf(stderr, "ds4: pre-seeded %zu MXFP4 global-pool dynamic slots (DS4_RECENT_PRESEED=0 disables)\n",
+                                 pjobs.size());
+                }
+            }
+        }
         // Re-clamp warm_bytes after VRAM uploads and any RAM copies: on unified-memory APUs, VRAM allocations come
         // from the same physical RAM, so pre-place_experts MemAvailable double-counted the GPU pool.
         if (!warm.empty()) {
@@ -14103,7 +14260,18 @@ struct Model::Impl {
 #endif
         std::atomic<uint64_t> cache_hint_bytes{0}, direct_copy_bytes{0}, buffered_fallback_bytes{0};
         const double t0 = now_ms();
-        auto spare_of = [&](const Layer& l) { return o.expert_cache && l.spare_vram >= 0 ? 1 : 0; };
+        std::vector<int> gp_sp_owner(gp_classes.size(), -1);
+        if (gp_active && gp_swap_on) {
+            for (const auto& h : hot) {
+                const Layer& l = L[(size_t) h.first];
+                if (l.gp_cls >= 0 && gp_sp_owner[(size_t) l.gp_cls] < 0) gp_sp_owner[(size_t) l.gp_cls] = l.il;
+            }
+        }
+        auto spare_of = [&](const Layer& l) {
+            if (gp_active && gp_swap_on && l.gp_cls >= 0)
+                return l.il == gp_sp_owner[(size_t) l.gp_cls] ? gp_classes[(size_t) l.gp_cls].sp_n : 0;
+            return o.expert_cache && l.spare_vram >= 0 ? 1 : 0;
+        };
         double all = 0;
         {
             std::vector<char> seen(L.size(), 0);
@@ -14244,9 +14412,11 @@ struct Model::Impl {
         std::vector<int> first(L.size(), -1);
         copy_spare.assign(L.size(), -1);
         cs_free.assign(L.size(), -1);
+        for (GlobalPoolClass& gp : gp_classes) gp.st_free_ram.clear();
         for (Layer& l : L) {
             l.ram.assign((size_t) l.n_exp, -1);
-            const int ns = n_copy[(size_t) l.il] + (n_copy[(size_t) l.il] > 0 ? spare_of(l) + (copy_swap ? 1 : 0) : 0);
+            const int sp_n = n_copy[(size_t) l.il] > 0 ? spare_of(l) : 0;
+            const int ns = n_copy[(size_t) l.il] + sp_n + (n_copy[(size_t) l.il] > 0 && copy_swap ? 1 : 0);
             if (ns == 0) continue;
             const size_t part = cp_lay[(size_t) l.il][3], bytes = (size_t) ns * part;
             std::array<uint8_t*, kMaxNH> base{};
@@ -14284,8 +14454,16 @@ struct Model::Impl {
                 for (int X = 0; X < NH; ++X) slot[(size_t) X] = base[(size_t) X] + (size_t) i * part;
                 ram_part.push_back(slot);
             }
-            if (spare_of(l)) copy_spare[(size_t) l.il] = first[(size_t) l.il] + n_copy[(size_t) l.il];
-            if (copy_swap) cs_free[(size_t) l.il] = first[(size_t) l.il] + n_copy[(size_t) l.il] + spare_of(l);
+            if (sp_n > 0) {
+                if (gp_active && gp_swap_on && l.gp_cls >= 0 && l.il == gp_sp_owner[(size_t) l.gp_cls]) {
+                    GlobalPoolClass& gp = gp_classes[(size_t) l.gp_cls];
+                    for (int sp_i = 0; sp_i < sp_n; ++sp_i)
+                        gp.st_free_ram.push_back(first[(size_t) l.il] + n_copy[(size_t) l.il] + sp_i);
+                } else {
+                    copy_spare[(size_t) l.il] = first[(size_t) l.il] + n_copy[(size_t) l.il];
+                }
+            }
+            if (copy_swap) cs_free[(size_t) l.il] = first[(size_t) l.il] + n_copy[(size_t) l.il] + sp_n;
         }
         struct Job {
             int layer, e, slot;
@@ -17623,8 +17801,8 @@ struct Model::Impl {
         const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
         x3_check.clear();
         if (x3) save_x3_check(0, b0);
-        if (gp_active && gp_lend_cls >= 0 && (size_t) gp_lend_cls < gp_classes.size()) {
-            GlobalPoolClass& gp = gp_classes[(size_t) gp_lend_cls];
+        if (gp_active && !gp_lend_cls.empty() && gp_lend_cls[0] >= 0 && (size_t) gp_lend_cls[0] < gp_classes.size()) {
+            GlobalPoolClass& gp = gp_classes[(size_t) gp_lend_cls[0]];
             gp.dyn.pv_n = gp.dyn.compute_lend_pv_n(b0, gp.stride);
         } else {
             for (Layer& l : L) {
@@ -19496,7 +19674,31 @@ struct Model::Impl {
                     cudaStream_t cs = B.st[(size_t) lin.dev];
                     if (!off_turn_gp(lin.dev, cs)) return;
                     bool ok = true;
-                    if (exl3_direct_1gpu_ok(lin) && exl3_direct_1gpu_ok(lout)) {
+                    if (lin.lay.fmt == gg::kFmtMXFP4) {
+                        const int in_ram = !lin.ram.empty() ? lin.ram[(size_t) sw.in] : -1;
+                        const bool direct_h2d =
+                            NH == 1 && cp_dma && in_ram >= 0 &&
+                            (size_t) lin.il < cp_lay.size() &&
+                            cp_lay[(size_t) lin.il][0] == lin.lay.trellis[0] &&
+                            cp_lay[(size_t) lin.il][1] == lin.lay.trellis[1] &&
+                            cp_lay[(size_t) lin.il][2] == lin.lay.trellis[2] &&
+                            cp_lay[(size_t) lin.il][3] >= lin.blob;
+                        if (in_ram >= 0 && sw.ram >= 0) {
+                            const uint8_t* hsrc = direct_h2d ? ram_part[(size_t) in_ram][0] : B.a;
+                            if (!direct_h2d) ram_to_blob(lin, in_ram, B.a);
+                            const bool h2d_ok =
+                                cudaMemcpyAsync(dst_vram, hsrc, lin.blob, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                            ok = h2d_ok &&
+                                 cudaMemcpyAsync(B.b, src_vram, lout.blob, cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+                            if (h2d_ok) {
+                                const bool sync_ok = cudaStreamSynchronize(cs) == cudaSuccess;
+                                ok = ok && sync_ok;
+                            }
+                            if (ok) blob_to_ram(lout, B.b, sw.ram);
+                        } else {
+                            ok = false;
+                        }
+                    } else if (exl3_direct_1gpu_ok(lin) && exl3_direct_1gpu_ok(lout)) {
                         const bool h2d_ok = cudaMemcpyAsync(dst_vram, lin.hh[(size_t) sw.in][0], lin.blob,
                                                             cudaMemcpyHostToDevice, cs) == cudaSuccess;
                         ok = h2d_ok;
@@ -19524,31 +19726,51 @@ struct Model::Impl {
                     sw.ready = ok;
                 }
                 if (check_swaps && sw.ready) {
-                    std::vector<uint8_t> reg, blob(lin.blob), dev(lin.blob), part;
-                    bool ok = true;
-                    // Verify incoming expert in dst_vram against lin's file
-                    reg.resize(lin.region_bytes[(size_t) sw.in]);
-                    pk.read_at(lin.region_file[(size_t) sw.in], lin.region_off[(size_t) sw.in], reg.size(), reg.data());
-                    repack(lin, sw.in, reg.data(), blob.data());
-                    ok = cudaMemcpy(dev.data(), dst_vram, lin.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
-                    for (int r = 0; r < 3 && ok; ++r)
-                        ok = std::memcmp(dev.data() + lin.lay.trellis[r], blob.data() + lin.lay.trellis[r], lin.piece_bytes[r][0]) == 0 &&
-                             std::memcmp(dev.data() + lin.lay.suh[r], blob.data() + lin.lay.suh[r], lin.piece_bytes[r][1]) == 0 &&
-                             std::memcmp(dev.data() + lin.lay.svh[r], blob.data() + lin.lay.svh[r], lin.piece_bytes[r][2]) == 0;
-                    // Verify outgoing expert in sw.spare_host_ptr against lout's file
-                    reg.resize(lout.region_bytes[(size_t) sw.out]);
-                    pk.read_at(lout.region_file[(size_t) sw.out], lout.region_off[(size_t) sw.out], reg.size(), reg.data());
-                    const auto& h = lout.hls[0];
-                    part.resize(h.bytes);
-                    repack_part(lout, reg.data(), 0, part.data());
-                    for (int r = 0; r < 3 && ok; ++r) {
-                        const size_t tb = (size_t) (h.k[r] / 16) * (h.n[r] / 16) * 16 * lout.lay.k2[r];
-                        ok = std::memcmp(part.data() + h.trellis[r], sw.spare_host_ptr + h.trellis[r], tb) == 0 &&
-                             std::memcmp(part.data() + h.suh[r], sw.spare_host_ptr + h.suh[r], (size_t) h.k[r] * 2) == 0 &&
-                             std::memcmp(part.data() + h.svh[r], sw.spare_host_ptr + h.svh[r], (size_t) h.n[r] * 2) == 0;
+                    if (lin.lay.fmt == gg::kFmtMXFP4) {
+                        std::vector<uint8_t> want(lin.blob), dev(lin.blob);
+                        bool ok = read_mx_file(lin, sw.in, want.data()) &&
+                                  cudaMemcpy(dev.data(), dst_vram, lin.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        for (int r = 0; r < 3 && ok; ++r)
+                            ok = std::memcmp(dev.data() + lin.lay.trellis[r], want.data() + lin.lay.trellis[r],
+                                             mx_part_bytes(lin, r)) == 0;
+                        want.resize(lout.blob);
+                        dev.resize(lout.blob);
+                        ok = ok && read_mx_file(lout, sw.out, want.data());
+                        if (ok) {
+                            ram_to_blob(lout, sw.ram, dev.data());
+                            for (int r = 0; r < 3 && ok; ++r)
+                                ok = std::memcmp(dev.data() + lout.lay.trellis[r], want.data() + lout.lay.trellis[r],
+                                                 mx_part_bytes(lout, r)) == 0;
+                        }
+                        std::fprintf(stderr, "ds4 gp cache (MXFP4): L%d:e%d in, L%d:e%d out: %s\n", lin.il, sw.in,
+                                     lout.il, sw.out, ok ? "both match the model file" : "MISMATCH");
+                    } else {
+                        std::vector<uint8_t> reg, blob(lin.blob), dev(lin.blob), part;
+                        bool ok = true;
+                        // Verify incoming expert in dst_vram against lin's file
+                        reg.resize(lin.region_bytes[(size_t) sw.in]);
+                        pk.read_at(lin.region_file[(size_t) sw.in], lin.region_off[(size_t) sw.in], reg.size(), reg.data());
+                        repack(lin, sw.in, reg.data(), blob.data());
+                        ok = cudaMemcpy(dev.data(), dst_vram, lin.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        for (int r = 0; r < 3 && ok; ++r)
+                            ok = std::memcmp(dev.data() + lin.lay.trellis[r], blob.data() + lin.lay.trellis[r], lin.piece_bytes[r][0]) == 0 &&
+                                 std::memcmp(dev.data() + lin.lay.suh[r], blob.data() + lin.lay.suh[r], lin.piece_bytes[r][1]) == 0 &&
+                                 std::memcmp(dev.data() + lin.lay.svh[r], blob.data() + lin.lay.svh[r], lin.piece_bytes[r][2]) == 0;
+                        // Verify outgoing expert in sw.spare_host_ptr against lout's file
+                        reg.resize(lout.region_bytes[(size_t) sw.out]);
+                        pk.read_at(lout.region_file[(size_t) sw.out], lout.region_off[(size_t) sw.out], reg.size(), reg.data());
+                        const auto& h = lout.hls[0];
+                        part.resize(h.bytes);
+                        repack_part(lout, reg.data(), 0, part.data());
+                        for (int r = 0; r < 3 && ok; ++r) {
+                            const size_t tb = (size_t) (h.k[r] / 16) * (h.n[r] / 16) * 16 * lout.lay.k2[r];
+                            ok = std::memcmp(part.data() + h.trellis[r], sw.spare_host_ptr + h.trellis[r], tb) == 0 &&
+                                 std::memcmp(part.data() + h.suh[r], sw.spare_host_ptr + h.suh[r], (size_t) h.k[r] * 2) == 0 &&
+                                 std::memcmp(part.data() + h.svh[r], sw.spare_host_ptr + h.svh[r], (size_t) h.n[r] * 2) == 0;
+                        }
+                        std::fprintf(stderr, "ds4 gp cache: L%d:e%d in, L%d:e%d out: %s\n", lin.il, sw.in, lout.il, sw.out,
+                                     ok ? "both match the model file" : "MISMATCH");
                     }
-                    std::fprintf(stderr, "ds4 gp cache: L%d:e%d in, L%d:e%d out: %s\n", lin.il, sw.in, lout.il, sw.out,
-                                 ok ? "both match the model file" : "MISMATCH");
                 }
                 std::lock_guard<std::mutex> lk(sw_mu);
                 sw_ready.push_back(sw);
@@ -19931,7 +20153,7 @@ struct Model::Impl {
     static constexpr double kRcDrainMs = 5000.0;
     bool rc_in_tail() const { return (recent_n > 0 || gp_active) && !rc_cs.empty(); }
     void rc_drain(bool for_lend = false) {
-        if (recent_n <= 0 || rc_cs.empty()) return;
+        if ((recent_n <= 0 && !gp_active) || rc_cs.empty()) return;
         const double t0 = now_ms();
         if (for_lend) rc_cv.notify_one();   // (the caller set copy_flush: the held fills go now)
         while (rc_pending.load() > 0) {
@@ -19955,7 +20177,7 @@ struct Model::Impl {
         tick_flush();
     }
     void rc_tick(bool start_fills = true, int T = 1) {
-        if (recent_n <= 0 || lent) return;   // (the tail lent: the recent slots under the buffers are the run's)
+        if ((recent_n <= 0 && !gp_active) || lent) return;   // (the tail lent: the recent slots under the buffers are the run's)
         const double t_tick = now_ms();
         struct Tm {
             Model::Impl* m;
@@ -20055,11 +20277,12 @@ struct Model::Impl {
         };
         if (gp_active) {
             auto set_tab_gp = [&](Layer& l, int e, int cls_idx, int gs) {   // (gs < 0: out of VRAM)
-                upd[0].push_back((unsigned long long) (l.vram_tab + e));
-                upd[0].push_back(gs < 0 ? 0ull : gp_classes[(size_t) cls_idx].pin[(size_t) gs]);
+                const size_t di = (size_t) l.dev;
+                upd[di].push_back((unsigned long long) (l.vram_tab + e));
+                upd[di].push_back(gs < 0 ? 0ull : gp_classes[(size_t) cls_idx].pin[(size_t) gs]);
                 if (rh_follows(l, e)) {
-                    upd[0].push_back((unsigned long long) (l.rh_tab + e));
-                    upd[0].push_back(gs < 0 ? 0ull : gp_classes[(size_t) cls_idx].pin[(size_t) gs]);
+                    upd[di].push_back((unsigned long long) (l.rh_tab + e));
+                    upd[di].push_back(gs < 0 ? 0ull : gp_classes[(size_t) cls_idx].pin[(size_t) gs]);
                 }
             };
             // 1) Reap completed global-pool H2D fills (O(active) over filling_slots)
@@ -20072,7 +20295,7 @@ struct Model::Impl {
                     const RcFillDone sd =
                         rc_fill_status(rc_done[(size_t) (gp.rc_off + i)].load(std::memory_order_acquire), gp.dyn.gen[(size_t) i]);
                     if (sd == RcFillDone::kPending) {
-                        ++dev_leftover[0];
+                        ++dev_leftover[(size_t) gp.dev];
                         continue;
                     }
                     int out_il = -1, out_e = -1;
@@ -20103,7 +20326,7 @@ struct Model::Impl {
             for (size_t c = 0; c < gp_classes.size(); ++c) cls_empty[c] = gp_classes[c].dyn.count_empty();
             for (Layer& l : L) {
                 if (l.gp_cls < 0) continue;
-                ++dev_layer_cap[0];
+                ++dev_layer_cap[(size_t) l.dev];
                 {
                     std::vector<int> cur(l.cpu_hits.begin(), l.cpu_hits.end());
                     std::sort(cur.begin(), cur.end());
@@ -20152,35 +20375,47 @@ struct Model::Impl {
                     }
                 }
             }
-            // 3) Bounded smoothed active dispatch with single-pass batch global victim selection
+            // 3) Bounded smoothed per-device active dispatch with single-pass batch global victim selection
             if (fills) {
-                const int cap_max = std::max(dev_layer_cap[0], 48);
-                if (recent_qmax_cfg > 0) {
-                    rc_dev_qmax[0] = recent_qmax_cfg;
-                } else {
-                    gp_update_dev_qmax(rc_dev_qmax[0], rc_dev_prev_sent[0], dev_leftover[0], cap_max, gp_qmin, 48);
+                std::vector<int> dev_inflight(devs.size(), 0);
+                std::vector<int> dev_budget_rem(devs.size(), 0);
+                int total_budget_rem = 0;
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    if (dev_layer_cap[di] <= 0) continue;
+                    const int cap_max = std::max(dev_layer_cap[di], 48);
+                    if (recent_qmax_cfg > 0) {
+                        rc_dev_qmax[di] = recent_qmax_cfg;
+                    } else {
+                        gp_update_dev_qmax(rc_dev_qmax[di], rc_dev_prev_sent[di], dev_leftover[di], cap_max, gp_qmin, 48);
+                    }
+                    const int eff_qmax =
+                        rc_prefill_warm
+                            ? std::max(rc_dev_qmax[di], 48)
+                            : gp_adapt.eff_qmax(gp_adapt_need, rc_dev_qmax[di], gp_warm_qmax, T, gp_warm_miss);
+                    dev_inflight[di] = dev_leftover[di];
+                    dev_budget_rem[di] = std::max(0, eff_qmax - dev_inflight[di]);
+                    total_budget_rem += dev_budget_rem[di];
                 }
-                const int eff_qmax = rc_prefill_warm
-                                         ? std::max(rc_dev_qmax[0], 48)
-                                         : gp_adapt.eff_qmax(gp_adapt_need, rc_dev_qmax[0], gp_warm_qmax, T, gp_warm_miss);
-                int dev_inflight = dev_leftover[0];
-                const int budget_rem = std::max(0, eff_qmax - dev_inflight);
-                if (!all_cands.empty() && budget_rem > 0) {
+                if (!all_cands.empty() && total_budget_rem > 0) {
                     rc_sort_candidates(all_cands);
-                    // Pre-filter eligible dispatches and count per-class victim demand so each class scans dyn once.
+                    // Pre-filter eligible dispatches per device and count per-class victim demand so each class scans dyn once.
                     std::vector<RcDispatchCand> chosen;
-                    chosen.reserve((size_t) budget_rem);
+                    chosen.reserve((size_t) total_budget_rem);
+                    std::vector<int> dev_planned(devs.size(), 0);
                     std::vector<int> layer_planned(L.size(), 0);
                     std::vector<int> cls_need(gp_classes.size(), 0);
                     std::vector<bool> cls_allow_ev(gp_classes.size(), false);
                     for (const RcDispatchCand& cd : all_cands) {
-                        if ((int) chosen.size() >= budget_rem) break;
+                        if ((int) chosen.size() >= total_budget_rem) break;
                         const Layer& l = L[(size_t) cd.layer];
+                        const size_t di = (size_t) l.dev;
+                        if (dev_planned[di] >= dev_budget_rem[di]) continue;
                         if (layer_planned[(size_t) l.il] >= gp_lfills) continue;
                         if (l.slot[(size_t) cd.expert] >= 0) continue;
                         const GlobalPoolClass& gp = gp_classes[(size_t) l.gp_cls];
                         if (gp.dyn.is_filling(l.il, cd.expert)) continue;
                         chosen.push_back(cd);
+                        ++dev_planned[di];
                         ++layer_planned[(size_t) l.il];
                         ++cls_need[(size_t) l.gp_cls];
                         if (cd.evict_ok) cls_allow_ev[(size_t) l.gp_cls] = true;
@@ -20255,11 +20490,12 @@ struct Model::Impl {
                             }
                         }
                         jobs.push_back({l.il, v, cd.expert, now, cur_win, true, c});
-                        ++dev_inflight;
+                        ++dev_inflight[(size_t) l.dev];
                         ++rc_fills_started;
                     }
                 }
-                rc_dev_prev_sent[0] = dev_inflight;
+                for (size_t di = 0; di < devs.size(); ++di)
+                    if (dev_layer_cap[di] > 0) rc_dev_prev_sent[di] = dev_inflight[di];
             }
             rc_prefill_warm = false;
             return;
@@ -20739,16 +20975,22 @@ struct Model::Impl {
                 GlobalPoolClass& gp = gp_classes[(size_t) sw.gp_cls];
                 Layer& lin = L[(size_t) sw.layer];
                 Layer& lout = L[(size_t) sw.out_layer];
+                const bool is_mx = lin.lay.fmt == gg::kFmtMXFP4;
                 if (!sw.ready) {
                     gp.st.complete_swap(false, sw.layer, sw.in, sw.out_layer, sw.out, sw.spare_vram_slot, -1);
-                    gp.st_free_host.push_back(sw.spare_host_ptr);
+                    if (is_mx) {
+                        if (sw.ram >= 0) gp.st_free_ram.push_back(sw.ram);
+                    } else {
+                        gp.st_free_host.push_back(sw.spare_host_ptr);
+                    }
                     --sw_inflight;
                     std::fprintf(stderr, "ds4 gp cache: L%d:e%d -> L%d:e%d: failed move discarded; active experts unchanged\n",
                                  lin.il, sw.in, lout.il, sw.out);
                     continue;
                 }
                 const int old_slot = lout.slot[(size_t) sw.out];
-                uint8_t* old_host = lin.hh[(size_t) sw.in][0];
+                const int old_ram = is_mx && !lin.ram.empty() ? lin.ram[(size_t) sw.in] : -1;
+                uint8_t* old_host = is_mx ? nullptr : lin.hh[(size_t) sw.in][0];
                 // If sw.in was concurrently landed in the dynamic pool, clear its dynamic pool mapping first
                 if (lin.slot[(size_t) sw.in] >= kGpDynBase) {
                     const int gs = lin.slot[(size_t) sw.in] - kGpDynBase;
@@ -20763,14 +21005,23 @@ struct Model::Impl {
                 gp.st.complete_swap(true, sw.layer, sw.in, sw.out_layer, sw.out, sw.spare_vram_slot, old_slot);
                 lin.slot[(size_t) sw.in] = sw.spare_vram_slot;
                 set_vm(lin, sw.in, sw.spare_vram_slot);
-                lin.hh[(size_t) sw.in] = {nullptr, nullptr, nullptr, nullptr};
-                lin.host[(size_t) sw.in] = nullptr;
                 ++lin.n_vram;
                 lout.slot[(size_t) sw.out] = -1;
-                lout.hh[(size_t) sw.out] = {sw.spare_host_ptr, nullptr, nullptr, nullptr};
-                lout.host[(size_t) sw.out] = sw.spare_host_ptr;
+                lout.vm[(size_t) sw.out] = {};
                 --lout.n_vram;
-                gp.st_free_host.push_back(old_host);
+                if (is_mx) {
+                    lin.ram[(size_t) sw.in] = -1;
+                    lin.host[(size_t) sw.in] = nullptr;
+                    lout.ram[(size_t) sw.out] = sw.ram;
+                    lout.host[(size_t) sw.out] = (uint8_t*) mx_mat(lout, sw.out, 0);
+                    if (old_ram >= 0) gp.st_free_ram.push_back(old_ram);
+                } else {
+                    lin.hh[(size_t) sw.in] = {nullptr, nullptr, nullptr, nullptr};
+                    lin.host[(size_t) sw.in] = nullptr;
+                    lout.hh[(size_t) sw.out] = {sw.spare_host_ptr, nullptr, nullptr, nullptr};
+                    lout.host[(size_t) sw.out] = sw.spare_host_ptr;
+                    gp.st_free_host.push_back(old_host);
+                }
                 std::vector<unsigned long long>& u = tick_upd[(size_t) lin.dev];
                 u.push_back((unsigned long long) (lin.vram_tab + sw.in));
                 u.push_back((unsigned long long) sat(lin, lin, sw.spare_vram_slot, unit(lin)));
@@ -20872,8 +21123,12 @@ struct Model::Impl {
                 hits.swap(l.cpu_hits);
                 const GlobalPoolClass& gp = gp_classes[(size_t) l.gp_cls];
                 int best = -1;
+                const bool is_mx = l.lay.fmt == gg::kFmtMXFP4;
                 for (int e : hits) {
-                    if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || l.hh[(size_t) e][0] == nullptr) continue;
+                    if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0) continue;
+                    const bool has_host = is_mx ? (copy_mode && !l.ram.empty() && l.ram[(size_t) e] >= 0)
+                                                : (l.hh[(size_t) e][0] != nullptr);
+                    if (!has_host) continue;
                     if (gp.dyn.is_filling(l.il, e) || gp.st.is_active_in(l.il, e) || helper_owned(l, e)) continue;
                     if (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]) best = e;
                 }
@@ -20897,7 +21152,8 @@ struct Model::Impl {
                 Layer& lin = L[(size_t) cd.layer];
                 const int c = lin.gp_cls;
                 GlobalPoolClass& gp = gp_classes[(size_t) c];
-                if (gp.st.free_vram.empty() || gp.st_free_host.empty()) continue;
+                const bool is_mx = lin.lay.fmt == gg::kFmtMXFP4;
+                if (gp.st.free_vram.empty() || (is_mx ? gp.st_free_ram.empty() : gp.st_free_host.empty())) continue;
                 int out_il = -1, out_e = -1, vslot = -1;
                 float out_h = 0.0f;
                 if (!gp_swap_cross) {
@@ -20933,8 +21189,6 @@ struct Model::Impl {
                 if (cd.heat > out_h * c_margin + c_bonus) {
                     const int sp_vram = gp.st.reserve_swap(cd.layer, cd.expert, out_il, out_e);
                     if (sp_vram < 0) continue;
-                    uint8_t* sp_host = gp.st_free_host.back();
-                    gp.st_free_host.pop_back();
                     ++sw_inflight;
                     Swap sw;
                     sw.layer = cd.layer;
@@ -20943,7 +21197,13 @@ struct Model::Impl {
                     sw.out_layer = out_il;
                     sw.gp_cls = c;
                     sw.spare_vram_slot = sp_vram;
-                    sw.spare_host_ptr = sp_host;
+                    if (is_mx) {
+                        sw.ram = gp.st_free_ram.back();
+                        gp.st_free_ram.pop_back();
+                    } else {
+                        sw.spare_host_ptr = gp.st_free_host.back();
+                        gp.st_free_host.pop_back();
+                    }
                     sw.win = win_now.load(std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lk(sw_mu);
                     sw_queue.push_back(sw);
@@ -21125,11 +21385,18 @@ struct Model::Impl {
         const double t0 = now_ms();
         const int64_t s0 = st.swaps;
         int rounds = 0;
+        struct Unflush {
+            std::atomic<bool>& f;
+            ~Unflush() { f.store(false, std::memory_order_release); }
+        } unflush_{copy_flush};
+        copy_flush.store(true, std::memory_order_release);
         while (now_ms() - t0 < settle_ms()) {
             tick_begin();
             cache_switch();
             for (Layer& l : L) {   // (every hot CPU-lane expert a hit: cache_queue takes the hottest a layer)
-                if (l.mtp || l.spare_vram < 0 || l.swap_pending || l.heat.size() < (size_t) l.n_exp) continue;
+                if (l.mtp || (l.spare_vram < 0 && !(l.gp_cls >= 0 && gp_swap_on)) || l.swap_pending ||
+                    l.heat.size() < (size_t) l.n_exp)
+                    continue;
                 l.cpu_hits.clear();
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] < 0 && l.heat[(size_t) e] >= 2.0f) l.cpu_hits.push_back(e);
@@ -33374,20 +33641,24 @@ struct Model::Impl {
         static const bool check = std::getenv("DS4_CHECK_LEND") != nullptr;
         x3_check.clear();
         if (!check) return;
-        if (gp_active && gp_lend_cls >= 0 && (size_t) gp_lend_cls < gp_classes.size() &&
-            (only_dev < 0 || only_dev == 0)) {
-            const GlobalPoolClass& gp = gp_classes[(size_t) gp_lend_cls];
-            const int pv = gp.dyn.compute_lend_pv_n(gp_b0, gp.stride);
-            for (int s = pv; s < gp.dyn.n; ++s) {
-                const int il = gp.dyn.exp_layer[(size_t) s];
-                const int e = gp.dyn.exp_id[(size_t) s];
-                if (il < 0 || e < 0) continue;
-                const Layer& l = L[(size_t) il];
-                const int sl = kGpDynBase + s;
-                LentCheck k{il, e, sl, 0, std::vector<uint8_t>(unit(l))};
-                cudaSetDevice(devs[(size_t) l.dev].id);
-                cudaMemcpy(k.bytes.data(), sat(l, l, sl, unit(l)), k.bytes.size(), cudaMemcpyDeviceToHost);
-                x3_check.push_back(std::move(k));
+        if (gp_active) {
+            for (size_t di = 0; di < gp_lend_cls.size(); ++di) {
+                if (only_dev >= 0 && (int) di != only_dev) continue;
+                const int lc = gp_lend_cls[di];
+                if (lc < 0 || (size_t) lc >= gp_classes.size()) continue;
+                const GlobalPoolClass& gp = gp_classes[(size_t) lc];
+                const int pv = gp.dyn.compute_lend_pv_n(gp_b0, gp.stride);
+                for (int s = pv; s < gp.dyn.n; ++s) {
+                    const int il = gp.dyn.exp_layer[(size_t) s];
+                    const int e = gp.dyn.exp_id[(size_t) s];
+                    if (il < 0 || e < 0) continue;
+                    const Layer& l = L[(size_t) il];
+                    const int sl = kGpDynBase + s;
+                    LentCheck k{il, e, sl, 0, std::vector<uint8_t>(unit(l))};
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    cudaMemcpy(k.bytes.data(), sat(l, l, sl, unit(l)), k.bytes.size(), cudaMemcpyDeviceToHost);
+                    x3_check.push_back(std::move(k));
+                }
             }
             return;
         }
@@ -33511,8 +33782,9 @@ struct Model::Impl {
                 lent = true;
                 continue;
             }
-            if (gp_active && di == 0 && gp_lend_cls >= 0 && (size_t) gp_lend_cls < gp_classes.size()) {
-                GlobalPoolClass& gp = gp_classes[(size_t) gp_lend_cls];
+            if (gp_active && di < gp_lend_cls.size() && gp_lend_cls[di] >= 0 &&
+                (size_t) gp_lend_cls[di] < gp_classes.size()) {
+                GlobalPoolClass& gp = gp_classes[(size_t) gp_lend_cls[di]];
                 gp.dyn.pv_n = gp.dyn.compute_lend_pv_n(b0, gp.stride);
                 lent = true;
                 continue;
@@ -33692,10 +33964,13 @@ struct Model::Impl {
             int layer, e;
         };
         std::vector<Job> jobs;
-        if (gp_active && gp_lend_cls >= 0 && (size_t) gp_lend_cls < gp_classes.size()) {
-            GlobalPoolClass& gp = gp_classes[(size_t) gp_lend_cls];
-            for (const auto& le : gp.dyn.collect_lent_occupied()) jobs.push_back({le.layer, le.expert});
-            gp.dyn.pv_n = gp.dyn.n;
+        if (gp_active) {
+            for (int lc : gp_lend_cls) {
+                if (lc < 0 || (size_t) lc >= gp_classes.size()) continue;
+                GlobalPoolClass& gp = gp_classes[(size_t) lc];
+                for (const auto& le : gp.dyn.collect_lent_occupied()) jobs.push_back({le.layer, le.expert});
+                gp.dyn.pv_n = gp.dyn.n;
+            }
         }
         for (Layer& l : L) {
             if (l.gp_cls >= 0) {
@@ -34584,10 +34859,27 @@ struct Model::Impl {
         } lent_{this};
         if (cont) {   // (between the parts nothing moved into its slots: the cache stood still)
             lend_unhold();
+            struct Unflush {
+                std::atomic<bool>& f;
+                ~Unflush() { f.store(false, std::memory_order_release); }
+            } unflush_{copy_flush};
+            copy_flush.store(true, std::memory_order_release);
             cache_drain();
-            if (ln_one || ln_land || gp_active) rc_drain();
-        } else if (!borrow_begin(per, err))
-            return false;
+            if (ln_one || ln_land || gp_active) rc_drain(true);
+        } else {
+            if (!borrow_begin(per, err)) return false;
+            if (gp_active && !lent) {
+                // Dedicated-buffer global-pool prefill (borrow == false, e.g. 2-GPU MXFP4): flush any idle-gated
+                // background swaps/fills before plan_streams() snapshots static+dynamic VRAM pointers.
+                struct Unflush {
+                    std::atomic<bool>& f;
+                    ~Unflush() { f.store(false, std::memory_order_release); }
+                } unflush_{copy_flush};
+                copy_flush.store(true, std::memory_order_release);
+                cache_drain();
+                rc_drain(true);
+            }
+        }
         const double trc_lent = now_ms();
         if (!plan_streams(err)) return false;
         {
@@ -39635,8 +39927,9 @@ struct Model::Impl {
                     slots += l.n_slots + l.n_el_live;
                 }
             const int di = (int) (&d - devs.data());
-            if (gp_active && di == 0)
-                for (const GlobalPoolClass& gp : gp_classes) slots += gp.dyn.n + gp.sp_n;
+            if (gp_active)
+                for (const GlobalPoolClass& gp : gp_classes)
+                    if (gp.dev == di) slots += gp.dyn.n + gp.sp_n;
             if (g.n_mtp > 0) {
                 const DraftVramInput dvi = draft_vram_input(di);
                 mtp_dense += mtp_preload_head_bytes(dvi);

@@ -1400,6 +1400,7 @@ static_assert((BM / TM) * (BN / TN) == kThreads, "one output tile a thread");
 struct SetK {
     const uint8_t* wbase;
     size_t stride;
+    const unsigned long long* eptr;   // optional per-expert device pointers (overrides wbase + e * stride)
     size_t tr[3];
     const int* bounds;
     int row0;
@@ -1449,7 +1450,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_kernel(const SetK a) {
                                                     // reads then; skip_le: the light kernels' experts)
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t rb = mx_row_bytes(K);
     const int tid = (int) threadIdx.x;
@@ -1538,7 +1539,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
     if (r0 >= hi || hi - lo <= a.skip_le || (a.skip_ge > 0 && hi - lo >= a.skip_ge)) return;   // (uniform; skip_le: the light kernels' experts)
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t rb = mx_row_bytes(K);
     const int tid = (int) threadIdx.x, warp = tid >> 5;
@@ -1662,7 +1663,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_wmma_kernel(const SetK a) {
     if (r0 >= hi_r || hi_r - lo <= a.skip_le || (a.skip_ge > 0 && hi_r - lo >= a.skip_ge)) return;   // (uniform; skip_le: the light kernels' experts)
     const int nr = min(BM, hi_r - r0);
     const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t rb = mx_row_bytes(K);
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
@@ -1897,7 +1898,7 @@ __global__ void __launch_bounds__(kThreads) mxp2_set_kernel(const SetK a) {
     if (r0 >= hi || hi - lo <= a.skip_le) return;
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const MxP2BlobHdr& hdr = *(const MxP2BlobHdr*) blob;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t nib_rb = (size_t) (K / kMxBlock) * 16u;
@@ -1980,7 +1981,7 @@ __global__ void __launch_bounds__(kThreads) mxp2_set_tc_kernel(const SetK a) {
     if (r0 >= hi || hi - lo <= a.skip_le) return;
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const MxP2BlobHdr& hdr = *(const MxP2BlobHdr*) blob;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t nib_rb = (size_t) (K / kMxBlock) * 16u;
@@ -2980,6 +2981,7 @@ iq::SetArgs iq_set(const x3::SetArgs& sa) {   // a set as ds4_iq's arguments (th
     iq::SetArgs q;
     q.wbase = sa.wbase;
     q.stride = sa.stride;
+    q.eptr = sa.eptr;
     for (int r = 0; r < 3; ++r) q.tr[r] = sa.lay.trellis[r];
     q.bounds = sa.bounds;
     q.row0 = sa.row0;
@@ -3002,6 +3004,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         k.skip_le = 0;
         k.wbase = sa.wbase;
         k.stride = sa.stride;
+        k.eptr = sa.eptr;
         k.bounds = sa.bounds;
         k.row0 = sa.row0;
         k.n_embd = sa.n_embd;
@@ -3061,6 +3064,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     k.skip_ge = sa.skip_ge;
     k.wbase = sa.wbase;
     k.stride = sa.stride;
+    k.eptr = sa.eptr;
     for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
     k.bounds = sa.bounds;
     k.row0 = sa.row0;
@@ -3093,6 +3097,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         k.skip_le = 0;
         k.wbase = sa.wbase;
         k.stride = sa.stride;
+        k.eptr = sa.eptr;
         k.bounds = sa.bounds;
         k.row0 = sa.row0;
         k.n_embd = sa.n_embd;
@@ -3146,6 +3151,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     k.skip_ge = sa.skip_ge;
     k.wbase = sa.wbase;
     k.stride = sa.stride;
+    k.eptr = sa.eptr;
     for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
     k.bounds = sa.bounds;
     k.row0 = sa.row0;

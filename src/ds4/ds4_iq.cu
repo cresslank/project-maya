@@ -1411,7 +1411,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     load_tab<T>(tab);
     const int nr = min(RM, hi - r0);
     const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t rb = row_bytes_t<T>(K);
     const int tid = (int) threadIdx.x;
@@ -1552,7 +1552,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     const int nr = min(BR, hi - r0);
     const int nrm = (nr + BM - 1) / BM;   // (the row groups that hold rows: uniform, the others skipped)
     const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t rb = row_bytes_t<T>(K);
     const int tid = (int) threadIdx.x, warp = tid >> 5;
@@ -2576,7 +2576,7 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
         }
         const int row = bx * kWarps + (threadIdx.x >> 5);
         if (row >= N) continue;   // (a warp's)
-        const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+        const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
         const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) row * rb;
         const uint8_t* w1 = blob + a.tr[1] + (size_t) row * rb;
         const size_t q0 = (size_t) e * kLightRows;
@@ -3115,7 +3115,7 @@ inline void launch_set_xmx(const SetArgs& a, cudaStream_t s) {
         load_tab<T>(tab);
         const int nr = min(BM_X, hi - r0);
         const int c0 = by * BN_X;
-        const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+        const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
         const int K = GATE_UP ? a.n_embd : a.n_ff;
         const size_t rb = row_bytes_t<T>(K);
         if (tid < BM_X) src[tid] = tid < nr ? (GATE_UP ? a.idx[r0 + tid] : r0 + tid) : -1;
@@ -4306,6 +4306,7 @@ __global__ void mmq_epilogue(const float* __restrict__ g, uint16_t* __restrict__
 }
 
 bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
+    if (a.eptr != nullptr) return false;
     const int total = mmq_rows;
     if (total <= 0 || total > kMmqCap) return false;
     int device = 0;
@@ -4359,6 +4360,7 @@ bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
 }
 
 bool mmq_down(const SetArgs& a, cudaStream_t s) {
+    if (a.eptr != nullptr) return false;
     const int total = mmq_rows;
     if (total <= 0 || total > kMmqCap) return false;
     int device = 0;
@@ -4455,7 +4457,8 @@ bool fused_on() {
 }
 // (the same decision for the set's two passes: none of what it reads differs between them)
 bool fused_wanted(const SetArgs& a) {
-    if (!fused_on() || fused_scratch == nullptr || a.n_exp <= 0 || a.n_exp > 512 || !mmq_host_bounds || mmq_rows <= 0)
+    if (a.eptr != nullptr || !fused_on() || fused_scratch == nullptr || a.n_exp <= 0 || a.n_exp > 512 ||
+        !mmq_host_bounds || mmq_rows <= 0)
         return false;
     if (mmq_host_bounds[0] != a.row0 || mmq_host_bounds[a.n_exp] - a.row0 != mmq_rows) return false;
     if (a.n_embd != 5120 || a.n_ff != 2304 || a.act != kActSwiglu || (a.tu != 0 && a.tu != a.tg) || a.skip_ge > 0)
@@ -4502,7 +4505,7 @@ void* fused_tiles(int rows, int n_exp) {
     return t.first;
 }
 bool fused_gate_up(const SetArgs& a, cudaStream_t s) {
-    if (a.xf == nullptr || a.idx == nullptr || a.h == nullptr) return false;
+    if (a.eptr != nullptr || a.xf == nullptr || a.idx == nullptr || a.h == nullptr) return false;
     void* tiles = fused_tiles(mmq_rows, a.n_exp);
     if (tiles == nullptr) return false;
     maya::prefill::rdna4::quantize_rows(a.xf, a.ldx, a.idx, mmq_rows, a.n_embd, fused_scratch, s);
@@ -4511,7 +4514,7 @@ bool fused_gate_up(const SetArgs& a, cudaStream_t s) {
     return true;
 }
 bool fused_down(const SetArgs& a, cudaStream_t s) {
-    if (a.xh == nullptr || a.y == nullptr || a.ldo != a.n_embd) return false;
+    if (a.eptr != nullptr || a.xh == nullptr || a.y == nullptr || a.ldo != a.n_embd) return false;
     void* tiles = fused_tiles(mmq_rows, a.n_exp);
     if (tiles == nullptr) return false;
     maya::prefill::rdna4::experts_down(a.wbase, a.stride, fused_geo(a, (size_t) a.ldx * 2), a.n_exp, a.bounds,

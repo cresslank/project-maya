@@ -90,6 +90,7 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s);
 struct SetArgs {
     const uint8_t* wbase = nullptr;
     size_t stride = 0;
+    const unsigned long long* eptr = nullptr;   // optional per-expert device pointers (overrides wbase + e * stride)
     size_t tr[3] = {0, 0, 0};
     const int* bounds = nullptr;
     int row0 = 0, max_rows = 0, n_exp = 0;
