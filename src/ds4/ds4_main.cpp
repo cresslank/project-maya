@@ -26,6 +26,7 @@
 // leaves this one past one of them goes back to it (ds4_marks.hpp).  `logprobs=<k>` (0 .. 20) asks for an
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
+#include "ds4_bgen.hpp"
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
@@ -171,9 +172,10 @@ maya::ds4::KernelTypes kernel_types() {
 // stdin lines on a thread, so a request can see STOP while it decodes.  read(2), not std::cin - glibc's exit()
 // flushes stdio and waits on stdin's lock, which getline holds while it waits for input (the GLM serve's pattern)
 struct Lines {
+    using Cmd = maya::ds4::bgen::Cmd;
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::string> q;
+    std::deque<Cmd> q;
     bool eof = false;
     std::atomic<bool> stop{false};
     // --parallel: `STOP <rid>` ends that request alone (stop_rids), a bare STOP, QUIT or the input's end all of them
@@ -190,44 +192,32 @@ struct Lines {
     }
     void start() {
         std::thread([this] {
-            std::string l, buf;
+            std::string buf;
             char chunk[4096];
-            auto getline_fd = [&](std::string& out) -> bool {
+            auto read_fd = [&](char* dst, size_t cap) -> long long {
                 for (;;) {
-                    const size_t nlpos = buf.find('\n');
-                    if (nlpos != std::string::npos) {
-                        out.assign(buf, 0, nlpos);
-                        buf.erase(0, nlpos + 1);
-                        return true;
-                    }
 #if defined(_WIN32)
-                    const int n = _read(0, chunk, (unsigned) sizeof chunk);
+                    return (long long) _read(0, dst, (unsigned) cap);
 #else
-                    const ssize_t n = ::read(0, chunk, sizeof chunk);
+                    const ssize_t n = ::read(0, dst, cap);
                     if (n < 0 && errno == EINTR) continue;
+                    return (long long) n;
 #endif
-                    if (n <= 0) {
-                        if (buf.empty()) return false;
-                        out.swap(buf);
-                        buf.clear();
-                        return true;
-                    }
-                    buf.append(chunk, (size_t) n);
                 }
             };
-            while (getline_fd(l)) {
+            Cmd cmd;
+            while (maya::ds4::bgen::read_next_cmd(buf, chunk, sizeof chunk, read_fd, cmd)) {
                 maya::platform::idle_poke();   // (the service threads asleep after a long quiet wake for this line)
-                if (!l.empty() && l.back() == '\r') l.pop_back();
                 std::lock_guard<std::mutex> lk(mu);
-                if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
+                if (!cmd.is_bin && (cmd.line == "STOP" || cmd.line.rfind("STOP ", 0) == 0)) {
                     stop.store(true);
-                    if (l == "STOP") stop_all.store(true);
-                    else stop_rids.push_back(std::atoll(l.c_str() + 5));
+                    if (cmd.line == "STOP") stop_all.store(true);
+                    else stop_rids.push_back(std::atoll(cmd.line.c_str() + 5));
                     cv.notify_all();
                     continue;
                 }
-                if (l == "QUIT") stop.store(true), stop_all.store(true);
-                q.push_back(l);
+                if (!cmd.is_bin && cmd.line == "QUIT") stop.store(true), stop_all.store(true);
+                q.push_back(std::move(cmd));
                 cv.notify_all();
             }
             std::lock_guard<std::mutex> lk(mu);
@@ -237,11 +227,11 @@ struct Lines {
             cv.notify_all();
         }).detach();
     }
-    bool next(std::string& l) {
+    bool next(Cmd& cmd) {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return !q.empty() || eof; });
         if (q.empty()) return false;
-        l = q.front();
+        cmd = std::move(q.front());
         q.pop_front();
         return true;
     }
@@ -779,8 +769,15 @@ struct SpanCache {
     }
 };
 
-bool parse_gen(const std::string& line, Req& r, bool geni) {
-    const char* p = line.c_str() + (geni ? 5 : 4);
+bool parse_gen(const std::string& line, Req& r, bool geni, const std::vector<int>* bin_ids = nullptr) {
+    const bool is_bin_cmd = maya::ds4::bgen::is_bgen_any(line);
+    if (is_bin_cmd && bin_ids == nullptr) return false;
+    if (bin_ids != nullptr && !is_bin_cmd) return false;
+    size_t bin_count = 0;
+    if (bin_ids != nullptr) {
+        if (!maya::ds4::bgen::parse_header_count(line, bin_count) || bin_count != bin_ids->size()) return false;
+    }
+    const char* p = line.c_str() + (geni ? (is_bin_cmd ? 6 : 5) : (is_bin_cmd ? 5 : 4));
     char* e = nullptr;
     r.max_new = std::strtoll(p, &e, 10);
     if (e == p) return false;
@@ -788,9 +785,9 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
     std::vector<int> raw_marks;
     std::vector<uint8_t> raw_mprio;
     for (;;) {
-        while (*p == ' ') ++p;
+        while (*p == ' ' || *p == '\t') ++p;
         const char* s = p;
-        while (*p && *p != ' ') ++p;
+        while (*p && *p != ' ' && *p != '\t') ++p;
         if (p == s) break;
         const std::string tok(s, (size_t) (p - s));
         const size_t eq = tok.find('=');
@@ -799,7 +796,13 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
             continue;
         }
         if (eq == std::string::npos) {
-            r.ids = parse_ids(tok);
+            if (bin_ids != nullptr) {
+                while (*p == ' ' || *p == '\t') ++p;
+                if (*p != '\0') return false;
+                r.ids = *bin_ids;
+            } else {
+                r.ids = parse_ids(tok);
+            }
             break;
         }
         const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
@@ -914,6 +917,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     std::printf("INFO logprobs=%d\n", maya::ds4::kTopLogprobs);   // (GEN logprobs=<k>: LP lines, k at most this)
     std::printf("INFO logit_bias=1\n");   // (GEN logit_bias=<id>:<bias>,...: added to the logits of every pick)
+    std::printf("INFO bgen=1\n");         // (binary-framed BGEN/BGENI header + <count>*4 LE uint32 token IDs)
     // (#1026: this start came out short of --reserve-mib - the server starts the engine once more, which keeps it)
     if (m.reserve_short_mib() > 0) std::printf("INFO reserve_short=%d\n", m.reserve_short_mib());
     if (m.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
@@ -925,9 +929,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
     start_watchdog(m);
-    std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
+    std::fprintf(stderr, "maya ds4 serve: GEN/BGEN <max_new> [keys] <ids|count>; GENI/BGENI <max_new> [keys] <pictures> <ids|count>; STOP, QUIT\n");
     Lines in;
     in.start();
+    Lines::Cmd cmd;
     std::string line;
     unsigned long long counter = 0;
     long long log_req = 0;   // (DS4_ROUND_LOG's tags)
@@ -2269,22 +2274,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     while (!multi) {   // one conversation: a request at a time
         end_if_broken();   // (the last request's DONE is out, on every path that ended it)
         g_busy.store(false);   // (waiting for a request: no watchdog)
-        if (!in.next(line) || line == "QUIT") break;
+        if (!in.next(cmd) || (!cmd.is_bin && cmd.line == "QUIT")) break;
+        line = std::move(cmd.line);
         static const bool turn_trace = std::getenv("DS4_TURN_TRACE") != nullptr;   // (one line a request: this clock's times)
         const double tr_got = now_ms();
         double tr_first = 0;
         beat();
         g_busy.store(true);
-        const bool geni = line.rfind("GENI ", 0) == 0;
-        if (!geni && line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
+        const bool geni = maya::ds4::bgen::is_geni_any(line);
+        if (!maya::ds4::bgen::is_gen_any(line)) {
+            std::printf("ERR unsupported command '%s' (GEN, GENI, BGEN, BGENI, STOP and QUIT)\n",
+                        line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
         }
         in.stop.store(false);
         Req r;
-        if (!parse_gen(line, r, geni)) {
-            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+        if (!parse_gen(line, r, geni, cmd.is_bin ? &cmd.bin_ids : nullptr)) {
+            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or BGEN <max_new> [keys] <count> (or GENI/BGENI with <file>)\n");
             std::fflush(stdout);
             continue;
         }
@@ -2523,7 +2530,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
-        std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        std::deque<Lines::Cmd> waiting;   // GEN/BGEN commands no conversation is free for yet
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         // the long prompts waiting whole for a place in that turn (READ_SLOTS below): a burst of them round-robins
         // a piece each, which makes every one's first token wait them all - the oldest READ_SLOTS read instead, one
@@ -2778,13 +2785,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                  a->r.rid, multi_reading(), read_bench.size());
             }
         };
-        // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
-        const auto admit = [&](const std::string& ln) {
-            const bool geni = ln.rfind("GENI ", 0) == 0;
+        // a GEN/BGEN command into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
+        const auto admit = [&](Lines::Cmd c) {
+            const std::string& ln = c.line;
+            const bool geni = maya::ds4::bgen::is_geni_any(ln);
             auto a = std::make_unique<Act>();
             Req& r = a->r;
-            if (!parse_gen(ln, r, geni)) {
-                std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+            if (!parse_gen(ln, r, geni, c.is_bin ? &c.bin_ids : nullptr)) {
+                std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or BGEN <max_new> [keys] <count> (or GENI/BGENI with <file>)\n");
                 std::fflush(stdout);
                 return;
             }
@@ -2816,7 +2824,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (better) best = s, best_u = u;
             }
             if (best < 0) {   // (the server gives each conversation one request: a request over that waits)
-                waiting.push_front(ln);
+                waiting.push_front(std::move(c));
                 return;
             }
             bind(best);
@@ -2870,9 +2878,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         const auto admit_waiting = [&] {
             while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
-                const std::string g = waiting.front();
+                Lines::Cmd g = std::move(waiting.front());
                 waiting.pop_front();
-                admit(g);
+                admit(std::move(g));
                 beat();
             }
         };
@@ -3551,38 +3559,43 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         // a line: a request (admitted when a conversation is free), QUIT (every request stopped, the engine's end once
         // they are), anything else answered at once (STOP <rid> is the reader's)
-        const auto on_line = [&](const std::string& ln) {
+        const auto on_line = [&](Lines::Cmd c) {
+            const std::string& ln = c.line;
             ++lines_taken;
             g_busy.store(true);
             beat();
-            if (ln == "QUIT") {
+            if (!c.is_bin && ln == "QUIT") {
                 quit = true;
                 in.stop_all.store(true);
-            } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0) {
+            } else if (maya::ds4::bgen::is_gen_any(ln)) {
                 // the requests whose STOP came before this line end first: a conversation they held is then idle for
                 // it - often the same conversation sent again after the client gave up on the last one.  Placed
                 // before them, it took another conversation and read its prompt from the shared start (#1057)
                 reap(true);
-                waiting.push_back(ln);
+                waiting.push_back(std::move(c));
                 admit_waiting();
             } else {
-                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n",
+                std::printf("ERR unsupported command '%s' (GEN, GENI, BGEN, BGENI, STOP and QUIT)\n",
                             ln.substr(0, ln.find(' ')).c_str());
                 std::fflush(stdout);
             }
             settle();
         };
         std::thread reader([&] {   // (the reader's lines into the loop; the input's end is a QUIT)
-            std::string l;
+            Lines::Cmd l;
             bool quit_seen = false;
             while (!quit_seen && in.next(l)) {
-                quit_seen = l == "QUIT";
+                quit_seen = !l.is_bin && l.line == "QUIT";
                 lines_posted.fetch_add(1, std::memory_order_release);
-                eng.add([&, l] { on_line(l); }, kLine);
+                auto sp = std::make_shared<Lines::Cmd>(std::move(l));
+                eng.add([&, sp] { on_line(std::move(*sp)); }, kLine);
             }
             if (!quit_seen) {
                 lines_posted.fetch_add(1, std::memory_order_release);
-                eng.add([&] { on_line("QUIT"); }, kLine);
+                Lines::Cmd qcmd;
+                qcmd.line = "QUIT";
+                auto sp = std::make_shared<Lines::Cmd>(std::move(qcmd));
+                eng.add([&, sp] { on_line(std::move(*sp)); }, kLine);
             }
         });
         eng.run();
