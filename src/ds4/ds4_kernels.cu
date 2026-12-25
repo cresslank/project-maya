@@ -541,8 +541,8 @@ __device__ __forceinline__ float hc_mix_value(const float* __restrict__ h, const
         const float4 hv0 = *(const float4*) (x + k);
         const float4 hv1 = *(const float4*) (x + k + kThreads * 4);
 #else
-        const float4 hv0 = __ldg(reinterpret_cast<const float4*>(x + k));
-        const float4 hv1 = __ldg(reinterpret_cast<const float4*>(x + k + kThreads * 4));
+        const float4 hv0 = *reinterpret_cast<const float4*>(x + k);
+        const float4 hv1 = *reinterpret_cast<const float4*>(x + k + kThreads * 4);
 #endif
         acc += hv0.x * wv0.x + hv0.y * wv0.y + hv0.z * wv0.z + hv0.w * wv0.w;
         ss += hv0.x * hv0.x + hv0.y * hv0.y + hv0.z * hv0.z + hv0.w * hv0.w;
@@ -553,7 +553,7 @@ __device__ __forceinline__ float hc_mix_value(const float* __restrict__ h, const
 #if defined(MAYA_USE_HIP)
         const float4 hv = *(const float4*) (x + k);
 #else
-        const float4 hv = __ldg(reinterpret_cast<const float4*>(x + k));
+        const float4 hv = *reinterpret_cast<const float4*>(x + k);
 #endif
         const float4 wv = hc_fn_ld(w, k);
         acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
@@ -764,7 +764,7 @@ hc_mix_split4_batched_kernel(const float* __restrict__ h, const TF* __restrict__
 #if defined(MAYA_USE_HIP)
                 const float4 hv = *(const float4*) (h + (size_t) t * hcdim + k);
 #else
-                const float4 hv = __ldg(reinterpret_cast<const float4*>(h + (size_t) t * hcdim + k));
+                const float4 hv = *reinterpret_cast<const float4*>(h + (size_t) t * hcdim + k);
 #endif
                 acc[t] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
                 ss[t] += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
@@ -1580,7 +1580,6 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
                                                     int n, int k, float route_scale, int* idx, float* w,
                                                     const float* __restrict__ bias_vl, const VlBits vl) {
     pdl_wait();
-    pdl_trigger();
     __shared__ float sc[1024], bs[1024];
     __shared__ float bv[32];
     __shared__ int bi[32];
@@ -1621,6 +1620,7 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
         __syncthreads();
     }
     if (threadIdx.x == 0) {
+        pdl_trigger();
         float s = 0.0f;
         for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
         for (int r = 0; r < k; ++r) {
@@ -2797,7 +2797,16 @@ constexpr int kAttTile = 64;
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the
 // arithmetic the same.  kFin (DS4_FIN_FOLD): the block then applies finish_kernel<false>'s code to its own output
 // vector (fin)
-template <bool kContig, int kPre = 0, bool kFin = false>
+constexpr float kLog2e = 1.4426950408889634f;
+static inline bool attn_exp2_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("DS4_ATTN_EXP2");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+template <bool kContig, int kPre = 0, bool kFin = false, bool kExp2 = false>
 __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __restrict__ q,
                                                                const uint16_t* __restrict__ win,
                                                                const uint16_t* __restrict__ ckv,
@@ -2819,6 +2828,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     } else {
         n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
     }
+    if constexpr (kExp2) scale *= kLog2e;
     const uint16_t* wbase = win + (size_t) w0 * d;
     const int* sl = sel + (size_t) t * sel_stride;
     __shared__ float sc[kAttTile];
@@ -2833,7 +2843,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
 #if defined(MAYA_USE_HIP)
         const float4 qv = qp[qi];
 #else
-        const float4 qv = __ldg(qp + qi);
+        const float4 qv = qp[qi];
 #endif
         qr[qi * 4 + 0] = qv.x;
         qr[qi * 4 + 1] = qv.y;
@@ -2872,8 +2882,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
                         ra[k] = *(const uint4*) (rows[jj] + lane * 16);
                         rb[k] = *(const uint4*) (rows[jj] + lane * 16 + 8);
 #else
-                        ra[k] = __ldg(reinterpret_cast<const uint4*>(rows[jj] + lane * 16));
-                        rb[k] = __ldg(reinterpret_cast<const uint4*>(rows[jj] + lane * 16 + 8));
+                        ra[k] = *reinterpret_cast<const uint4*>(rows[jj] + lane * 16);
+                        rb[k] = *reinterpret_cast<const uint4*>(rows[jj] + lane * 16 + 8);
 #endif
                     }
                 }
@@ -2900,8 +2910,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
                 const uint4 a = *(const uint4*) (rr + lane * 16);
                 const uint4 b = *(const uint4*) (rr + lane * 16 + 8);
 #else
-                const uint4 a = __ldg(reinterpret_cast<const uint4*>(rr + lane * 16));
-                const uint4 b = __ldg(reinterpret_cast<const uint4*>(rr + lane * 16 + 8));
+                const uint4 a = *reinterpret_cast<const uint4*>(rr + lane * 16);
+                const uint4 b = *reinterpret_cast<const uint4*>(rr + lane * 16 + 8);
 #endif
                 const uint16_t* pa = (const uint16_t*) &a;
                 const uint16_t* pb = (const uint16_t*) &b;
@@ -2922,14 +2932,16 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
             const float m_new = fmaxf(m_old, m);
             float s = 0.0f;
             for (int j = lane; j < nt; j += 32) {
-                const float p = expf(sc[j] - m_new);
+                const float dv = sc[j] - m_new;
+                const float p = kExp2 ? exp2f(dv) : expf(dv);
                 sc[j] = p;
                 s += p;
             }
             s = warp_sum(s);
             __syncwarp();
             if (lane == 0) {
-                tile_scale_s = expf(m_old - m_new);
+                const float ds = m_old - m_new;
+                tile_scale_s = kExp2 ? exp2f(ds) : expf(ds);
                 den_s = den_s * tile_scale_s + s;
                 m_run_s = m_new;
             }
@@ -2947,10 +2959,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
             const uint32_t p2 = *(const uint32_t*) (rows[j + 2] + c);
             const uint32_t p3 = *(const uint32_t*) (rows[j + 3] + c);
 #else
-            const uint32_t p0 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 0] + c));
-            const uint32_t p1 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 1] + c));
-            const uint32_t p2 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 2] + c));
-            const uint32_t p3 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 3] + c));
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(rows[j + 0] + c);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(rows[j + 1] + c);
+            const uint32_t p2 = *reinterpret_cast<const uint32_t*>(rows[j + 2] + c);
+            const uint32_t p3 = *reinterpret_cast<const uint32_t*>(rows[j + 3] + c);
 #endif
             const float s0 = sc[j + 0], s1 = sc[j + 1], s2 = sc[j + 2], s3 = sc[j + 3];
             o0 += s0 * bf16f((uint16_t) (p0 & 0xffffu));
@@ -2966,14 +2978,15 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
 #if defined(MAYA_USE_HIP)
             const uint32_t pr = *(const uint32_t*) (rows[j] + c);
 #else
-            const uint32_t pr = __ldg(reinterpret_cast<const uint32_t*>(rows[j] + c));
+            const uint32_t pr = *reinterpret_cast<const uint32_t*>(rows[j] + c);
 #endif
             o0 += sc[j] * bf16f((uint16_t) (pr & 0xffffu));
             o1 += sc[j] * bf16f((uint16_t) (pr >> 16));
         }
         __syncthreads();
     }
-    const float den = den_s + expf(sink[h] - m_run_s);
+    const float sk = kExp2 ? sink[h] * kLog2e : sink[h];
+    const float den = den_s + (kExp2 ? exp2f(sk - m_run_s) : expf(sk - m_run_s));
     const int c = threadIdx.x * 2;
     float* ov = out + ((size_t) t * heads + h) * d;
     ov[c] = o0 / den;
@@ -2989,7 +3002,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
 // Clean-room shared-KV 2-head sparse decode attention (d == 512, kContig == true):
 // Processes 2 consecutive query heads per CTA so every BF16 KV row is loaded ONCE across both QK and PV,
 // halving KV L2/DRAM bandwidth while keeping bit-identical F32 arithmetic per head.
-template <bool kFin = false>
+template <bool kFin = false, bool kExp2 = false>
 __global__ void __launch_bounds__(kThreads)
 sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__ win,
                        const uint16_t* __restrict__ ckv, int sel_stride, AttnRows ar,
@@ -2998,6 +3011,7 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
     pdl_wait();
     pdl_trigger();
     constexpr int d = 512;
+    if constexpr (kExp2) scale *= kLog2e;
     const int h0 = static_cast<int>(blockIdx.x) * 2;
     const int h1 = h0 + 1;
     const int t = static_cast<int>(blockIdx.y);
@@ -3024,7 +3038,7 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
 #if defined(MAYA_USE_HIP)
         const float4 qv0 = qp0[qi], qv1 = qp1[qi];
 #else
-        const float4 qv0 = __ldg(qp0 + qi), qv1 = __ldg(qp1 + qi);
+        const float4 qv0 = qp0[qi], qv1 = qp1[qi];
 #endif
         qr0[qi * 4 + 0] = qv0.x; qr0[qi * 4 + 1] = qv0.y; qr0[qi * 4 + 2] = qv0.z; qr0[qi * 4 + 3] = qv0.w;
         qr1[qi * 4 + 0] = qv1.x; qr1[qi * 4 + 1] = qv1.y; qr1[qi * 4 + 2] = qv1.z; qr1[qi * 4 + 3] = qv1.w;
@@ -3061,8 +3075,8 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
                     ra[k] = *(const uint4*) (rows[jj] + lane * 16);
                     rb[k] = *(const uint4*) (rows[jj] + lane * 16 + 8);
 #else
-                    ra[k] = __ldg(reinterpret_cast<const uint4*>(rows[jj] + lane * 16));
-                    rb[k] = __ldg(reinterpret_cast<const uint4*>(rows[jj] + lane * 16 + 8));
+                    ra[k] = *reinterpret_cast<const uint4*>(rows[jj] + lane * 16);
+                    rb[k] = *reinterpret_cast<const uint4*>(rows[jj] + lane * 16 + 8);
 #endif
                 }
             }
@@ -3105,14 +3119,16 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
             const float m_new = fmaxf(m_old, m);
             float s = 0.0f;
             for (int j = lane; j < nt; j += 32) {
-                const float p = expf(sc[j] - m_new);
+                const float dv = sc[j] - m_new;
+                const float p = kExp2 ? exp2f(dv) : expf(dv);
                 sc[j] = p;
                 s += p;
             }
             s = warp_sum(s);
             __syncwarp();
             if (lane == 0) {
-                tile_scale_s[wp] = expf(m_old - m_new);
+                const float ds = m_old - m_new;
+                tile_scale_s[wp] = kExp2 ? exp2f(ds) : expf(ds);
                 den_s[wp] = den_s[wp] * tile_scale_s[wp] + s;
                 m_run_s[wp] = m_new;
             }
@@ -3130,10 +3146,10 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
             const uint32_t p2 = *(const uint32_t*) (rows[j + 2] + c);
             const uint32_t p3 = *(const uint32_t*) (rows[j + 3] + c);
 #else
-            const uint32_t p0 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 0] + c));
-            const uint32_t p1 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 1] + c));
-            const uint32_t p2 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 2] + c));
-            const uint32_t p3 = __ldg(reinterpret_cast<const uint32_t*>(rows[j + 3] + c));
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(rows[j + 0] + c);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(rows[j + 1] + c);
+            const uint32_t p2 = *reinterpret_cast<const uint32_t*>(rows[j + 2] + c);
+            const uint32_t p3 = *reinterpret_cast<const uint32_t*>(rows[j + 3] + c);
 #endif
             const float v00 = bf16f((uint16_t) (p0 & 0xffffu)), v01 = bf16f((uint16_t) (p0 >> 16));
             const float v10 = bf16f((uint16_t) (p1 & 0xffffu)), v11 = bf16f((uint16_t) (p1 >> 16));
@@ -3148,7 +3164,7 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
 #if defined(MAYA_USE_HIP)
             const uint32_t pr = *(const uint32_t*) (rows[j] + c);
 #else
-            const uint32_t pr = __ldg(reinterpret_cast<const uint32_t*>(rows[j] + c));
+            const uint32_t pr = *reinterpret_cast<const uint32_t*>(rows[j] + c);
 #endif
             const float v0 = bf16f((uint16_t) (pr & 0xffffu)), v1 = bf16f((uint16_t) (pr >> 16));
             o0a += sc0[j] * v0; o1a += sc0[j] * v1;
@@ -3156,8 +3172,10 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
         }
         __syncthreads();
     }
-    const float den0 = den_s[0] + expf(sink[h0] - m_run_s[0]);
-    const float den1 = den_s[1] + expf(sink[h1] - m_run_s[1]);
+    const float sk0 = kExp2 ? sink[h0] * kLog2e : sink[h0];
+    const float sk1 = kExp2 ? sink[h1] * kLog2e : sink[h1];
+    const float den0 = den_s[0] + (kExp2 ? exp2f(sk0 - m_run_s[0]) : expf(sk0 - m_run_s[0]));
+    const float den1 = den_s[1] + (kExp2 ? exp2f(sk1 - m_run_s[1]) : expf(sk1 - m_run_s[1]));
     const int c = threadIdx.x * 2;
     float* ov0 = out + ((size_t) t * heads + h0) * d;
     float* ov1 = out + ((size_t) t * heads + h1) * d;
@@ -3782,7 +3800,7 @@ __device__ __forceinline__ void split_bf16x2(float2 v, uint32_t& hi, uint32_t& l
     hi = (uint32_t) h0 | ((uint32_t) h1 << 16);
     lo = (uint32_t) f2bf_rn(v.x - bf16f(h0)) | ((uint32_t) f2bf_rn(v.y - bf16f(h1)) << 16);
 }
-template <bool kFinF16 = false>
+template <bool kFinF16 = false, bool kExp2 = false>
 __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* __restrict__ q,
                                                                    const uint16_t* __restrict__ win,
                                                                    const uint8_t* __restrict__ ckv,
@@ -3794,6 +3812,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
     pdl_trigger();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int d = 512, R = 16, dp = d + 8;   // (the tile's row stride: 1040 bytes)
+    if constexpr (kExp2) scale *= kLog2e;
     const int hb = blockIdx.x * R, t = blockIdx.y;
     int n_win, n_sel, w0;
     if (ar.gen) {
@@ -3889,8 +3908,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
         const int t_next = t0 + R;
         if (t_next >= n_win && t_next + R <= total) {
             const uint8_t* rr = ckv + (size_t) sl[t_next - n_win + sr] * crow;
-            pf_cw = __ldg((const uint4*) (rr + part * 16));
-            pf_sc = __ldg((const uint16_t*) (rr + 256 + part * 2));
+            pf_cw = *reinterpret_cast<const uint4*>(rr + part * 16);
+            pf_sc = *reinterpret_cast<const uint16_t*>(rr + 256 + part * 2);
             pf_valid = true;
         }
         __syncthreads();
@@ -3904,13 +3923,13 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
 #pragma unroll
             for (int k = 8; k >= 1; k >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, k));
             const float m_old = m_run[h], m_new = fmaxf(m_old, mx);
-            const float p = r < n ? expf(v - m_new) : 0.0f;
+            const float p = r < n ? (kExp2 ? exp2f(v - m_new) : expf(v - m_new)) : 0.0f;
             float sum = p;
 #pragma unroll
             for (int k = 8; k >= 1; k >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, k);
             pr[e] = p;
             if (r == 0) {   // (the head's 16 lanes read m_run above, in this same instruction stream)
-                const float ts = expf(m_old - m_new);
+                const float ts = kExp2 ? exp2f(m_old - m_new) : expf(m_old - m_new);
                 tsc[h] = ts;
                 den[h] = den[h] * ts + sum;
                 m_run[h] = m_new;
@@ -3938,8 +3957,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
         }
         __syncthreads();
     }
-    const float dn0 = den[g] + expf(sink[hb + g] - m_run[g]);
-    const float dn1 = den[g + 8] + expf(sink[hb + g + 8] - m_run[g + 8]);
+    const float skg = kExp2 ? sink[hb + g] * kLog2e : sink[hb + g];
+    const float skg8 = kExp2 ? sink[hb + g + 8] * kLog2e : sink[hb + g + 8];
+    const float dn0 = den[g] + (kExp2 ? exp2f(skg - m_run[g]) : expf(skg - m_run[g]));
+    const float dn1 = den[g + 8] + (kExp2 ? exp2f(skg8 - m_run[g + 8]) : expf(skg8 - m_run[g + 8]));
     if constexpr (kFinF16) {
         const int r0 = d - fin.rd;
         const int pos = fin.pos + t * fin.pos_step;
@@ -8487,13 +8508,22 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             const bool fuse_fin = fin != nullptr && fin->w == nullptr && fin->pdst == nullptr && fin->q8 == nullptr &&
                                   fin->dst != nullptr && fin->dst_f16 != 0 && fin->quant == 1 && fin->vpp == heads &&
                                   fin->dst_stride == 512 && fin->dst_og == 0 && fin->rd >= 0 && (fin->rd & 1) == 0;
+            const bool exp2_on = attn_exp2_on();
             if (fuse_fin) {
-                pdl_launch(sparse_attn_mma_kernel<true>, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv,
-                           sel, sel_stride, a, sink, heads, scale, out, *fin);
+                if (exp2_on)
+                    pdl_launch(sparse_attn_mma_kernel<true, true>, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv,
+                               sel, sel_stride, a, sink, heads, scale, out, *fin);
+                else
+                    pdl_launch(sparse_attn_mma_kernel<true, false>, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv,
+                               sel, sel_stride, a, sink, heads, scale, out, *fin);
                 if (fin_done != nullptr) *fin_done = true;
             } else {
-                pdl_launch(sparse_attn_mma_kernel<false>, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv,
-                           sel, sel_stride, a, sink, heads, scale, out, Finish());
+                if (exp2_on)
+                    pdl_launch(sparse_attn_mma_kernel<false, true>, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv,
+                               sel, sel_stride, a, sink, heads, scale, out, Finish());
+                else
+                    pdl_launch(sparse_attn_mma_kernel<false, false>, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv,
+                               sel, sel_stride, a, sink, heads, scale, out, Finish());
             }
             return;
         }
@@ -8520,32 +8550,53 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }();
         const bool can_fin = fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 &&
                              d <= kFinMax * kThreads;
+        const bool exp2_on = attn_exp2_on();
         if (mh2_on && T >= 2 && d == 512 && (heads & 1) == 0 && (heads / 2) * T >= 24) {
             if (can_fin) {
-                pdl_launch(sparse_attn_mh2_kernel<true>, dim3(heads / 2, T), kThreads, 0, s, q, win, scr->rows,
-                           scr->cap, a, sink, heads, scale, out, *fin);
+                if (exp2_on)
+                    pdl_launch(sparse_attn_mh2_kernel<true, true>, dim3(heads / 2, T), kThreads, 0, s, q, win, scr->rows,
+                               scr->cap, a, sink, heads, scale, out, *fin);
+                else
+                    pdl_launch(sparse_attn_mh2_kernel<true, false>, dim3(heads / 2, T), kThreads, 0, s, q, win, scr->rows,
+                               scr->cap, a, sink, heads, scale, out, *fin);
                 if (fin_done != nullptr) *fin_done = true;
             } else {
-                pdl_launch(sparse_attn_mh2_kernel<false>, dim3(heads / 2, T), kThreads, 0, s, q, win, scr->rows,
-                           scr->cap, a, sink, heads, scale, out, Finish());
+                if (exp2_on)
+                    pdl_launch(sparse_attn_mh2_kernel<false, true>, dim3(heads / 2, T), kThreads, 0, s, q, win, scr->rows,
+                               scr->cap, a, sink, heads, scale, out, Finish());
+                else
+                    pdl_launch(sparse_attn_mh2_kernel<false, false>, dim3(heads / 2, T), kThreads, 0, s, q, win, scr->rows,
+                               scr->cap, a, sink, heads, scale, out, Finish());
             }
             return;
         }
         if (T == 1) {
             if (can_fin) {
-                pdl_launch(sparse_attn_kernel<true, 8, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
-                           scr->cap, a, sink, heads, d, scale, out, *fin);
+                if (exp2_on)
+                    pdl_launch(sparse_attn_kernel<true, 8, true, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                               scr->cap, a, sink, heads, d, scale, out, *fin);
+                else
+                    pdl_launch(sparse_attn_kernel<true, 8, true, false>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                               scr->cap, a, sink, heads, d, scale, out, *fin);
                 if (fin_done != nullptr) *fin_done = true;
             } else {
-                pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
-                           scr->cap, a, sink, heads, d, scale, out, Finish());
+                if (exp2_on)
+                    pdl_launch(sparse_attn_kernel<true, 8, false, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                               scr->cap, a, sink, heads, d, scale, out, Finish());
+                else
+                    pdl_launch(sparse_attn_kernel<true, 8, false, false>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                               scr->cap, a, sink, heads, d, scale, out, Finish());
             }
         } else
 #endif
         if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
 #if !defined(MAYA_USE_HIP)
-            pdl_launch(sparse_attn_kernel<true, 4, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
-                       scr->cap, a, sink, heads, d, scale, out, *fin);
+            if (attn_exp2_on())
+                pdl_launch(sparse_attn_kernel<true, 4, true, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                           scr->cap, a, sink, heads, d, scale, out, *fin);
+            else
+                pdl_launch(sparse_attn_kernel<true, 4, true, false>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                           scr->cap, a, sink, heads, d, scale, out, *fin);
 #else
             pdl_launch(sparse_attn_kernel<true, 0, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
                        scr->cap, a, sink, heads, d, scale, out, *fin);   // (DS4_FIN_FOLD: the output's finish in it)
@@ -8553,8 +8604,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             if (fin_done != nullptr) *fin_done = true;
         } else
 #if !defined(MAYA_USE_HIP)
-            pdl_launch(sparse_attn_kernel<true, 4>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                       heads, d, scale, out, Finish());
+            if (attn_exp2_on())
+                pdl_launch(sparse_attn_kernel<true, 4, false, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+                           heads, d, scale, out, Finish());
+            else
+                pdl_launch(sparse_attn_kernel<true, 4, false, false>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+                           heads, d, scale, out, Finish());
 #else
             pdl_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                        heads, d, scale, out, Finish());

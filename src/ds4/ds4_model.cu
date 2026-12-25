@@ -26,6 +26,7 @@
 #include "dice_sampler.hpp"
 #endif
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
+#include "ds4_phase_timer.hpp"
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
@@ -3385,6 +3386,7 @@ struct Model::Impl {
     bool prof_failed = false;
     bool prof_window = false;   // (this decode window is being profiled: every T while DS4_PROF is on)
     int prof_T = 1;             // (the profiled window's rows: Stats::prof_rows)
+    PhaseTimer phase_timer;     // (DS4_PHASE_TIMER=1: graph-safe %globaltimer per-phase profiler)
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
     bool prof_chunk = false;
@@ -3597,6 +3599,7 @@ struct Model::Impl {
     }
 
     ~Impl() {
+        phase_timer.release();
 #if !defined(MAYA_USE_HIP)
         if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
         mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
@@ -25096,7 +25099,9 @@ struct Model::Impl {
         dq_min_p = min_p;
         dq_seed = seed;
         dq_counter = counter;
+        if (phase_timer.on) phase_timer.stamp_extra(kExDraft, false, devs[(size_t) d_dev].st);
         const bool ok = draft_(y, out, conf, err, max_n, conf_min, cum_min, min_n);
+        if (phase_timer.on) phase_timer.stamp_extra(kExDraft, true, devs[(size_t) d_dev].st);
         pp_mark(11);
         drafts_dice = false;
         if (!ok) drafts_q = false;
@@ -25937,7 +25942,9 @@ struct Model::Impl {
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
+        if (phase_timer.on) phase_timer.stamp_extra(kExDraft, false, devs[(size_t) d_dev].st);
         const bool ok = draft_multi_(sv, ys, n, out, conf, err, sample);
+        if (phase_timer.on) phase_timer.stamp_extra(kExDraft, true, devs[(size_t) d_dev].st);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -34042,8 +34049,11 @@ struct Model::Impl {
         if (n_logits <= 0) return true;
         pp_mark(12);
         const int t0 = T - n_logits;
+        if (phase_timer.on) phase_timer.stamp_extra(kExLmHead, false, d.st);
         hc_pre_norm(d.h + (size_t) t0 * H * D, d.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, d.st);
-        return head_share(d, d.mi, d.x, n_logits, err);
+        const bool ok = head_share(d, d.mi, d.x, n_logits, err);
+        if (phase_timer.on) phase_timer.stamp_extra(kExLmHead, true, d.st);
+        return ok;
     }
     bool read_hg_argmax(int rows, int* out_ids, std::string& err) {
         const Group& G = groups[(size_t) devs[(size_t) head_dev].grp];
@@ -34250,6 +34260,8 @@ struct Model::Impl {
         prof_window = prof_on || (layout_probe && st.prof_rows < kWin);
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
+        if (PhaseTimer::env_on() && !phase_timer.on) phase_timer.init(devs[(size_t) head_dev].id);
+        phase_timer.begin_step(T);
         const double tl = now_ms();
         if (!tspec.active && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
             for (Dev& e : devs)
@@ -34272,6 +34284,7 @@ struct Model::Impl {
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
+        phase_timer.finish_step(d.st);
         prof_collect(false);
         if (track_state) {
             // Launch async drafter ring seeding on d_dev BEFORE cache_tick() so it overlaps with tick_flush() and sampling.
@@ -36378,6 +36391,8 @@ struct Model::Impl {
                         T <= kWin && d.st2 != nullptr;   // (DS4_HELPER's work is its own GPU's stream and host
                                                           // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
+        const bool pt_layer = phase_timer.on && mi == 0 && !l.mtp;
+        if (pt_layer) phase_timer.stamp_layer(l.il, kPhLayerStart, s);
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -36570,6 +36585,7 @@ struct Model::Impl {
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);
+        if (pt_layer) phase_timer.stamp_layer(l.il, kPhAttnEnd, s);
         // the MoE
         // (the same beside the MoE: f_post / f_comb / f_pre are read from its hc_post on)
         if (hs) {
@@ -36686,12 +36702,14 @@ struct Model::Impl {
                               prior_for(l), d.pub_cnt);
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            if (pt_layer) phase_timer.stamp_layer(l.il, kPhRouteEnd, s);
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
             }
             if (!shared_down(d, l, T, FF, err)) return false;
             prof_mark(d, 2);
+            if (pt_layer) phase_timer.stamp_layer(l.il, kPhSharedEnd, s);
             const x3::ExpertLayout& lay = l.vram_mxp2 ? l.vram_lay : (nm > 1 ? l.hlay : l.lay);
             const bool mx = lay.fmt == gg::kFmtMXFP4 || lay.fmt == gg::kFmtMXFP4P2;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
@@ -36773,6 +36791,7 @@ struct Model::Impl {
                         x3::moe_down(md, d.xg, nullptr, d.moe_out, s);
                     }
                     prof_mark(d, 4);
+                    if (pt_layer) phase_timer.stamp_layer(l.il, kPhGpuMoeEnd, s);
                     wait_seq_add(&resps[slot].seq, sq, resps[slot].part[0], &resps[slot].cpu[0], d.sh_out, d.moe_out,
                                  D, s);
                 } else {
@@ -36783,6 +36802,7 @@ struct Model::Impl {
                         ma.cpu_flag = rhd ? rh_ones : &rh_dresp->cpu[0];
                     }
                     prof_mark(d, 4);
+                    if (pt_layer) phase_timer.stamp_layer(l.il, kPhGpuMoeEnd, s);
                     if (fq_m) {
                         fma.cpu_part = ma.cpu_part;
                         fma.cpu_flag = ma.cpu_flag;
@@ -36925,6 +36945,7 @@ struct Model::Impl {
                         err = mx ? "gguf win_experts failed" : "exl3 win_experts failed";
                         return false;
                     }
+                    if (pt_layer) phase_timer.stamp_layer(l.il, kPhGpuMoeEnd, s);
                 }
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
@@ -36982,6 +37003,7 @@ struct Model::Impl {
             }
             if (!fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
+            if (pt_layer) phase_timer.stamp_layer(l.il, kPhCombineEnd, s);
             return true;
         }
         if (nm > 1) {
@@ -37669,6 +37691,8 @@ struct Model::Impl {
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
         spec_win = spec;
+        if (PhaseTimer::env_on() && !phase_timer.on) phase_timer.init(devs[(size_t) head_dev].id);
+        phase_timer.begin_step(T);
         {
             PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
             ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
@@ -37689,6 +37713,7 @@ struct Model::Impl {
             const cudaError_t se = de == cudaSuccess ? cudaStreamSynchronize(d.st) : de;
             if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
+            phase_timer.finish_step(d.st);
             if (se != cudaSuccess) {
                 (void) cudaGetLastError();
                 err = std::string("the multi step: ") + cudaGetErrorString(se);

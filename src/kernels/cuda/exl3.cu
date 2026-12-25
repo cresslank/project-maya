@@ -29,6 +29,12 @@
 #endif
 #include "maya/kernels/dp4a.hpp"   // sm_60: __dp4a -> the vmad fallback
 
+#if !defined(MAYA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 11070
+#define EXL3_GRID_CONST __grid_constant__
+#else
+#define EXL3_GRID_CONST
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -905,7 +911,8 @@ __device__ __forceinline__ void exl3_pdl_trigger() {}
 // no longer waits for its 8 slices of tile words too; those are needed only by the products after the barrier.
 // The same loads, the same bits
 // (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
-template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok, bool kPdlWait = false>
+template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok, bool kPdlWait = false,
+          bool kPf2 = false>
 __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Input& x,
                            const uint16_t* __restrict__ suh, int nc, BlockSmem<K2, Tokens>& sm) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -970,6 +977,17 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
             }
 #endif
             load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            if constexpr (kPf2) {
+                if (q + 2 < nq) {
+                    const uint32_t* t2 = tile + (size_t) (q + 2) * 8 * sstride;
+                    constexpr int W2 = Words<K2>::W;
+#pragma unroll
+                    for (int s2 = 0; s2 < 4; ++s2)
+                        if (W2 % 32 == 0 || lane < W2) prefetch_l1(t2 + (size_t) s2 * sstride + lane);
+                }
+            }
+#endif
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -1142,7 +1160,7 @@ struct KBatch {
 // (block_gemv).  S > 1: the partial sums go to the scratch and the last block of an output block adds them up in split
 // order (deterministic) and runs the epilogue
 template <int K2, int cb, bool Single = false, bool SepRed = false>
-__global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
+__global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const EXL3_GRID_CONST KBatch b) {
     __shared__ __align__(16) BlockSmem<K2, Single ? 1 : kTok> sm;
     __shared__ int last;
     int ji = 0;
@@ -1186,12 +1204,23 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
         exl3_pdl_trigger();
         return;
     }
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(&J.cnt[g]) : "memory");
+        last = (old == (unsigned) (J.S - 1));
+    }
+    __syncthreads();
+    if (!last) return;
+#else
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) last = atomicAdd(&J.cnt[g], 1u) == (unsigned) (J.S - 1);
     __syncthreads();
     if (!last) return;
     __threadfence();
+#endif
     {
         const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
         for (int c = half; c < nc; c += 2) {
@@ -1776,8 +1805,8 @@ struct KWin {
 
 // grid (n_ff / 128, groups at most, 2): group blockIdx.y's gate (z 0, into h) or up (z 1, into u) for 128 h values of
 // each of its entries, kTok entries a pass; the pair's second block to finish turns them into the clamped swiglu
-template <int K2, int cb, int Tok = kTok>
-__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
+template <int K2, int cb, int Tok = kTok, bool kPf2 = false>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const EXL3_GRID_CONST KWin a) {
     exl3_pdl_wait();
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     __shared__ int last;
@@ -1804,7 +1833,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, false, kPf2>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
                                              (const uint16_t*) (blob + a.suh[r]), nc, sm);
         if (warp < nc)
 #endif
@@ -1824,7 +1853,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
 #if !defined(MAYA_USE_HIP)
 // Matching split-K win_gu + fused reduce+block_out+swiglu (bit-for-bit identical to moe_gate_up_sk_kernel).
 template <int K2, int cb, int Tok = kTok>
-__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_sk_kernel(const KWin a) {
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_sk_kernel(const EXL3_GRID_CONST KWin a) {
     exl3_pdl_wait();
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     const int grp = blockIdx.z, g = blockIdx.x, r = (int) blockIdx.y / a.gS, sp = (int) blockIdx.y % a.gS;
@@ -1849,7 +1878,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_sk_kernel(const KWin a) {
         __syncthreads();
     }
 }
-__global__ void __launch_bounds__(kCols) win_gu_red_swiglu_kernel(const KWin a) {
+__global__ void __launch_bounds__(kCols) win_gu_red_swiglu_kernel(const EXL3_GRID_CONST KWin a) {
     exl3_pdl_wait();
     __shared__ float red[2][kCols];
     __shared__ float out[2][kCols];
@@ -1872,8 +1901,8 @@ __global__ void __launch_bounds__(kCols) win_gu_red_swiglu_kernel(const KWin a) 
 #endif
 
 // grid (n_embd / 128, groups at most): group blockIdx.y's down rows for 128 outputs of each entry into its part rows
-template <int K2, int cb, int Tok = kTok>
-__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
+template <int K2, int cb, int Tok = kTok, bool kPf2 = false>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const EXL3_GRID_CONST KWin a) {
 #if !defined(MAYA_USE_HIP) && !defined(EXL3_SEP_DEV)
     constexpr bool kDownPdl2 = true;
 #else
@@ -1904,11 +1933,11 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
 #else
         if constexpr (kDownPdl2) {
             if (mm == m0) {
-                EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, true>((const uint32_t*) (blob + a.tr[2]),
+                EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, true, kPf2>((const uint32_t*) (blob + a.tr[2]),
                                                                          a.n_embd / 16, g * 8, 0, a.n_ff, x,
                                                                          (const uint16_t*) (blob + a.suh[2]), nc, sm);
             } else {
-                EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, false>((const uint32_t*) (blob + a.tr[2]),
+                EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, false, kPf2>((const uint32_t*) (blob + a.tr[2]),
                                                                           a.n_embd / 16, g * 8, 0, a.n_ff, x,
                                                                           (const uint16_t*) (blob + a.suh[2]), nc, sm);
             }
@@ -1926,7 +1955,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
 }
 
 // grid (n_embd / 128, T): each token's outputs, moe_down_kernel's combine (an entry off the device adds 0)
-__global__ void __launch_bounds__(kCols) win_combine_kernel(const KWin a) {
+__global__ void __launch_bounds__(kCols) win_combine_kernel(const EXL3_GRID_CONST KWin a) {
     exl3_pdl_wait();
     exl3_pdl_trigger();
     const int t = blockIdx.y, r = blockIdx.x * kCols + threadIdx.x;
@@ -2885,7 +2914,7 @@ struct GArgs {
 
 // one matrix: y = beta y + H(H(x * suh) W') * svh.  grid (row blocks, n / 128, experts)
 template <int K2, int cb, int BM_T = BM, bool kPreRot = false, bool kSwizzle = false>
-__global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const GArgs a) {
+__global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const EXL3_GRID_CONST GArgs a) {
     constexpr int MT_T = BM_T / 16;
     constexpr int W = 4 * K2;
     constexpr bool kShfl = (K2 <= 8);
@@ -2940,6 +2969,7 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const GArgs a) {
                 decode_shfl_word<K2, cb>(w_cur, lane, b);
 #pragma unroll
                 for (int mt = 0; mt < MT_T; ++mt) {
+                    if (mt * 16 >= nrows) break;
                     uint32_t af[4];
                     a_frags(A, mt, s, lane, af);
                     mma16816(acc[mt][0], af, b[0], b[1]);
@@ -2954,6 +2984,7 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const GArgs a) {
                 tile_frags<K2, cb>(stage[warp], lane, b);
 #pragma unroll
                 for (int mt = 0; mt < MT_T; ++mt) {
+                    if (mt * 16 >= nrows) break;
                     uint32_t af[4];
                     a_frags(A, mt, s, lane, af);
                     mma16816(acc[mt][0], af, b[0], b[1]);
@@ -2995,7 +3026,7 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const GArgs a) {
 // gate and up (matrices 0 and 1) over the same rows, the clamped swiglu, FP16 h.  grid (row blocks, n / 128, experts)
 // or swizzled (n / 128, row blocks, experts) when kSwizzle == true (keeps c.x hot in L2 across g = 0..3).
 template <int K2, int cb, int BM_T = BM, bool kSwizzle = false>
-__global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(const GArgs a) {
+__global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(const EXL3_GRID_CONST GArgs a) {
     constexpr int MT_T = BM_T / 16;
     constexpr int R_PER_W = BM_T / kWarps;
     constexpr int W = 4 * K2;
@@ -3095,6 +3126,7 @@ __global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(c
                 decode_shfl_word<K2, cb>(w0_cur, lane, b0);
 #pragma unroll
                 for (int mt = 0; mt < MT_T; ++mt) {
+                    if (mt * 16 >= nrows) break;
                     uint32_t af[4];
                     a_frags(A[0], mt, s, lane, af);
                     mma16816(acc[0][mt][0], af, b0[0], b0[1]);
@@ -3104,6 +3136,7 @@ __global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(c
                 decode_shfl_word<K2, cb>(w1_cur, lane, b1);
 #pragma unroll
                 for (int mt = 0; mt < MT_T; ++mt) {
+                    if (mt * 16 >= nrows) break;
                     uint32_t af[4];
                     a_frags(A[1], mt, s, lane, af);
                     mma16816(acc[1][mt][0], af, b1[0], b1[1]);
@@ -3122,6 +3155,7 @@ __global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(c
                     tile_frags<K2, cb>(stage[warp], lane, b);
 #pragma unroll
                     for (int mt = 0; mt < MT_T; ++mt) {
+                        if (mt * 16 >= nrows) break;
                         uint32_t af[4];
                         a_frags(A[m], mt, s, lane, af);
                         mma16816(acc[m][mt][0], af, b[0], b[1]);
@@ -5161,7 +5195,7 @@ struct SmemKv2 {
 };
 
 template <int K2, int cb, int Tokens, int PF, bool StageSmem, int MinB>
-__global__ void __launch_bounds__(kThreads, MinB) mv_kernel_v2(const KBatch b) {
+__global__ void __launch_bounds__(kThreads, MinB) mv_kernel_v2(const EXL3_GRID_CONST KBatch b) {
     constexpr int K = K2 / 2;
     constexpr int W = 4 * K2;
     constexpr int W1 = W - 32;
@@ -5281,12 +5315,23 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_v2(const KBatch b) {
         for (int act = half; act < nc; act += 2)
             J.part[((size_t) act * J.S + sp) * J.n + g * kCols + col] = sm.out[act * kCols + col];
     }
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(&J.cnt[g]) : "memory");
+        last = (old == (unsigned) (J.S - 1));
+    }
+    __syncthreads();
+    if (!last) return;
+#else
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) last = atomicAdd(&J.cnt[g], 1u) == (unsigned) (J.S - 1);
     __syncthreads();
     if (!last) return;
     __threadfence();
+#endif
     {
         const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
         for (int act = half; act < nc; act += 2) {
@@ -5531,6 +5576,14 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
     (void) T;
     f(std::integral_constant<int, kTok>{});
 }
+inline bool exl3_pf2_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("DS4_EXL3_PF2");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 template <int K2, int cb> struct RunWin {
     static void run(const KWin& a, int groups, cudaStream_t s) {
         win_tok<K2, cb>(a.T, [&](auto tk) {
@@ -5545,7 +5598,13 @@ template <int K2, int cb> struct RunWin {
                 exl3_launch(win_gu_sk_kernel<K2, cb, decltype(tk)::value>, gsk, dim3(kThreads), 0, s, a);
                 exl3_launch(win_gu_red_swiglu_kernel, dim3((unsigned) (a.n_ff / kCols), (unsigned) groups), dim3(kCols), 0, s, a);
             } else {
-                exl3_launch(win_gu_kernel<K2, cb, decltype(tk)::value>, grid, dim3(kThreads), 0, s, a);
+                if constexpr (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) {
+                    if (exl3_pf2_on()) {
+                        exl3_launch(win_gu_kernel<K2, cb, decltype(tk)::value, true>, grid, dim3(kThreads), 0, s, a);
+                        return;
+                    }
+                }
+                exl3_launch(win_gu_kernel<K2, cb, decltype(tk)::value, false>, grid, dim3(kThreads), 0, s, a);
             }
 #else
             win_gu_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
@@ -5560,7 +5619,13 @@ template <int K2, int cb> struct RunWinDown {
         win_tok<K2, cb>(a.T, [&](auto tk) {
             const dim3 grid((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS));
 #if !defined(MAYA_USE_HIP)
-            exl3_launch(win_down_kernel<K2, cb, decltype(tk)::value>, grid, dim3(kThreads), 0, s, a);
+            if constexpr (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) {
+                if (exl3_pf2_on()) {
+                    exl3_launch(win_down_kernel<K2, cb, decltype(tk)::value, true>, grid, dim3(kThreads), 0, s, a);
+                    return;
+                }
+            }
+            exl3_launch(win_down_kernel<K2, cb, decltype(tk)::value, false>, grid, dim3(kThreads), 0, s, a);
 #else
             win_down_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
 #endif

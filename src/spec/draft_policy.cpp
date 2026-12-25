@@ -314,6 +314,15 @@ void DraftPolicy::observe_cost(int rows, double ms, double committed) {
         cn += w;
     }
     last_[(size_t) band_][rows] = rounds_;
+    // Enforce monotone non-decreasing cost curve across row counts in this band anchored at the newly updated rows
+    // so noisy spikes cannot invert the throughput/cost planner or inflate larger windows.
+    auto& bc = cost_[(size_t) band_];
+    const auto& bcn = cost_n_[(size_t) band_];
+    const double cur = bc[rows];
+    for (int r = 1; r < rows; ++r)
+        if (bcn[r] > 0 && bc[r] > cur) bc[r] = cur;
+    for (int r = rows + 1; r <= kMaxT; ++r)
+        if (bcn[r] > 0 && bc[r] < cur) bc[r] = cur;
 }
 
 void DraftPolicy::observe_drafts(const float* conf, int offered, int accepted) {

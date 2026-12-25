@@ -56,6 +56,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -3171,6 +3172,29 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
                 const bool dice_on = m.dice_enabled();
                 const double td_multi = now_ms();
+                // DS4_DRAFT_AR_BYPASS=1 (opt-in, default 0): skip multi-seq drafting when the per-width EMA of
+                // depth-1 acceptance drops below DS4_DRAFT_AR_MIN_ACC (default 0.45), with periodic 1-round probes.
+                static const bool draft_ar_bypass = [] {
+                    const char* e = ds4_env("DS4_DRAFT_AR_BYPASS");
+                    return e != nullptr && std::atoi(e) != 0;
+                }();
+                static const double draft_ar_min_acc = [] {
+                    const char* e = ds4_env("DS4_DRAFT_AR_MIN_ACC");
+                    return e != nullptr ? std::atof(e) : 0.45;
+                }();
+                static std::array<double, 17> dar_ema{};
+                static std::array<int, 17> dar_seen{};
+                static std::array<int, 17> dar_cool{};
+                const int dar_w = std::clamp(nn, 0, 16);
+                bool dar_skip = false;
+                if (draft_ar_bypass && nn >= 2 && !dsv.empty()) {
+                    if (dar_cool[(size_t) dar_w] > 0) {
+                        --dar_cool[(size_t) dar_w];
+                        dar_skip = true;
+                    } else if (dar_seen[(size_t) dar_w] >= 4 && dar_ema[(size_t) dar_w] < draft_ar_min_acc) {
+                        dar_cool[(size_t) dar_w] = 4;
+                    }
+                }
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else passes in groups of
                 // what one holds, the last of a group that still does not fit drafting alone (as nd == 1 does)
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
@@ -3186,7 +3210,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // conversation but cost 8-21% aggregate at 4-8 conversations
                 const char* dmax = ds4_env("DS4_DRAFT_MAX");
                 const int draft_max = dmax != nullptr ? std::atoi(dmax) : 0;
-                if (draft_max > 0 && nd > draft_max) {
+                if (dar_skip || (draft_max > 0 && nd > draft_max)) {
                     for (int j : dix) tried[(size_t) j] = 0;
                 } else if (nd > 1 && !one_pass && cap < 2) {   // (no group a pass holds - a drafter pass each cost more
                     for (int j : dix) tried[(size_t) j] = 0;   //  than their drafts won, so a token of each)
@@ -3378,6 +3402,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             stepped = i == nn - 1;   // (every verdict taken)
                             if (dc != nullptr && !d.empty() && !from_lk[(size_t) i])
                                 dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
+                            if (draft_ar_bypass && !d.empty()) {
+                                const double hit = acc >= 1 ? 1.0 : 0.0;
+                                dar_ema[(size_t) dar_w] =
+                                    dar_seen[(size_t) dar_w] == 0 ? hit : 0.85 * dar_ema[(size_t) dar_w] + 0.15 * hit;
+                                ++dar_seen[(size_t) dar_w];
+                            }
                             if (Lookup* L = lks[(size_t) i]; L != nullptr && !d.empty()) {
                                 const double ms_obs = now_ms() - t_step + (lk_trusted[(size_t) i] ? L->draft_ms : 0.0);
                                 L->policy.observe(from_lk[(size_t) i] != 0, (int) d.size() + 1, acc,
