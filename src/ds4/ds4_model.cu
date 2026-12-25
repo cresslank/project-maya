@@ -7641,7 +7641,8 @@ struct Model::Impl {
                 total_eg_rows += layer_rows;
             }
 
-            const uint64_t lru_mb = EngramIo::parse_lru_mb(ds4_env("DS4_ENGRAM_LRU_MB"), 0ULL);
+            const bool ram_mode = (std::getenv("DS4_ENGRAM_RAM") != nullptr && std::atoi(std::getenv("DS4_ENGRAM_RAM")) != 0);
+            const uint64_t lru_mb = ram_mode ? 0ULL : EngramIo::parse_lru_mb(ds4_env("DS4_ENGRAM_LRU_MB"), 0ULL);
             uint64_t mb = 0;
             bool lru_alloc_failed = false;
             if (lru_mb > 0ULL) {
@@ -7685,7 +7686,7 @@ struct Model::Impl {
                     }
             }
 #endif
-            if (const char* mode = std::getenv("DS4_ENGRAM_RAM"); mode && std::atoi(mode) != 0) {
+            if (ram_mode) {
                 uint64_t total = 0;
                 for (int li = 0; li < pk.eg_layers; ++li) {
                     const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
@@ -7754,6 +7755,13 @@ struct Model::Impl {
                         eg_file[fi] = 1;
                     } else {
                         other[fi] = 1;
+                    }
+                }
+                if (pk.fitq) {
+                    for (const auto& ke : pk.fitq_idx.entries) {
+                        if (ke.second.file >= 0 && (size_t) ke.second.file < pk.files.size()) {
+                            other[(size_t) ke.second.file] = 1;
+                        }
                     }
                 }
                 (void) eg_io.enable_linux_odirect(paths, eg_file, probe_offs, probe_lens);
@@ -31888,7 +31896,7 @@ struct Model::Impl {
                     const Layer& x = member(l, m);
                     if (x.dev != di) continue;
                     for (int e = 0; e < l.n_exp; ++e) {
-                        if (l.slot[(size_t) e] < l.pv_n) continue;
+                        if (l.slot[(size_t) e] < l.pv_n || l.slot[(size_t) e] >= l.n_slots) continue;
                         if (l.hh[(size_t) e][0] == nullptr) {
                             err = "early borrow restore: missing RAM copy";
                             return false;
@@ -35664,9 +35672,9 @@ struct Model::Impl {
             const Layer& l = L[(size_t) il];
             if (l.ratio <= 1) continue;   // (a ratio-1 layer's group completes every window)
             const int64_t n0 = p0 / l.ratio, n1 = (p0 + T) / l.ratio;
-            // the groups the window completes, 0..7 told apart: a T=3 window at an even position completes one
+            // the groups the window completes, 0..kWin told apart: a T=3 window at an even position completes one
             // group of a ratio-2 layer, at an odd two - both "a group completed", not the same shape
-            mix((uint64_t) il * 8 + (uint64_t) std::min<int64_t>(n1 - n0, 7));
+            mix((uint64_t) il * (kWin + 1) + (uint64_t) std::min<int64_t>(n1 - n0, kWin));
         }
         return h;
     }
@@ -38555,6 +38563,7 @@ struct Model::Impl {
                 err = "the context is full";
                 return false;
             }
+            if (kv_elastic && !ensure_kv_mapped(sv[i], seq_pos(sv[i]) + 17, err)) return false;
         }
         PipeSlot& p = pslot[s];
         seq_park();

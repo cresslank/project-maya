@@ -509,9 +509,9 @@ public:
         if (s.overflow) return false;
         if (s.n_sets == 0) return true;
 
-        void* meta_mem = os::anon_alloc(static_cast<size_t>(s.meta_bytes), -1, 1, s.meta_bytes >= (2ULL << 20));
+        void* meta_mem = os::anon_alloc(static_cast<size_t>(s.meta_bytes), -1, 1, /*thp=*/false);
         if (meta_mem == nullptr) return false;
-        void* pay_mem = os::anon_alloc(static_cast<size_t>(s.payload_bytes), -1, 1, s.payload_bytes >= (2ULL << 20));
+        void* pay_mem = os::anon_alloc(static_cast<size_t>(s.payload_bytes), -1, 1, /*thp=*/false);
         if (pay_mem == nullptr) {
             os::anon_free(meta_mem, static_cast<size_t>(s.meta_bytes));
             return false;
@@ -1374,6 +1374,10 @@ public:
                              "falling back to buffered/mmap reads\n",
                              paths[i].c_str(), err, std::strerror(err));
             }
+        }
+        if (linux_odirect_refused_.load(std::memory_order_acquire)) {
+            close_linux_odirect();
+            return 0;
         }
         return active_cnt;
 #else

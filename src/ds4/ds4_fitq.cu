@@ -1768,7 +1768,7 @@ __global__ void fitq_fwht_cols_cast_kernel(const float* __restrict__ w, int N, i
 // Kernel 5: MoE Single-Token & Grouped-Verify INT8 IMMA Gate+Up with Fused Clamped SwiGLU!
 //
 // 128 threads (4 warps = 2 strips/warp -> 8 CTAs/SM, reusing b0/b1 across 4 strips: gate0/up0/gate1/up1!)
-// Processes entries in register-tight 8-entry passes (c0 = 0, 8, ...) for full occupancy at T=9..16!
+// Processes entries in register-tight 8-entry passes (c0 = 0, 8, ...) for full occupancy at T=9..32!
 template <int8_t Code>
 __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long long* __restrict__ plan_ptr,
                                                           const unsigned long long* __restrict__ grp_ptr,
@@ -1809,7 +1809,7 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
         blob = reinterpret_cast<const uint8_t*>(p);
         s0 = __ldg(grp_start + gi);
         const int s1 = __ldg(grp_start + gi + 1);
-        total_cnt = min(s1 - s0, 16);
+        total_cnt = min(s1 - s0, 32);
         if (total_cnt <= 0) return;
     } else {
         if (gi >= k_exp) return;
@@ -2191,7 +2191,7 @@ __global__ __launch_bounds__(128) void fitq_moe_down_kernel(const unsigned long 
         blob = reinterpret_cast<const uint8_t*>(p);
         s0 = __ldg(grp_start + gi);
         const int s1 = __ldg(grp_start + gi + 1);
-        total_cnt = min(s1 - s0, 16);
+        total_cnt = min(s1 - s0, 32);
         if (total_cnt <= 0) return;
     } else {
         if (gi >= k_exp) return;

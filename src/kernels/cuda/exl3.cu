@@ -7032,7 +7032,7 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
     a.limit = sa.limit;
     a.suh[2] = sa.lay.suh[2];
     a.pre_rot_down = (sa.pre_rot_down && sa.lay.k2[2] <= 8 && (sa.n_ff & 7) == 0 && (((uintptr_t) h16) & 15u) == 0u) ? 1 : 0;
-    if (sa.h_bounds != nullptr) {
+    if (sa.h_bounds != nullptr && sa.eptr == nullptr) {
         tc_compact::GArgs ca{};
         ca.wbase = sa.wbase;
         ca.stride = sa.stride;
@@ -7146,7 +7146,7 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
     a.acc_tok = sa.acc_tok;
     a.acc_w = sa.acc_w;
     a.pre_rot_down = (sa.pre_rot_down && sa.lay.k2[2] <= 8 && (sa.n_ff & 7) == 0 && (((uintptr_t) h16) & 15u) == 0u) ? 1 : 0;
-    if (sa.h_bounds != nullptr && sa.acc_tok == nullptr) {
+    if (sa.h_bounds != nullptr && sa.eptr == nullptr && sa.acc_tok == nullptr) {
         tc_compact::GArgs ca{};
         ca.wbase = sa.wbase;
         ca.stride = sa.stride;

@@ -81,6 +81,7 @@
 #include <unordered_set>
 #include <vector>
 #if defined(_WIN32)
+#include <fcntl.h>
 #include <io.h>
 #define NOMINMAX
 #include <windows.h>
@@ -930,6 +931,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     std::fflush(stdout);
     start_watchdog(m);
     std::fprintf(stderr, "maya ds4 serve: GEN/BGEN <max_new> [keys] <ids|count>; GENI/BGENI <max_new> [keys] <pictures> <ids|count>; STOP, QUIT\n");
+#if defined(_WIN32)
+    _setmode(0, _O_BINARY);
+#endif
     Lines in;
     in.start();
     Lines::Cmd cmd;
