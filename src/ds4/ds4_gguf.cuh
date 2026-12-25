@@ -28,8 +28,30 @@ constexpr int kFmtMXFP4 = 2;   // x3::ExpertLayout::fmt (and an expert's matrix 
 constexpr int kFmtQ8_0 = 3;    // x3::Mat::fmt: ggml's Q8_0, an FP16 scale and 32 int8 in 34 bytes (UD-Q4_K_XL's dense)
 constexpr int kFmtGG = 4;      // x3::Mat::fmt: ggml's low-bit block type m.gg_type (ds4_iq.cuh's: IQ2_XXS ..
                                // Q4_K), [n][k / 256]
+constexpr int kFmtFP8 = 6;     // x3::Mat::fmt: F8_E4M3 [n][ld] + F8_E8M0 32x32 block scales [n/32][ld_s] (5 = kFmtFITQ)
+constexpr int kFmtMXFP4P2 = 7; // x3::ExpertLayout::fmt: lossless 2-bit E8M0 palette + sorted escape MXFP4
 constexpr int kMxBlock = 32, kMxBytes = 17, kQ8Bytes = 34;
 constexpr int kTypeMXFP4 = 39;   // ggml's type id
+
+/// Row stride (bytes) of MXFP4P2 2-bit packed E8M0 scales for a row of k values (4-byte aligned).
+__host__ __device__ inline int mxp2_sc2_rb(int k) { return ((k / kMxBlock + 3) / 4 + 3) & ~3; }
+
+/// One matrix's metadata inside a fixed-size MXFP4P2 expert blob header (20 bytes).
+struct MxP2MatMeta {
+    uint8_t  pal[4];   // top 3 E8M0 scales; if n_esc == 0, pal[3] = 4th exact scale; else code 3 = escape
+    uint32_t n_esc;    // count of sorted escape entries for this matrix
+    uint32_t nib_off;  // byte offset from blob base to [n][k/2] split-half nibbles (16-byte aligned)
+    uint32_t sc2_off;  // byte offset from blob base to [n][mxp2_sc2_rb(k)] 2-bit scales (4-byte aligned)
+    uint32_t esc_off;  // byte offset from blob base to sorted uint32_t esc[n_esc]
+};
+static_assert(sizeof(MxP2MatMeta) == 20, "MxP2MatMeta must be 20 bytes");
+
+/// Fixed 64-byte header at offset 0 of every MXFP4P2 expert blob (first nib_off = 256).
+struct MxP2BlobHdr {
+    MxP2MatMeta mat[3];  // 0: gate (w1), 1: up (w3), 2: down (w2)
+    uint32_t pad;
+};
+static_assert(sizeof(MxP2BlobHdr) == 64, "MxP2BlobHdr must be 64 bytes");
 
 /// Bytes of an MXFP4 row of k values (k % 32 == 0), and of a matrix of n such rows.
 __host__ __device__ inline size_t mx_row_bytes(int64_t k) { return (size_t) (k / kMxBlock) * kMxBytes; }
