@@ -19,6 +19,11 @@
 #include "ds4_cpu_prefill_state.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_fly.hpp"
+#if __has_include("../spec/dice_sampler.hpp")
+#include "../spec/dice_sampler.hpp"
+#else
+#include "dice_sampler.hpp"
+#endif
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
@@ -2108,6 +2113,7 @@ struct Model::Impl {
     maya::kernels::SpecList* d_specq = nullptr;
     std::vector<maya::kernels::SpecList> h_specq = std::vector<maya::kernels::SpecList>(kWin);
     bool drafts_q = false;
+    bool drafts_dice = false;
     float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
     int dq_top_k = 0;
     uint64_t dq_seed = 0, dq_counter = 0;
@@ -2150,6 +2156,10 @@ struct Model::Impl {
     // rule exact); DS4_DSPARK_MAX=n: at most n drafts a round; DS4_DSPARK_DUMP=file: the drafter's inputs and outputs
     // (tools/ds4/dspark_ref.py checks them against DeepSeek's checkpoint)
     bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
+    // DS4_DICE=1: lossless draw-informed Gumbel-max candidate selection & verification (arXiv:2611.27891; default off)
+    maya::spec::DiceConfig dice_cfg = maya::spec::dice_parse(
+        ds4_env("DS4_DICE"), ds4_env("DS4_DICE_ALPHA"), ds4_env("DS4_DICE_SIGMA"), ds4_env("DS4_DICE_CONF"));
+    bool dice_logged = false;
     float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     // DS4_DSPARK_LAZY=0: the drafter's head, markov steps and confidences on every row of its block (else only the
@@ -24110,7 +24120,14 @@ struct Model::Impl {
         //  where it starts with the drafter's first draft: the argmax there too, so that choice hangs on no draw and
         //  the lookup works beside DS4_DSPARK_SAMPLE=1 as without it.  Which rounds those are follows from the tokens
         //  written so far alone, so every token is still the model's own draw)
-        drafts_q = temperature > 0.0f && sample_drafts && pen_n <= 0 && min_n <= 0;
+        const bool use_dice = dice_cfg.enabled && temperature > 0.0f;
+        if (use_dice && !dice_logged) {
+            dice_logged = true;
+            std::fprintf(stderr, "ds4: DICE sampler active (alpha=%.3f, sigma=%.3f, conf=%d)\n", dice_cfg.alpha,
+                         dice_cfg.sigma, dice_cfg.conf_mode);
+        }
+        drafts_dice = use_dice;
+        drafts_q = !use_dice && temperature > 0.0f && sample_drafts && pen_n <= 0 && min_n <= 0;
         dq_temp = temperature;
         dq_top_p = top_p;
         dq_top_k = top_k;
@@ -24119,6 +24136,7 @@ struct Model::Impl {
         dq_counter = counter;
         const bool ok = draft_(y, out, conf, err, max_n, conf_min, cum_min, min_n);
         pp_mark(11);
+        drafts_dice = false;
         if (!ok) drafts_q = false;
         if (max_drafts > 0 && (int) out.size() > max_drafts) {
             out.resize((size_t) max_drafts);
@@ -24388,11 +24406,12 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split && !drafts_q;   // (sampled drafts: the lead's whole rows, gathered)
+        const bool mk = mk_split && !drafts_q && !drafts_dice;   // (sampled/DICE drafts: the lead's whole rows, gathered)
         // (lazy: a head alone on its device; conf t reads x_t and draft t-1 only, and every row of the head, the markov
         //  steps and the confidence head is its own sum - a row computed later is the same bits; only with a cut that
         //  can stop it early - a caller without one, --parallel's and --spec-eval's, keeps the one pass and one wait)
-        const bool lazy = draft_lazy && hg.size() == 1 && dump_d == nullptr && (conf_min > 0.0f || cum_min > 0.0f);
+        const bool lazy = draft_lazy && hg.size() == 1 && dump_d == nullptr && !(drafts_dice && dice_cfg.solo_dice_conf()) &&
+                          (conf_min > 0.0f || cum_min > 0.0f);
         h_idx[0] = y;
         const bool par_draft = !lazy && mk && par && hg.size() > 1 && workers.size() == devs.size();
         if (par_draft) {
@@ -24536,7 +24555,14 @@ struct Model::Impl {
         maya::kernels::SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
-        if (drafts_q) {   // the request's own chain: draft i drawn as the model's token i would be (verify's counter + i)
+        if (drafts_dice) {   // DS4_DICE=1: draw-informed candidate selection coupled to (seed, counter + i)
+            sp.greedy = false;
+            sp.temperature = dq_temp;
+            sp.top_p = dq_top_p;
+            sp.top_k = dq_top_k;
+            sp.min_p = dq_min_p;
+            sp.seed = dq_seed;
+        } else if (drafts_q) {   // the request's own chain: draft i drawn as the model's token i would be (verify's counter + i)
             sp.greedy = false;
             sp.temperature = dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
             sp.top_p = dq_top_p;
@@ -24549,7 +24575,11 @@ struct Model::Impl {
                 float* row = hd.logits + (size_t) i * V;
                 if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
                 else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
-                if (drafts_q) {
+                if (drafts_dice) {
+                    sp.counter = dq_counter + (uint64_t) i;
+                    dice_sample_draft(row, 1, V, sp, dice_cfg.alpha, dice_cfg.sigma, d_ints + i + 1,
+                                      dice_cfg.solo_dice_conf() ? (d_confv + i) : nullptr, hd.st);
+                } else if (drafts_q) {
                     sp.counter = dq_counter + (uint64_t) i;
                     maya::kernels::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
                 } else
@@ -24642,7 +24672,8 @@ struct Model::Impl {
             picks(0, T);
         }
         if (!lazy) {
-            confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+            if (!(drafts_dice && dice_cfg.solo_dice_conf()))
+                confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
             if (spec_hmap) {
                 CK(cudaStreamSynchronize(hd.st));
                 std::memcpy(h_idx, d_ints, (size_t) (T + 1) * 4);
@@ -24933,7 +24964,8 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err) {
+                     std::vector<std::vector<float>>& conf, std::string& err,
+                     const Model::DraftSample* sample = nullptr) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n)) {
@@ -24943,7 +24975,7 @@ struct Model::Impl {
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        const bool ok = draft_multi_(sv, ys, n, out, conf, err, sample);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -24955,7 +24987,8 @@ struct Model::Impl {
         return ok;
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err,
+                      const Model::DraftSample* sample = nullptr) {
         PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
@@ -25066,7 +25099,17 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split;
+        bool any_dice = false;
+        if (dice_cfg.enabled && sample != nullptr) {
+            for (int c = 0; c < n; ++c)
+                if (sample[c].temperature > 0.0f) any_dice = true;
+            if (any_dice && !dice_logged) {
+                dice_logged = true;
+                std::fprintf(stderr, "ds4: DICE sampler active (alpha=%.3f, sigma=%.3f, conf=%d)\n", dice_cfg.alpha,
+                             dice_cfg.sigma, dice_cfg.conf_mode);
+            }
+        }
+        const bool mk = mk_split && !any_dice;
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -25129,21 +25172,42 @@ struct Model::Impl {
         } else {
             if (spec_hmap) std::memcpy(d_ints, h_idx, (size_t) n * W * 4);
             else CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
-            maya::kernels::SamplerParams sp;
-            sp.greedy = true;
-            sp.temperature = 0.0f;
-            for (int c = 0; c < n; ++c)
+            for (int c = 0; c < n; ++c) {
+                const bool c_dice = dice_cfg.enabled && sample != nullptr && sample[c].temperature > 0.0f;
+                maya::kernels::SamplerParams sp;
+                if (c_dice) {
+                    sp.greedy = false;
+                    sp.temperature = sample[c].temperature;
+                    sp.top_p = sample[c].top_p;
+                    sp.top_k = sample[c].top_k;
+                    sp.min_p = sample[c].min_p;
+                    sp.seed = sample[c].seed;
+                } else {
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                }
                 for (int i = 0; i < T; ++i) {
                     float* row = hd.logits + (size_t) (c * T + i) * V;
                     int* ic = d_ints + (size_t) c * W;
                     if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
-                    maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    if (c_dice) {
+                        sp.counter = sample[c].counter + (uint64_t) i;
+                        dice_sample_draft(row, 1, V, sp, dice_cfg.alpha, dice_cfg.sigma, ic + i + 1,
+                                          dice_cfg.multi_dice_conf() ? (d_confv + (size_t) c * T + i) : nullptr, hd.st);
+                    } else {
+                        maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    }
                 }
+            }
         }
-        for (int c = 0; c < n; ++c)
-            confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
-                       hd.st);
+        for (int c = 0; c < n; ++c) {
+            const bool c_dice_conf =
+                dice_cfg.enabled && dice_cfg.multi_dice_conf() && sample != nullptr && sample[c].temperature > 0.0f;
+            if (!c_dice_conf)
+                confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R,
+                           d_confv + (size_t) c * T, hd.st);
+        }
         if (spec_hmap) {
             CK(cudaStreamSynchronize(hd.st));
             std::memcpy(h_idx, d_ints, (size_t) n * W * 4);
@@ -25317,7 +25381,10 @@ struct Model::Impl {
         sp.logit_bias = bias;
         int h = 0;
         const int* hr = pen_rows(hist_end, 1, sp, h);
-        maya::kernels::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        if (dice_cfg.enabled && temperature > 0.0f)
+            dice_sample_verify(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        else
+            maya::kernels::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
         return tok_back(d);
     }
 
@@ -25738,6 +25805,26 @@ struct Model::Impl {
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd);
                 next = h_idx[m];
             }
+        } else if (dice_cfg.enabled) {
+            // DS4_DICE=1 (Proposition 1): exact Gumbel-max target picks y*_0..y*_n in one launch; accept iff draft == y*.
+            maya::kernels::SamplerParams sp;
+            sp.greedy = false;
+            sp.temperature = temperature;
+            sp.top_p = top_p;
+            sp.top_k = top_k;
+            sp.min_p = min_p;
+            sp.seed = seed;
+            sp.counter = counter;
+            sp.logit_bias = cur_bias;
+            int h = 0;
+            const int* hr = pen_rows(p0 + 1, T, sp, h);
+            dice_sample_verify(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
+            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDefault, hd.st));
+            if (!peer_ok()) return false;
+            CK(cudaStreamSynchronize(hd.st));
+            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
+            next = h_idx[m];
         } else {
             // row i keeps draft i with probability min(1, p(d) / q(d)), else draws from the residual max(0, p - q)
             // (never d itself): each row a token distributed as the model's own draw at that position, p through the
@@ -36067,7 +36154,10 @@ struct Model::Impl {
         int h = 0;
         const int* hr = pen_rows((int64_t) toks.size(), 1, sp, h);   // (the last fed token's row: every token consumed)
         const float* row = d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab;
-        maya::kernels::sample_tokens(row, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        if (dice_cfg.enabled && temperature > 0.0f)
+            dice_sample_verify(row, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        else
+            maya::kernels::sample_tokens(row, 1, g.vocab, hr, h, sp, d.tok, d.st);
         const int t = tok_back(d);
         if (t >= 0) lp_pick(row, 1, &t, (int64_t) toks.size());
         return t;
@@ -36436,7 +36526,10 @@ struct Model::Impl {
         const std::vector<int32_t>& hist = seq_tokens(p.seqs[(size_t) row]);
         int h = 0;
         const int* hr = pen_rows((int64_t) hist.size(), 1, sp, h, &hist, pipe_st);
-        maya::kernels::sample_tokens(p.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, pipe_tok, pipe_st);
+        if (dice_cfg.enabled && temperature > 0.0f)
+            dice_sample_verify(p.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, pipe_tok, pipe_st);
+        else
+            maya::kernels::sample_tokens(p.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, pipe_tok, pipe_st);
         e = cudaMemcpyAsync(pipe_tok_h, pipe_tok, 4, cudaMemcpyDeviceToHost, pipe_st);
         if (e == cudaSuccess) e = cudaStreamSynchronize(pipe_st);
         if (e != cudaSuccess) {
@@ -36733,6 +36826,27 @@ struct Model::Impl {
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
             next = h_idx[m];
+        } else if (dice_cfg.enabled) {
+            // DS4_DICE=1: per-request (seed, counter) lossless Gumbel-max verification across all r.n = n + 1 rows.
+            maya::kernels::SamplerParams sp;
+            sp.greedy = false;
+            sp.temperature = temperature;
+            sp.top_p = top_p;
+            sp.top_k = top_k;
+            sp.min_p = min_p;
+            sp.seed = seed;
+            sp.counter = counter;
+            sp.logit_bias = cur_bias;
+            int h = 0;
+            const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
+            dice_sample_verify(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
+            if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDefault, hd.st),
+                            "verify_multi: cudaMemcpyAsync"))
+                return false;
+            if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize")) return false;
+            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
+            next = h_idx[m];
         } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
@@ -36890,7 +37004,10 @@ struct Model::Impl {
         const std::vector<int32_t>& hist = seq_tokens(mrows[(size_t) row]);
         int h = 0;
         const int* hr = pen_rows((int64_t) hist.size(), 1, sp, h, &hist);
-        maya::kernels::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        if (dice_cfg.enabled && temperature > 0.0f)
+            dice_sample_verify(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        else
+            maya::kernels::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
         const int t = tok_back(d);
         if (t >= 0) lp_pick(d.logits + (size_t) row * g.vocab, 1, &t, (int64_t) hist.size(), &hist);
         return t;
@@ -37636,6 +37753,7 @@ void Model::set_tree_lookup(const int* toks, int n, int match) {
 }
 int Model::verify_max() const { return kWin; }
 bool Model::drafts_sampled() const { return p_->drafts_q; }
+bool Model::dice_enabled() const { return p_->dice_cfg.enabled; }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
@@ -37674,8 +37792,8 @@ int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, u
 }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
-                        std::vector<std::vector<float>>& c, std::string& err) {
-    const bool ok = p_->draft_multi(seqs, ys, n, d, c, err);
+                        std::vector<std::vector<float>>& c, std::string& err, const DraftSample* sample) {
+    const bool ok = p_->draft_multi(seqs, ys, n, d, c, err, sample);
     if (ok && !p_->part_link()) {
         for (const auto& v : d)
             if (!v.empty()) {

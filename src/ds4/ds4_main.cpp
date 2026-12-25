@@ -3097,6 +3097,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<int> lk_k((size_t) nn, 0), lk_match((size_t) nn, 0);
                 std::vector<char> from_lk((size_t) nn, 0), lk_trusted((size_t) nn, 0);
                 std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;   // (the ones that draft: conversation, y, index)
+                std::vector<maya::ds4::Model::DraftSample> dsamp;        // (per-request RNG/sampling params for DS4_DICE)
                 std::vector<int> room_all((size_t) nn, 1);   // (DS4_DRAFT_COST: the room past the even share)
                 bool any = false, failed = false, stepped = false;
                 for (int i = 0; i < nn; ++i) {
@@ -3130,7 +3131,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
                     dix.push_back(i);
+                    dsamp.push_back({a.r.temperature, a.r.top_p, a.r.min_p, a.r.top_k, a.r.seed, a.counter});
                 }
+                const bool dice_on = m.dice_enabled();
                 const double td_multi = now_ms();
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else passes in groups of
                 // what one holds, the last of a group that still does not fit drafting alone (as nd == 1 does)
@@ -3154,7 +3157,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
                     std::vector<std::vector<float>> cc;
-                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
+                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err, dice_on ? dsamp.data() : nullptr);
                     for (int j = 0; j < nd && !failed; ++j) {
                         drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
@@ -3166,7 +3169,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         if (n >= 2) {
                             std::vector<std::vector<int>> dd;
                             std::vector<std::vector<float>> cc;
-                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err);
+                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err,
+                                                    dice_on ? &dsamp[(size_t) j0] : nullptr);
                             for (int j = 0; j < n && !failed; ++j) {
                                 drafts[(size_t) dix[(size_t) (j0 + j)]] = std::move(dd[(size_t) j]);
                                 confs[(size_t) dix[(size_t) (j0 + j)]] = std::move(cc[(size_t) j]);
@@ -3174,15 +3178,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             j0 += n;
                         } else {   // (one a group does not hold: alone, as nd == 1 drafts)
                             bind(dsv[(size_t) j0]);
-                            failed = !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
-                                              confs[(size_t) dix[(size_t) j0]], err);
+                            const auto& ds = dsamp[(size_t) j0];
+                            failed = dice_on
+                                         ? !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
+                                                    confs[(size_t) dix[(size_t) j0]], err, ds.temperature, ds.top_p,
+                                                    ds.top_k, ds.min_p, ds.seed, ds.counter)
+                                         : !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
+                                                    confs[(size_t) dix[(size_t) j0]], err);
                             ++j0;
                         }
                     }
                 } else
                     for (int j = 0; j < nd && !failed; ++j) {
                         bind(dsv[(size_t) j]);
-                        failed = !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]], confs[(size_t) dix[(size_t) j]], err);
+                        const auto& ds = dsamp[(size_t) j];
+                        failed = dice_on
+                                     ? !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]],
+                                                confs[(size_t) dix[(size_t) j]], err, ds.temperature, ds.top_p,
+                                                ds.top_k, ds.min_p, ds.seed, ds.counter)
+                                     : !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]],
+                                                confs[(size_t) dix[(size_t) j]], err);
                     }
                 if (nd > 0 && !failed) {
                     const double dms = (now_ms() - td_multi) / (double) nd;
@@ -3881,7 +3896,7 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
                     "groups, p %.4f (the plain halves: p %.4f)%s\n",
                     c.t, c.top_k, c.top_p, c.min_p, c.pen_n > 0 ? " penalties" : "", plain.size(), seen.size(),
                     100.0 * top / (double) plain.size(), top > 0.95 * (double) plain.size() ? ": nearly certain" : "",
-                    spec.size(), drawn ? "drawn" : "argmax", first_kept,
+                    spec.size(), m.dice_enabled() ? "dice" : (drawn ? "drawn" : "argmax"), first_kept,
                     no_draft > 0 ? (", " + std::to_string(no_draft) + " without drafts").c_str() : "", x.x, x.groups,
                     x.p, ref.p, fresh_on ? "" : (ok ? " - the same distribution" : " - MISMATCH"));
         if (fresh_on) {
@@ -4702,7 +4717,8 @@ int main(int argc, char** argv) {
         if (!dspark_set) o.dspark = true;
         suffix_draft = 0;
     }
-    if (sampler_n > 0 && std::getenv("DS4_DSPARK_SAMPLE") == nullptr) {   // (drafts drawn from the drafter's q)
+    const bool dice_env_on = ds4_env("DS4_DICE") != nullptr && std::atoi(ds4_env("DS4_DICE")) != 0;
+    if (sampler_n > 0 && !dice_env_on && std::getenv("DS4_DSPARK_SAMPLE") == nullptr) {   // (drafts drawn from the drafter's q)
 #if defined(_WIN32)
         _putenv_s("DS4_DSPARK_SAMPLE", "1");
 #else
