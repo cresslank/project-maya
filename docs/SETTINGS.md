@@ -2446,6 +2446,10 @@ unit cannot fit the estimate, the ordinary read path is used instead.
 | --- | --- | --- |
 | `DS4_ENGRAM_PREFETCH` | `0` | `1`: enable one-GPU prompt read-ahead; `0`: the existing prompt/decode behavior |
 | `DS4_ENGRAM_PREFETCH_CHUNKS` | `-1` | `-1`: automatic cache-budgeted whole/bounded planning; `0`: explicit whole-prompt look-ahead, allowed up to actual row capacity; a positive value fixes look-ahead to that many compute chunks |
+| `DS4_ENGRAM_ODIRECT` | `0` (Linux only) | `1`: read missed Engram rows via 4096-byte aligned Linux `O_DIRECT` unbuffered I/O and unmap Engram-only files to avoid OS page-cache growth and zram swap pressure (falls back automatically to buffered/mmap reads if refused; ignored when `DS4_ENGRAM_RAM=1`) |
+| `DS4_ENGRAM_LRU_MB` | `0` (off) | bounded user-space 64-stripe 8-way set-associative exact LRU cache in MiB for Engram rows and scales (64-bit safe up to `262144` MiB, e.g. `49152` for 48 GiB); `0` allocates zero bytes and keeps the legacy `DS4_ENGRAM_CACHE_MB` clock cache unchanged |
+| `DS4_ENGRAM_PIN_SCALES` | `0` (off) | `1`: preload separate `F8_E8M0` (or FITQ) Engram scale tensors into anonymous RAM at load time via chunked `O_DIRECT` (or `DONTNEED`-advised `pread`), serving scales from RAM with zero NVMe IOPS and zero page-cache pollution (ignored when `DS4_ENGRAM_RAM=1`) |
+| `DS4_EG_THREADS` | platform default (`16..64`) | Engram reader worker thread count, clamped to `1..64` (takes precedence over `DS4_ENGRAM_THREADS`); e.g. `12` or `16` to avoid contention with CPU-lane expert workers |
 | `MAYA_DS4_EG_RANDOM` | off (0) | Linux: `1` turns the kernel's readahead off on the Engram reader's files (its rows are small reads at hashed offsets, so a readahead window is mostly bytes no one asked for, which can push the CPU lane's experts out of the page cache on a PC short of RAM). Off by default: where the page cache has room it made prompts a few percent slower |
 | `DS4_EG_ZONE_KB` | `0` | maximum read-zone span in KiB (capped at 64 MiB); `0`: ordinary row reads. `4096` was validated on Windows with an NVMe Engram file; other storage may prefer another value |
 

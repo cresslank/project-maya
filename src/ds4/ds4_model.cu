@@ -2462,6 +2462,10 @@ struct Model::Impl {
     // an Engram layer: asked for when the window's tokens are known, collected right before that layer)
     EgReader eg_io;
     EgRowCache eg_cache;
+    EngramLruCache eg_lru;
+    size_t eg_cache_cap() const {
+        return eg_lru.enabled() ? static_cast<size_t>(eg_lru.capacity()) : eg_cache.capacity();
+    }
     struct EgPrefetch;
     EgPrefetch* eg_pf = nullptr;
     std::mutex eg_cache_mu;
@@ -3696,6 +3700,8 @@ struct Model::Impl {
         warm_end();
         eg_ahead_end();   // (its reads in flight: done before the reader stops)
         eg_io.stop();   // (its threads write into h_eg)
+        eg_io.clear_pinned_scales();
+        eg_lru.close();
         for (auto& w : workers) w->stop();
         // Drain CpuPrefill and HostReducer cleanly BEFORE releasing either's shared buffers.
         chunk_sig.abort_and_wake();
@@ -7586,24 +7592,73 @@ struct Model::Impl {
             return false;
         if (pk.eg_layers > 0) {
             // the Engram rows' reader: threads enough to keep an SSD's queue busy (reads from the page cache need few);
-            // the row cache a small share of the RAM free (DS4_ENGRAM_CACHE_MB: its size, 0 off; DS4_ENGRAM_THREADS)
+            // DS4_EG_THREADS (clamped [1, 64], taking precedence over DS4_ENGRAM_THREADS) overrides the default count;
+            // DS4_ENGRAM_LRU_MB (default 0 = off / zero bytes) enables the 64-stripe 8-way exact LRU cache (64-bit
+            // safe up to 48+ GiB), replacing the legacy clock cache (DS4_ENGRAM_CACHE_MB);
+            // DS4_ENGRAM_ODIRECT=1 (Linux opt-in, default 0) reads missed rows via 4096-byte aligned O_DIRECT and
+            // unmaps Engram-only files to avoid OS page-cache bloat;
+            // DS4_ENGRAM_PIN_SCALES=1 (opt-in, default 0) preloads separate F8_E8M0 scale tensors into anonymous RAM.
             const size_t row = (size_t) pk.eg_hd + pk.eg_hd / 32;
 #if defined(_WIN32)
             // (Windows: each thread's ReadFile is synchronous, so the threads are the queue depth - a 28K-token prompt
             //  in one chunk, 1.36M rows before layer 1: 10 threads 17.1 s, 32 14.1 s, 64 13.4 s on a 20-core PC)
-            int nth = 64;
+            const int default_nth = 64;
 #else
             // (Linux: buffered reads, but a cold table's rows still come from the SSD, whose queue these threads keep:
             //  a 16-thread host read real-text prompts ~21 % faster with 32 than with 8 - twice the hardware threads,
             //  16 to 64; an unknown count: 16)
             const unsigned hw = std::thread::hardware_concurrency();
-            int nth = hw == 0 ? 16 : (int) std::min(64u, std::max(16u, hw * 2));
+            const int default_nth = hw == 0 ? 16 : (int) std::min(64u, std::max(16u, hw * 2));
 #endif
-            if (const char* e = std::getenv("DS4_ENGRAM_THREADS")) nth = std::max(1, std::atoi(e));
-            const uint64_t avail = ram_room();
-            uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
-            if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
-            eg_cache.init((size_t) ((mb << 20) / row), row);
+            int nth = default_nth;
+            const char* nth_src = "default";
+            if (const char* e = ds4_env("DS4_EG_THREADS"); e != nullptr && *e != '\0') {
+                nth = EngramIo::parse_eg_threads(e, default_nth);
+                nth_src = "DS4_EG_THREADS";
+            } else if (const char* e = ds4_env("DS4_ENGRAM_THREADS"); e != nullptr && *e != '\0') {
+                nth = std::max(1, std::atoi(e));
+                nth_src = "DS4_ENGRAM_THREADS";
+            }
+
+            uint64_t total_eg_rows = 0;
+            for (int li = 0; li < pk.eg_layers; ++li) {
+                uint64_t layer_rows = 0;
+                for (int c = 0; c < cols; ++c) {
+                    const size_t ix = (size_t) li * (size_t) cols + (size_t) c;
+                    if (ix < pk.eg_off.size() && ix < pk.eg_primes.size() && pk.eg_off[ix] >= 0 && pk.eg_primes[ix] > 0)
+                        layer_rows = std::max(layer_rows, (uint64_t) pk.eg_off[ix] + (uint64_t) pk.eg_primes[ix]);
+                }
+                if (layer_rows == 0) {
+                    const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
+                    if (tw != nullptr) {
+                        if (tw->shape.size() >= 2) layer_rows = (uint64_t) std::max(tw->shape[0], tw->shape[1]);
+                        else if (!tw->shape.empty() && tw->shape[0] > 0) layer_rows = (uint64_t) tw->shape[0];
+                        else if (pk.eg_hd > 0) layer_rows = tw->bytes / (uint64_t) pk.eg_hd;
+                    }
+                }
+                total_eg_rows += layer_rows;
+            }
+
+            const uint64_t lru_mb = EngramIo::parse_lru_mb(ds4_env("DS4_ENGRAM_LRU_MB"), 0ULL);
+            uint64_t mb = 0;
+            bool lru_alloc_failed = false;
+            if (lru_mb > 0ULL) {
+                if (!eg_lru.init(lru_mb << 20, row, total_eg_rows)) {
+                    lru_alloc_failed = true;
+                    std::fprintf(stderr,
+                                 "ds4: WARNING - failed to allocate %llu MiB for Engram LRU (DS4_ENGRAM_LRU_MB=%llu); "
+                                 "falling back to legacy row cache\n",
+                                 (unsigned long long) lru_mb, (unsigned long long) lru_mb);
+                }
+            }
+            if (!eg_lru.enabled()) {
+                const uint64_t avail = ram_room();
+                mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
+                if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
+                eg_cache.init((size_t) ((mb << 20) / row), row);
+            } else {
+                eg_cache.init(0, row);
+            }
             std::vector<std::string> paths;
             for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
             // Windows: the Engram tables' files that hold nothing else are unmapped and read unbuffered - an SSD's
@@ -7611,6 +7666,7 @@ struct Model::Impl {
             // went ~255K rows a second here); unbuffered reads of a mapped file take a slow path, so only unmapped
             // ones (DS4_EG_DIRECT=0: buffered, mapped, as before)
             std::vector<char> eg_direct(pk.files.size(), 0);
+            size_t linux_odirect_unmapped = 0;
 #if defined(_WIN32)
             if (pk.gguf && (std::getenv("DS4_EG_DIRECT") == nullptr || std::atoi(std::getenv("DS4_EG_DIRECT")) != 0)) {
                 std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
@@ -7648,6 +7704,71 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: Engram RAM ONLY: %d complete tables (Q6_K/Q5_K/IQ4_NL/FP8), %.3f GB locked; reads use memcpy\n",
                              pk.eg_layers, (double) total / 1e9);
             }
+
+            const bool want_pin_scales =
+                !eg_io.ram_only() && EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_PIN_SCALES"), false);
+            if (want_pin_scales) {
+                for (int li = 0; li < pk.eg_layers; ++li) {
+                    const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
+                    const Tensor* tw = pk.get(P + "weight");
+                    if (tw != nullptr && tw->dtype == "F8_E4M3") {
+                        const Tensor* ts = pk.get(P + "scale");
+                        if (ts == nullptr || ts->dtype != "F8_E8M0") {
+                            err = "Engram pin scales: missing F8_E8M0 scale tensor for layer " +
+                                  std::to_string(g.eg_layers[(size_t) li]);
+                            return false;
+                        }
+                        if (!eg_io.pin_scale_range(paths[(size_t) ts->file], ts->file, ts->off, ts->bytes,
+                                                   (size_t) (pk.eg_hd / 32), /*prefer_odirect=*/true, err)) {
+                            return false;
+                        }
+                    } else if (tw != nullptr && (tw->dtype == "FITQ_INT8ROW" || tw->dtype == "FITQ_PACKEDROW_T4")) {
+                        const Tensor* fts = pk.get(P + "weight.scale");
+                        if (fts != nullptr && fts->bytes > 0) {
+                            if (!eg_io.pin_scale_range(paths[(size_t) fts->file], fts->file, fts->off, fts->bytes, 2u,
+                                                       /*prefer_odirect=*/true, err)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const bool want_odirect =
+                !eg_io.ram_only() && EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_ODIRECT"), false);
+#if defined(__linux__)
+            if (want_odirect) {
+                std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
+                std::vector<uint64_t> probe_offs(pk.files.size(), 0ULL);
+                std::vector<size_t> probe_lens(pk.files.size(), 0u);
+                for (const auto& kt : pk.t) {
+                    if (kt.second.file < 0 || (size_t) kt.second.file >= pk.files.size()) continue;
+                    const size_t fi = (size_t) kt.second.file;
+                    if (kt.first.find(".engram.embed.") != std::string::npos) {
+                        if (!eg_file[fi]) {
+                            probe_offs[fi] = kt.second.off;
+                            probe_lens[fi] = (size_t) std::min<uint64_t>(kt.second.bytes, std::max<size_t>(row, 256u));
+                        }
+                        eg_file[fi] = 1;
+                    } else {
+                        other[fi] = 1;
+                    }
+                }
+                (void) eg_io.enable_linux_odirect(paths, eg_file, probe_offs, probe_lens);
+                for (size_t i = 0; i < pk.files.size(); ++i) {
+                    if (eg_file[i] && !other[i] && eg_io.file_direct_active(i)) {
+                        if (i < pk.maps.size() && pk.maps[i].first != nullptr) {
+                            os::unmap(pk.maps[i].first, pk.maps[i].second);
+                            pk.maps[i] = {nullptr, 0};
+                            ++linux_odirect_unmapped;
+                        }
+                        if (i < pk.fds.size() && pk.fds[i] != os::kBadFd) {
+                            (void) ::posix_fadvise((int) pk.fds[i], 0, 0, POSIX_FADV_DONTNEED);
+                        }
+                    }
+                }
+            }
+#endif
             eg_io.start(paths, nth, eg_direct);
             for (int li = 0; li < pk.eg_layers; ++li) {
                 eg_win.emplace_back(new EgBatch());
@@ -7669,10 +7790,56 @@ struct Model::Impl {
                 eg_q6k.push_back(q6k ? 1 : iq4 ? 2 : q5k ? 3 : fi8 ? 4 : fp4 ? 5 : 0);
                 eg_fitq_unit.push_back((float) pk.num("engram_unit_" + std::to_string(g.eg_layers[(size_t) li]), 1.0));
             }
+
+            if (std::strcmp(nth_src, "default") == 0)
+                std::fprintf(stderr, "ds4: engram threads: %d (default)\n", nth);
+            else
+                std::fprintf(stderr, "ds4: engram threads: %d (%s=%d)\n", nth, nth_src, nth);
+
+            if (eg_io.ram_only()) {
+                std::fprintf(stderr, "ds4: engram O_DIRECT: off (superseded by DS4_ENGRAM_RAM=1, DS4_ENGRAM_ODIRECT=0)\n");
+            } else if (eg_io.direct_active_files() > 0 && !eg_io.odirect_refused()) {
+                std::fprintf(stderr,
+                             "ds4: engram O_DIRECT: active (%zu file(s), %zu unmapped, DS4_ENGRAM_ODIRECT=1)\n",
+                             eg_io.direct_active_files(), linux_odirect_unmapped);
+            } else if (want_odirect && eg_io.odirect_refused()) {
+                std::fprintf(stderr, "ds4: engram O_DIRECT: off (refused, fallback to buffered/mmap, DS4_ENGRAM_ODIRECT=0)\n");
+            } else if (want_odirect) {
+                std::fprintf(stderr, "ds4: engram O_DIRECT: off (unsupported on this platform/pack, DS4_ENGRAM_ODIRECT=0)\n");
+            } else {
+                std::fprintf(stderr, "ds4: engram O_DIRECT: off (DS4_ENGRAM_ODIRECT=0)\n");
+            }
+
+            if (eg_lru.enabled()) {
+                std::fprintf(stderr,
+                             "ds4: engram LRU: active (DS4_ENGRAM_LRU_MB=%llu, %.1f MiB, %llu rows, %llu sets x %zu ways, "
+                             "%zu stripes, %zu B/row)\n",
+                             (unsigned long long) lru_mb, (double) eg_lru.budget_bytes() / 1048576.0,
+                             (unsigned long long) eg_lru.capacity(), (unsigned long long) eg_lru.n_sets(),
+                             EngramLruCache::kWays, EngramLruCache::kStripes, eg_lru.entry_bytes());
+            } else {
+                std::fprintf(stderr,
+                             "ds4: engram LRU: off (DS4_ENGRAM_LRU_MB=0%s; legacy row cache %llu MB, %zu rows)\n",
+                             lru_alloc_failed ? ", allocation failed" : "", (unsigned long long) mb, eg_cache.capacity());
+            }
+
+            if (eg_io.pinned_scale_count() > 0) {
+                std::fprintf(stderr,
+                             "ds4: engram pinned scales: on (%zu table(s), %.3f GB anon RAM, %s load, mlocked=%s, "
+                             "DS4_ENGRAM_PIN_SCALES=1)\n",
+                             eg_io.pinned_scale_count(), (double) eg_io.pinned_scale_bytes() / 1e9,
+                             eg_io.pinned_scales_all_direct() ? "O_DIRECT" : "pread+DONTNEED",
+                             eg_io.pinned_scales_all_mlocked() ? "yes" : "no");
+            } else if (want_pin_scales) {
+                std::fprintf(stderr, "ds4: engram pinned scales: off (no separate scale tensors, DS4_ENGRAM_PIN_SCALES=0)\n");
+            } else {
+                std::fprintf(stderr, "ds4: engram pinned scales: off (DS4_ENGRAM_PIN_SCALES=0)\n");
+            }
+
             if (o.verbose)
                 std::fprintf(stderr, "ds4: Engram rows read on %d threads, issued with the tokens, collected before "
                                      "their layer; row cache %llu MB (%zu rows)\n",
-                             nth, (unsigned long long) mb, eg_cache.capacity());
+                             nth, (unsigned long long) (eg_lru.enabled() ? lru_mb : mb), eg_cache_cap());
         }
         prof.assign((size_t) (g.nl + g.n_mtp) * g.n_exp, 0u);
         if (!o.profile.empty()) {
@@ -17413,8 +17580,10 @@ struct Model::Impl {
         std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
         if (!defer_dups) first.reserve((size_t) T * cols);
         int64_t hits = 0;
+        const bool use_lru = eg_lru.enabled();
         {
-            std::lock_guard<std::mutex> lk(eg_cache_mu);
+            std::unique_lock<std::mutex> lk(eg_cache_mu, std::defer_lock);
+            if (!use_lru) lk.lock();
             for (int t = 0; t < T; ++t) {
                 uint8_t* rd0 = dst != nullptr ? dst + (size_t) t * per : h_eg + ((size_t) li * eg_cap + t) * per;
                 uint8_t* scales = rd0 + (size_t) cols * hd;
@@ -17465,7 +17634,12 @@ struct Model::Impl {
                         uint8_t* rd = rd0 + (size_t) c * hd;
                         uint8_t* sd = scales + (size_t) c * (hd / 32);
                         const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
-                        if (const uint8_t* hit = eg_cache.find(key)) {
+                        if (use_lru) {
+                            if (eg_lru.lookup_split(key, rd, (size_t) hd, sd, (size_t) (hd / 32))) {
+                                ++hits;
+                                continue;
+                            }
+                        } else if (const uint8_t* hit = eg_cache.find(key)) {
                             std::memcpy(rd, hit, (size_t) hd);
                             std::memcpy(sd, hit + hd, (size_t) hd / 32);
                             ++hits;
@@ -17542,7 +17716,9 @@ struct Model::Impl {
                 }
             }
             {
-                std::lock_guard<std::mutex> lk(eg_cache_mu);
+                const bool use_lru = eg_lru.enabled();
+                std::unique_lock<std::mutex> lk(eg_cache_mu, std::defer_lock);
+                if (!use_lru) lk.lock();
                 for (size_t i = 0; i < b.reads.size(); ++i) {
                     const EgRead& r = b.reads[i];
                     if (b.ok[i] == 2) continue;   // sorted duplicate: copied above; only the canonical enters the cache
@@ -17551,7 +17727,9 @@ struct Model::Impl {
                         std::memset(r.scales, 0, (size_t) hd / 32);
                         continue;
                     }
-                    if (uint8_t* c = eg_cache.put(r.key)) {
+                    if (use_lru) {
+                        eg_lru.insert_split(r.key, r.dst, (size_t) hd, r.scales, (size_t) (hd / 32));
+                    } else if (uint8_t* c = eg_cache.put(r.key)) {
                         std::memcpy(c, r.dst, (size_t) hd);
                         std::memcpy(c + hd, r.scales, (size_t) hd / 32);
                     }
@@ -17584,10 +17762,16 @@ struct Model::Impl {
         st.eg_io_ms = (double) eg_io_ns.load() / 1e6;
         st.eg_pf_io_ms = (double) eg_pf_io_ns.load() / 1e6;
         st.eg_pf_wait_ms = (double) eg_pf_wait_ns.load() / 1e6;
-        std::lock_guard<std::mutex> lk(eg_cache_mu);
-        st.eg_cached = (int64_t) eg_cache.size();
-        st.eg_cache_cap = (int64_t) eg_cache.capacity();
-        st.eg_cache_row_bytes = (int64_t) eg_cache.row_bytes();
+        if (eg_lru.enabled()) {
+            st.eg_cached = (int64_t) eg_lru.size();
+            st.eg_cache_cap = (int64_t) eg_lru.capacity();
+            st.eg_cache_row_bytes = (int64_t) eg_lru.entry_bytes();
+        } else {
+            std::lock_guard<std::mutex> lk(eg_cache_mu);
+            st.eg_cached = (int64_t) eg_cache.size();
+            st.eg_cache_cap = (int64_t) eg_cache.capacity();
+            st.eg_cache_row_bytes = (int64_t) eg_cache.row_bytes();
+        }
     }
     // (eg_pre) chunk k of a prompt's plan (`tokens`: the plan's, from its start) - its Engram rows asked for, behind
     // every other read; as many of its first tokens as half the row cache holds (every Engram layer's rows of them)
@@ -17597,12 +17781,13 @@ struct Model::Impl {
             return v == nullptr || std::atoi(v) != 0;
         }();
         eg_ahead_end();
-        if (!on || pk.eg_layers <= 0 || eg_cache.capacity() == 0 || k <= 0 || k >= (int) plan.ends.size()) return;
+        const size_t cap = eg_cache_cap();
+        if (!on || pk.eg_layers <= 0 || cap == 0 || k <= 0 || k >= (int) plan.ends.size()) return;
         const int64_t p0 = plan.at + plan.ends[(size_t) k - 1];
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, nl = pk.eg_layers;
         const size_t per = (size_t) cols * (pk.eg_hd + pk.eg_hd / 32);
         int T = plan.ends[(size_t) k] - plan.ends[(size_t) k - 1];
-        T = (int) std::min<int64_t>(T, (int64_t) (eg_cache.capacity() / 2) / std::max(1, cols * nl));
+        T = (int) std::min<int64_t>(T, (int64_t) (cap / 2) / std::max(1, cols * nl));
         if (T <= 0) return;
         auto a = std::make_unique<EgAhead>();
         a->seq = sq_bound;
@@ -34241,7 +34426,8 @@ struct Model::Impl {
                                       std::max(0, std::atoi(std::getenv("DS4_EG_ZONE_KB"))) : 0;
         static const int eg_prefetch_chunks = std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS") ?
                                               std::max(-1, std::atoi(std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS"))) : -1;
-        if (eg_prefetch_on && devs.size() == 1 && eg_cache.capacity() > 0) {
+        const size_t eg_cap_rows = eg_cache_cap();
+        if (eg_prefetch_on && devs.size() == 1 && eg_cap_rows > 0) {
             std::vector<std::pair<int, int>> units;
             size_t lookups = 0;
             const size_t cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads;
@@ -34280,7 +34466,7 @@ struct Model::Impl {
                 // and the previous one until consumption credits arrive; count every layer and do not assume dedup.
                 return ahead >= nk ? lookups : 2 * eg_layers * cols * max_window_tokens(ahead);
             };
-            const size_t budget = eg_cache.capacity() - eg_cache.capacity() / 4;   // 75%: index/scratch/old rows
+            const size_t budget = eg_cap_rows - eg_cap_rows / 4;   // 75%: index/scratch/old rows
             int eg_ahead = 0;
             size_t window_lookups = 0, limit = budget;
             const char* policy = "auto";
@@ -34307,7 +34493,7 @@ struct Model::Impl {
             } else if (eg_prefetch_chunks == 0) {
                 eg_ahead = nk;   // explicit experiment: whole prompt, guarded by actual capacity rather than the budget
                 window_lookups = lookups;
-                limit = eg_cache.capacity();
+                limit = eg_cap_rows;
                 policy = "explicit whole";
             } else {
                 eg_ahead = std::min(eg_prefetch_chunks, nk);
@@ -34323,7 +34509,7 @@ struct Model::Impl {
                                  "live <= %zu / %zu rows, zone %d KiB, up to %.1f MiB scratch/layer\n",
                                  policy, lm ? "layer-major" : "chunk-major", prefetch->units.size(), chunk,
                                  prefetch->ahead, max_window_tokens(eg_ahead),
-                                 window_lookups, eg_cache.capacity(), eg_zone_kb,
+                                 window_lookups, eg_cap_rows, eg_zone_kb,
                                  (double) max_window_tokens(eg_ahead) * cols * (pk.eg_hd + pk.eg_hd / 32) / 1048576.0);
             }
         }
