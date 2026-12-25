@@ -45,6 +45,9 @@ struct Mat {
     int fmt = 0;
     const void* raw = nullptr;
     int gg_type = 0;   // fmt 4 (maya-ds4's kFmtGG): the ggml block type
+    const uint8_t* sc = nullptr;   // fmt 6 (maya-ds4's kFmtFP8): F8_E8M0 block scales [n/32][ld_s]
+    int ld_s = 0;                  // fmt 5: scale row stride in bytes (k / 32)
+    int row_off = 0;               // fmt 5: starting output row offset for view() slicing
 };
 
 /// Trellis bytes of a k x n matrix at k2 / 2 bits: 16 k2 bytes a 16x16 tile.
@@ -98,6 +101,7 @@ struct ExpertLayout {
     int k2[3] = {0, 0, 0};   // each part's bitrate as twice its K (Mat::k2); gate and up alike
     int cb = 2;
     int fmt = 0;   // 2: a GGUF's MXFP4 expert (maya-ds4's own kernels): trellis[r] = matrix r's offset, [out][in / 32]
+                   // 7: lossless 2-bit E8M0 palette + sorted escape MXFP4 (maya-ds4's kFmtMXFP4P2)
     int gg_type[3] = {0, 0, 0};   // fmt 2: each role's ggml type (0: MXFP4; maya-ds4's expert_type)
 };
 /// The routed experts of one token (the engine's device plan: plan_ptr[i] = the blob in VRAM, 0 = not on the device;
