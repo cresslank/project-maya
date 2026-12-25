@@ -8,6 +8,8 @@
 // --env: run with MAYA_EXL3_NO_VBMI2=1 and assert the VBMI2 kernel starts off.
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +120,164 @@ void run_set(int k2, const std::vector<std::vector<float>>& xs, bool exact, Coun
     kc::exl3_cpu_set_vbmi2_k8(true);
 }
 
+bool run_int8_set(int k2) {
+    std::vector<uint32_t> tr((size_t) (kK / 16) * (kN / 16) * 4 * k2);
+    for (uint32_t& w : tr) w = rnd();
+    std::vector<uint16_t> suh(kK, 0x3c00), svh(kN, 0x3c00);
+    kc::Exl3Part m;
+    m.trellis = tr.data();
+    m.suh = suh.data();
+    m.svh = svh.data();
+    m.k = kK;
+    m.n = kN;
+    m.k2 = k2;
+
+    // 1. Exact integer vectors (max |x| == 127 per 256-input chunk -> scale=1.0, bias=0.0, exact bit-parity vs scalar).
+    std::vector<std::vector<float>> xi(kMaxN, std::vector<float>(kK));
+    for (int i = 0; i < kMaxN; ++i) {
+        for (int j = 0; j < kK; ++j) xi[i][j] = (float) (1 + (int) (rnd() % 8)) * ((rnd() & 1u) ? -1.0f : 1.0f);
+        // Pin max |v| = 127 inside each 16-slice (256-element) chunk & inside [48..304), [304..496), [0..128).
+        xi[i][5] = (i & 1) ? -127.0f : 127.0f;
+        xi[i][256 + 7] = (i & 1) ? 127.0f : -127.0f;
+        xi[i][48 + 3] = 127.0f;
+        xi[i][304 + 9] = -127.0f;
+    }
+    // 2. Random F32 vectors (exercises scale + affine bias correction).
+    std::vector<std::vector<float>> xf(kMaxN, std::vector<float>(kK));
+    for (auto& x : xf)
+        for (float& v : x) v = (float) ((int) (rnd() % 40001) - 20000) / 9973.0f;
+    // 3. Outlier vector (>1/16 nonzero entries round to 0 -> must trigger exact F32 fallback).
+    std::vector<std::vector<float>> xo(kMaxN, std::vector<float>(kK, 0.1f));
+    for (int i = 0; i < kMaxN; ++i) {
+        xo[i][11] = 100.0f;
+        xo[i][256 + 13] = -100.0f;
+        xo[i][48 + 11] = 100.0f;
+        xo[i][304 + 13] = -100.0f;
+    }
+    // 4. All-zero vector.
+    std::vector<std::vector<float>> xz(kMaxN, std::vector<float>(kK, 0.0f));
+
+    const int ranges[4][2] = {{0, 16}, {0, 8}, {0, kK / 16}, {3, kK / 16 - 1}};
+    std::vector<float> ref((size_t) kMaxN * kN), out_i8((size_t) kMaxN * kN), out_sp((size_t) kMaxN * kN);
+    std::vector<float> out_f32((size_t) kMaxN * kN);
+    float *rp[kMaxN], *ip[kMaxN], *sp[kMaxN], *fp[kMaxN];
+    const float *xip[kMaxN], *xfp[kMaxN], *xop[kMaxN], *xzp[kMaxN];
+    for (int i = 0; i < kMaxN; ++i) {
+        rp[i] = ref.data() + (size_t) i * kN;
+        ip[i] = out_i8.data() + (size_t) i * kN;
+        sp[i] = out_sp.data() + (size_t) i * kN;
+        fp[i] = out_f32.data() + (size_t) i * kN;
+        xip[i] = xi[i].data();
+        xfp[i] = xf[i].data();
+        xop[i] = xo[i].data();
+        xzp[i] = xz[i].data();
+    }
+
+    size_t int_diff = 0, split_diff = 0, wide_diff = 0, zero_bad = 0;
+    double max_rel = 0.0;
+    kc::exl3_cpu_set_vbmi2_k8(true);
+
+    for (const auto& rg : ranges) {
+        const int ks0 = rg[0], ks1 = rg[1];
+        // Scalar exact reference for integer vectors
+        poison(ref);
+        for (int b = 0; b < kNB; ++b) {
+            float* sbp[kMaxN];
+            for (int i = 0; i < kMaxN; ++i) sbp[i] = rp[i] + b * 128;
+            if (!kc::exl3_cpu_band_acc_on(0, m, xip, kMaxN, b * 128, ks0, ks1, sbp)) std::abort();
+        }
+        for (int n = 1; n <= kMaxN; ++n) {
+            // Exact integer bit-parity
+            kc::exl3_cpu_set_int8(true);
+            poison(out_i8);
+            if (n == 1) kc::exl3_cpu_rows_acc(m, xip[0], ks0, ks1, ip[0]);
+            else kc::exl3_cpu_rows_acc_n(m, xip, n, ks0, ks1, ip);
+            poison(out_sp);
+            kc::exl3_cpu_rows_acc_cols_n(m, xip, n, ks0, ks1, 0, 128, sp);
+            kc::exl3_cpu_rows_acc_cols_n(m, xip, n, ks0, ks1, 128, kN, sp);
+            for (int i = 0; i < n; ++i) {
+                int_diff += differ(rp[i], ip[i], kN);
+                split_diff += differ(ip[i], sp[i], kN);
+            }
+
+            // Random F32 accuracy (band_out) + split-col bit-exactness
+            kc::exl3_cpu_set_int8(false);
+            poison(out_f32);
+            if (n == 1) kc::exl3_cpu_rows_acc(m, xfp[0], ks0, ks1, fp[0]);
+            else kc::exl3_cpu_rows_acc_n(m, xfp, n, ks0, ks1, fp);
+            kc::exl3_cpu_set_int8(true);
+            poison(out_i8);
+            if (n == 1) kc::exl3_cpu_rows_acc(m, xfp[0], ks0, ks1, ip[0]);
+            else kc::exl3_cpu_rows_acc_n(m, xfp, n, ks0, ks1, ip);
+            poison(out_sp);
+            kc::exl3_cpu_rows_acc_cols_n(m, xfp, n, ks0, ks1, 0, 128, sp);
+            kc::exl3_cpu_rows_acc_cols_n(m, xfp, n, ks0, ks1, 128, kN, sp);
+            for (int i = 0; i < n; ++i) {
+                split_diff += differ(ip[i], sp[i], kN);
+                double xsum = 0.0;
+                for (int k = ks0 * 16; k < ks1 * 16; ++k) xsum += (double) xfp[i][k];
+                double num = 0.0, den = 0.0;
+                for (int b = 0; b < kNB; ++b) {
+                    float yf[128], yi[128];
+                    kc::exl3_cpu_band_out(m, fp[i] + b * 128, (float) xsum, b * 128, yf);
+                    kc::exl3_cpu_band_out(m, ip[i] + b * 128, (float) xsum, b * 128, yi);
+                    for (int c = 0; c < 128; ++c) {
+                        const double d = (double) yi[c] - (double) yf[c];
+                        num += d * d;
+                        den += (double) yf[c] * (double) yf[c];
+                    }
+                }
+                const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+                if (rel > max_rel) max_rel = rel;
+            }
+
+            // Wide-row outlier fallback (bit-exact vs F32 VBMI2 chunk-by-chunk across single & multi-chunk)
+            kc::exl3_cpu_set_int8(false);
+            poison(out_f32);
+            if (ks1 - ks0 <= 16) {
+                if (n == 1) kc::exl3_cpu_rows_acc(m, xop[0], ks0, ks1, fp[0]);
+                else kc::exl3_cpu_rows_acc_n(m, xop, n, ks0, ks1, fp);
+            } else {
+                std::vector<float> tmp_c((size_t) n * kN);
+                float* tp[kMaxN];
+                for (int i = 0; i < n; ++i) {
+                    tp[i] = tmp_c.data() + (size_t) i * kN;
+                    std::memset(fp[i], 0, (size_t) kN * sizeof(float));
+                }
+                for (int kc0 = ks0; kc0 < ks1; kc0 += 16) {
+                    const int kc1 = std::min(ks1, kc0 + 16);
+                    if (n == 1) kc::exl3_cpu_rows_acc(m, xop[0], kc0, kc1, tp[0]);
+                    else kc::exl3_cpu_rows_acc_n(m, xop, n, kc0, kc1, tp);
+                    if (kc0 == ks0) {
+                        for (int i = 0; i < n; ++i) std::memcpy(fp[i], tp[i], (size_t) kN * sizeof(float));
+                    } else {
+                        for (int i = 0; i < n; ++i)
+                            for (int c = 0; c < kN; ++c) fp[i][c] += tp[i][c];
+                    }
+                }
+            }
+            kc::exl3_cpu_set_int8(true);
+            poison(out_i8);
+            if (n == 1) kc::exl3_cpu_rows_acc(m, xop[0], ks0, ks1, ip[0]);
+            else kc::exl3_cpu_rows_acc_n(m, xop, n, ks0, ks1, ip);
+            for (int i = 0; i < n; ++i) wide_diff += differ(fp[i], ip[i], kN);
+
+            // All-zero input
+            poison(out_i8);
+            if (n == 1) kc::exl3_cpu_rows_acc(m, xzp[0], ks0, ks1, ip[0]);
+            else kc::exl3_cpu_rows_acc_n(m, xzp, n, ks0, ks1, ip);
+            for (int i = 0; i < n; ++i)
+                for (int c = 0; c < kN; ++c)
+                    if (ip[i][c] != 0.0f || !std::isfinite(ip[i][c])) ++zero_bad;
+        }
+    }
+    kc::exl3_cpu_set_int8(false);
+    const bool ok = (int_diff == 0 && split_diff == 0 && wide_diff == 0 && zero_bad == 0 && max_rel < 0.015);
+    std::printf("  int8 K2=%d N=1..%d  int_diff %zu split_diff %zu wide_diff %zu zero_bad %zu max_rel %.5f  %s\n",
+                k2, kMaxN, int_diff, split_diff, wide_diff, zero_bad, max_rel, ok ? "ok" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -187,5 +347,12 @@ int main(int argc, char** argv) {
     }
     std::printf("exl3_cpu_vbmi2_test: %zu outputs compared, %zu differ: %s\n", tot_cmp, tot_diff,
                 fail == 0 ? "ok" : "FAIL");
+    if (kc::exl3_cpu_int8()) {
+        std::printf("  exl3_cpu_int8() defaulted ON  FAIL (must default off)\n");
+        ++fail;
+    }
+    for (int k2 : {4, 5, 6, 8}) {
+        if (!run_int8_set(k2)) ++fail;
+    }
     return fail == 0 ? 0 : 1;
 }
