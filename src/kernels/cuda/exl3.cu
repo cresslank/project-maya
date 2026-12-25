@@ -4071,6 +4071,7 @@ __global__ void __launch_bounds__(kThreads, 2) gate_up_kernel(const GArgs a) {
 // host/launcher-only pointers so kernel parameters stay far under the 4 KB Pascal (sm_6x) limit.
 struct KSet {
     const uint8_t* wbase;
+    const unsigned long long* eptr;
     size_t stride;
     ExpertLayout lay;
     const int* bounds;
@@ -4078,7 +4079,7 @@ struct KSet {
     float limit;
 };
 static KSet kset(const SetArgs& a) {
-    return KSet{a.wbase, a.stride, a.lay, a.bounds, a.row0, a.n_embd, a.n_ff, a.limit};
+    return KSet{a.wbase, a.eptr, a.stride, a.lay, a.bounds, a.row0, a.n_embd, a.n_ff, a.limit};
 }
 static_assert(sizeof(KSet) + 5 * sizeof(void*) + 3 * sizeof(int) <= 4096,
               "hip_set_kernel / wmma_set_kernel parameters must fit the 4 KB Pascal (sm_6x) allows");

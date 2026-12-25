@@ -29578,8 +29578,9 @@ struct Model::Impl {
                 cp->sync.done_seq[sl].store(seq, std::memory_order_release);
             }
         } cpu_slot_guard;
+        const bool use_el = kv_elastic && L0.n_el_live > 0 && L0.el_base != nullptr && !hpp;
         const int hp_v0 = L0.pv_n + (int) L0.host_list.size();
-        const int n_vs = hp_v0 + (hpp ? L0.hp_n : 0);
+        const int n_vs = hp_v0 + (hpp ? L0.hp_n : use_el ? L0.n_el_live : 0);
         const Chunk& c_m0 = *chunks[(size_t) member(L0, 0).dev];
         const bool rhp_any = rh_p_ok(L0, c_m0, T);
         const bool hpp_any = hp_layer_ok(L0, c_m0);
@@ -29905,9 +29906,6 @@ struct Model::Impl {
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
         if (hpp && !side && !hp_ensure(*stage, d, c.C, err)) return false;
-        const bool use_el = kv_elastic && L0.n_el_live > 0 && L0.el_base != nullptr && !hpp;
-        const int hp_v0 = L0.pv_n + (int) L0.host_list.size();
-        const int n_vs = hp_v0 + (hpp ? L0.hp_n : use_el ? L0.n_el_live : 0);
         if (l.n_exp <= 512) {
             VsPack512 vp{};
             std::memcpy(vp.v, l.vs_pin, (size_t) l.n_exp * 4);
@@ -30458,7 +30456,6 @@ struct Model::Impl {
                     else if (use_hp && l.hp_slot[(size_t) e] >= 0) x.vs_pin[e] = hp_v0 + l.hp_slot[(size_t) e];
                     else if (use_el && l.slot[(size_t) e] >= l.n_slots && l.slot[(size_t) e] < l.n_slots + l.n_el_live)
                         x.vs_pin[e] = hp_v0 + (l.slot[(size_t) e] - l.n_slots);
-                    else x.vs_pin[e] = l.pv_n + j++;
                 }
                 for (size_t j = 0; j < l.host_list.size(); ++j)
                     x.vs_pin[l.host_list[j]] = l.pv_n + (int) j;
