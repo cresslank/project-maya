@@ -139,7 +139,7 @@ static void test_config_parsing() {
                def.decay_every == 128 && def.admit_min == 2.0f && def.promote_margin == 1.0f && !def.stats,
            "default config");
 
-    for (int m = 1; m <= 3; ++m) {
+    for (int m = 1; m <= 5; ++m) {
         const std::string ms = std::to_string(m);
         const Ccd0Config cm = ccd0_config_from_env([&](const char* k) -> const char* {
             return std::strcmp(k, "DS4_CPU_CCD0_WARM") == 0 ? ms.c_str() : nullptr;
@@ -147,7 +147,7 @@ static void test_config_parsing() {
         expect(cm.enabled && cm.mode == static_cast<Ccd0Mode>(m), "mode " + ms + " parsed");
     }
 
-    for (const char* bad_m : {"0", "4", "-1", "1x", "abc", ""}) {
+    for (const char* bad_m : {"0", "6", "-1", "1x", "abc", ""}) {
         const Ccd0Config cm = ccd0_config_from_env([&](const char* k) -> const char* {
             return std::strcmp(k, "DS4_CPU_CCD0_WARM") == 0 ? bad_m : nullptr;
         });
@@ -155,20 +155,21 @@ static void test_config_parsing() {
     }
 
     std::map<std::string, std::string> env = {
-        {"DS4_CPU_CCD0_WARM", "1"},
+        {"DS4_CPU_CCD0_WARM", "5"},
         {"DS4_CPU_CCD0_SLOTS", "7"},
         {"DS4_CPU_CCD0_COLD_SPILL", "12"},
         {"DS4_CPU_CCD0_DECAY", "64"},
         {"DS4_CPU_CCD0_ADMIT", "3.0"},
         {"DS4_CPU_CCD0_MARGIN", "1.5"},
         {"DS4_CPU_CCD0_STATS", "1"},
+        {"DS4_CPU_CCD0_SEED_PROFILE", "1"},
     };
     const Ccd0Config c = ccd0_config_from_env([&](const char* k) -> const char* {
         auto it = env.find(k);
         return it == env.end() ? nullptr : it->second.c_str();
     });
-    expect(c.enabled && c.mode == Ccd0Mode::Split && c.slots == 7 && c.cold_spill == 12 && c.decay_every == 64 &&
-               c.admit_min == 3.0f && c.promote_margin == 1.5f && c.stats,
+    expect(c.enabled && c.mode == Ccd0Mode::WarmPlusShard && c.slots == 7 && c.cold_spill == 12 && c.decay_every == 64 &&
+               c.admit_min == 3.0f && c.promote_margin == 1.5f && c.stats && c.seed_profile,
            "custom config");
 
     std::map<std::string, std::string> bad_env = {
@@ -241,6 +242,50 @@ static void test_warm_tracker() {
     expect(tr2.stats().evictions >= 6, "old warm set evicted after decay");
     for (int e = 10; e < 16; ++e) expect(tr2.is_warm(0, e), "new working set promoted to CCD0");
     for (int e = 0; e < 6; ++e) expect(!tr2.is_warm(0, e), "old working set demoted");
+
+    // Profile seeding: deduplicates, clamps at cfg.slots, and gives immediate warm hit on first access.
+    Ccd0WarmTracker tr_seed(cfg);
+    std::vector<std::pair<int, int>> seed_pairs = {
+        {1, 10}, {2, 20}, {1, 10}, {3, 30}, {4, 40}, {5, 50}, {6, 60}, {7, 70}, {8, 80}};
+    const int seeded = tr_seed.seed_warm(seed_pairs);
+    expect(seeded == 6 && tr_seed.stats().warm_count == 6, "seed_warm deduplicates and clamps at slots");
+    expect(tr_seed.is_warm(1, 10) && tr_seed.is_warm(6, 60) && !tr_seed.is_warm(7, 70), "seed_warm entries active");
+    LaneEnt sb[2];
+    sb[0].e = 10; sb[0].n = 1; sb[0].slot0 = 0;
+    sb[1].e = 99; sb[1].n = 1; sb[1].slot0 = 1;
+    std::vector<LaneEnt> sw, sc;
+    tr_seed.classify_and_record_batch(1, sb, 2, sw, sc);
+    expect(sw.size() == 1 && sw[0].e == 10 && sc.size() == 1 && sc[0].e == 99 && tr_seed.stats().warm_hits == 1,
+           "seeded expert hits warm on first access");
+}
+
+static void test_shard_entries() {
+    std::vector<LaneEnt> b0, b1;
+    // ne == 1 must go strictly to tier 1 (CCD1)
+    LaneEnt one;
+    one.e = 42; one.n = 3; one.slot0 = 0;
+    shard_entries_by_tokens(&one, 1, b0, b1);
+    expect(b0.empty() && b1.size() == 1 && b1[0].e == 42, "ne=1 routed strictly to CCD1");
+
+    // ne = 2..12: balanced disjoint union preserving every LaneEnt
+    for (int ne = 2; ne <= 12; ++ne) {
+        std::vector<LaneEnt> ents((size_t) ne);
+        int total_toks = 0;
+        for (int i = 0; i < ne; ++i) {
+            ents[(size_t) i].e = i + 1;
+            ents[(size_t) i].n = 1 + ((i * 5 + 3) % 8);
+            ents[(size_t) i].slot0 = total_toks;
+            total_toks += ents[(size_t) i].n;
+        }
+        shard_entries_by_tokens(ents.data(), ne, b0, b1);
+        expect(!b0.empty() && !b1.empty() && (int) (b0.size() + b1.size()) == ne, "shard disjoint non-empty union");
+        int w0 = 0, w1 = 0;
+        std::vector<int> seen((size_t) ne + 1, 0);
+        for (const LaneEnt& x : b0) { w0 += x.n; ++seen[(size_t) x.e]; }
+        for (const LaneEnt& x : b1) { w1 += x.n; ++seen[(size_t) x.e]; }
+        for (int i = 1; i <= ne; ++i) expect(seen[(size_t) i] == 1, "each entry appears exactly once");
+        expect(w0 + w1 == total_toks && std::abs(w0 - w1) <= 8, "LPT token balance holds");
+    }
 }
 
 static void test_pool_tier_isolation() {
@@ -428,42 +473,49 @@ static void test_exl3_bit_exact_parity() {
             batches.push_back(b);
         }
 
-        for (const bool flow : {false, true})
-            for (const int split_w : {0, 8})
-                for (const int cold_spill : {0, 1})
-                    for (const auto& b : batches) {
-                        int rows = 0;
-                        for (const LaneEnt& en : b) rows = std::max(rows, en.slot0 + en.n);
+        for (const Ccd0Mode mode : {Ccd0Mode::Split, Ccd0Mode::CcdShard, Ccd0Mode::WarmPlusShard})
+            for (const bool flow : {false, true})
+                for (const int split_w : {0, 8})
+                    for (const int cold_spill : {0, 1})
+                        for (const auto& b : batches) {
+                            if (mode != Ccd0Mode::Split && cold_spill != 0) continue;
+                            int rows = 0;
+                            for (const LaneEnt& en : b) rows = std::max(rows, en.slot0 + en.n);
 
-                        // Reference baseline (DS4_CPU_CCD0_WARM=0)
-                        c.split_w = 0;
-                        poison();
-                        exl3_experts(c, x.data(), E, b.data(), (int) b.size(), part, nodes, nophase, false);
-                        std::vector<float> ref(yd.begin(), yd.begin() + (size_t) rows * E);
+                            // Reference baseline (DS4_CPU_CCD0_WARM=0)
+                            c.split_w = 0;
+                            poison();
+                            exl3_experts(c, x.data(), E, b.data(), (int) b.size(), part, nodes, nophase, false);
+                            std::vector<float> ref(yd.begin(), yd.begin() + (size_t) rows * E);
 
-                        // Candidate (DS4_CPU_CCD0_WARM=1) with experts 0,1,2 warmed
-                        Ccd0Config cfg;
-                        cfg.enabled = true;
-                        cfg.slots = 6;
-                        cfg.cold_spill = cold_spill;
-                        Ccd0WarmTracker tracker(cfg);
-                        for (int r = 0; r < 3; ++r)
-                            for (int e = 0; e < 3; ++e) tracker.record(0, e, tracker.is_warm(0, e));
+                            // Candidate (mode 1/4/5) with experts 0,1,2 warmed
+                            Ccd0Config cfg;
+                            cfg.enabled = true;
+                            cfg.mode = mode;
+                            cfg.slots = 6;
+                            cfg.cold_spill = cold_spill;
+                            Ccd0WarmTracker tracker(cfg);
+                            if (mode != Ccd0Mode::CcdShard) {
+                                for (int r = 0; r < 3; ++r)
+                                    for (int e = 0; e < 3; ++e) tracker.record(0, e, tracker.is_warm(0, e));
+                            }
 
-                        c.split_w = split_w;
-                        poison();
-                        exl3_experts_ccd0(c, x.data(), E, b.data(), (int) b.size(), part, pool, nophase, flow,
-                                          tracker, 0);
-                        ++cases;
-                        if (std::memcmp(ref.data(), yd.data(), ref.size() * sizeof(float)) != 0) {
-                            ++diffs;
-                            size_t idx = 0;
-                            while (idx < ref.size() && std::memcmp(&ref[idx], &yd[idx], 4) == 0) ++idx;
-                            std::fprintf(stderr,
-                                         "PARITY FAIL k2=%d flow=%d split_w=%d spill=%d ne=%zu idx=%zu: ref=%.9g got=%.9g\n",
-                                         k2, (int) flow, split_w, cold_spill, b.size(), idx, ref[idx], yd[idx]);
+                            c.split_w = split_w;
+                            poison();
+                            exl3_experts_ccd0(c, x.data(), E, b.data(), (int) b.size(), part, pool, nophase, flow,
+                                              tracker, 0);
+                            ++cases;
+                            if (std::memcmp(ref.data(), yd.data(), ref.size() * sizeof(float)) != 0) {
+                                ++diffs;
+                                size_t idx = 0;
+                                while (idx < ref.size() && std::memcmp(&ref[idx], &yd[idx], 4) == 0) ++idx;
+                                std::fprintf(stderr,
+                                             "PARITY FAIL mode=%d k2=%d flow=%d split_w=%d spill=%d ne=%zu idx=%zu: "
+                                             "ref=%.9g got=%.9g\n",
+                                             (int) mode, k2, (int) flow, split_w, cold_spill, b.size(), idx,
+                                             ref[idx], yd[idx]);
+                            }
                         }
-                    }
 
         // Single-tier pool regression check (#42 P1 #4): must fall back to untiered exl3_experts without deadlocking
         // and preserve bit-exact output.
@@ -503,6 +555,7 @@ int main() {
     test_topology_detection();
     test_config_parsing();
     test_warm_tracker();
+    test_shard_entries();
     test_pool_tier_isolation();
     test_exl3_bit_exact_parity();
     std::printf("%s\n", g_fail == 0 ? "ds4_cpu_ccd0_test: ok" : "ds4_cpu_ccd0_test: FAIL");

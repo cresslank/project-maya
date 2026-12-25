@@ -7915,6 +7915,7 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: CPU row checks prepared at load for %zu CPU weight types (DS4_CPU_PREPARE_ROWS)\n", types.size());
         }
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
+        seed_ccd0_from_profile();
         // (DS4_LANE_PARITY: the prompt path by the prompt's length unless DS4_PROMPT_PICK says otherwise - the timed choice
         //  goes by this run's speeds and the page cache, and the flow and the windows round differently, so a prompt's
         //  logits would follow the history and the placement again)
@@ -15074,7 +15075,7 @@ struct Model::Impl {
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
             std::vector<int> tiers;
-            if (X == 0 && NH == 1 && ccd0_cfg.mode == Ccd0Mode::Split && l3_topo.asymmetric) {
+            if (X == 0 && NH == 1 && ccd0_mode_tiered(ccd0_cfg.mode) && l3_topo.asymmetric) {
                 tiers.reserve((size_t) nw);
                 for (int i = 0; i < nw; ++i) {
                     const int t = l3_topo.tier_of(v[(size_t) i]);
@@ -15111,16 +15112,18 @@ struct Model::Impl {
         lane_name = cfgs[pick].name;
         pools = pools_for(cfgs[pick]);
         if (ccd0_cfg.enabled) {
-            if (ccd0_cfg.mode == Ccd0Mode::Split && NH == 1 && l3_topo.asymmetric && !pools.empty() &&
+            if (ccd0_mode_tiered(ccd0_cfg.mode) && NH == 1 && l3_topo.asymmetric && !pools.empty() &&
                 pools[0]->tier_size(0) > 0 && pools[0]->tier_size(1) > 0) {
                 ccd0_warm = std::make_unique<Ccd0WarmTracker>(ccd0_cfg);
                 std::fprintf(stderr,
-                             "ds4: CPU lane CCD0 V-Cache pinning on (DS4_CPU_CCD0_WARM=1 split): CCD0 %d thr (%.0f MiB L3), "
-                             "CCD1 %d thr (%.0f MiB L3), slots=%d cold_spill=%d decay=%d admit=%.2f margin=%.2f\n",
+                             "ds4: CPU lane CCD0 V-Cache pinning on (DS4_CPU_CCD0_WARM=%d %s): CCD0 %d thr (%.0f MiB L3), "
+                             "CCD1 %d thr (%.0f MiB L3), slots=%d cold_spill=%d decay=%d admit=%.2f margin=%.2f "
+                             "seed_profile=%d\n",
+                             (int) ccd0_cfg.mode, ccd0_mode_name(ccd0_cfg.mode),
                              pools[0]->tier_size(0), (double) l3_topo.ccd0_l3_bytes / (1024.0 * 1024.0),
                              pools[0]->tier_size(1), (double) l3_topo.ccd1_l3_bytes / (1024.0 * 1024.0),
                              ccd0_cfg.slots, ccd0_cfg.cold_spill, ccd0_cfg.decay_every, (double) ccd0_cfg.admit_min,
-                             (double) ccd0_cfg.promote_margin);
+                             (double) ccd0_cfg.promote_margin, (int) ccd0_cfg.seed_profile);
             } else if ((ccd0_cfg.mode == Ccd0Mode::Ccd0Cores || ccd0_cfg.mode == Ccd0Mode::Ccd0Smt) && NH == 1 &&
                        l3_topo.asymmetric && !pools.empty()) {
                 std::fprintf(stderr,
@@ -15251,13 +15254,58 @@ struct Model::Impl {
             lane_name = cfgs[pick].name;
         }
         cand.clear();   // (the others' workers stopped)
-        if (saved_ccd0_warm && ccd0_cfg.mode == Ccd0Mode::Split && NH == 1 && l3_topo.asymmetric &&
+        if (saved_ccd0_warm && ccd0_mode_tiered(ccd0_cfg.mode) && NH == 1 && l3_topo.asymmetric &&
             !pools.empty() && pools[0]->tier_size(0) > 0 && pools[0]->tier_size(1) > 0) {
             saved_ccd0_warm->reset();
             ccd0_warm = std::move(saved_ccd0_warm);
         }
         std::fprintf(stderr, "ds4: CPU lane: %s, %d threads (measured, %d experts of one token a call: %s)\n",
                      lane_name.c_str(), cpu_threads(), kPer, lane_report.c_str());
+    }
+
+    // DS4_CPU_CCD0_SEED_PROFILE=1: seed CCD0's warm boundary set directly with the top-K non-VRAM trunk experts
+    // ranked by normalized per-layer profile share after place_experts() and tune_lane().
+    void seed_ccd0_from_profile() {
+        if (!ccd0_warm || !ccd0_cfg.seed_profile || ccd0_cfg.mode == Ccd0Mode::CcdShard || prof.empty()) return;
+        struct Cand {
+            double share;
+            int il;
+            int e;
+        };
+        std::vector<Cand> cands;
+        for (const Layer& l : L) {
+            if (l.mtp || l.n_vram >= l.n_exp) continue;
+            const size_t base = (size_t) l.il * (size_t) g.n_exp;
+            if (base + (size_t) l.n_exp > prof.size()) continue;
+            double lsum = 0.0;
+            for (int e = 0; e < l.n_exp; ++e) lsum += (double) prof[base + (size_t) e];
+            if (lsum <= 0.0) continue;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0) continue;
+                const uint32_t cnt = prof[base + (size_t) e];
+                if (cnt == 0) continue;
+                cands.push_back({(double) cnt / lsum, l.il, e});
+            }
+        }
+        if (cands.empty()) return;
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.share != b.share) return a.share > b.share;
+            if (a.il != b.il) return a.il < b.il;
+            return a.e < b.e;
+        });
+        const size_t take = std::min<size_t>((size_t) ccd0_cfg.slots, cands.size());
+        std::vector<std::pair<int, int>> pairs;
+        pairs.reserve(take);
+        std::string list;
+        for (size_t i = 0; i < take; ++i) {
+            pairs.emplace_back(cands[i].il, cands[i].e);
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "%sL%d:e%d(%.3f%%)", i ? ", " : "", cands[i].il, cands[i].e,
+                          100.0 * cands[i].share);
+            list += buf;
+        }
+        const int seeded = ccd0_warm->seed_warm(pairs);
+        std::fprintf(stderr, "ds4: CCD0 V-Cache seeded %d boundary experts from profile: %s\n", seeded, list.c_str());
     }
 
     // DS4_MULTI_ATTN (--parallel; on unless =0): a multi step's attention for all its rows in one launch a step where
