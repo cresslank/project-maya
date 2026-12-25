@@ -90,6 +90,96 @@ int main() {
         CHECK(zero_slab.grow_to(pool, 2 * G, why), why.c_str());
         CHECK(zero_slab.mapped_bytes() == 2 * G, "zero_slab regrew to 2*G");
     }
+    pool.release_free();
+
+    // 2. Multi-GPU independent ChunkPools, lockstep grow/shrink/teleport, and cross-device guard (<16 MiB total)
+    if (n_dev >= 2) {
+        std::vector<maya::ds4::kv_vmm::ChunkPool> pools(2);
+        CHECK(pools[0].init(0, why), why.c_str());
+        CHECK(pools[1].init(1, why), why.c_str());
+        if (!g_fail) {
+            const size_t G0 = pools[0].gran, G1 = pools[1].gran;
+            std::vector<maya::ds4::kv_vmm::ElasticBuf> kvs(2);
+            std::vector<maya::ds4::kv_vmm::ExpertSlab> slabs(2);
+            CHECK(kvs[0].init(pools[0], 4 * G0, 1 * G0, why), why.c_str());
+            CHECK(kvs[1].init(pools[1], 4 * G1, 1 * G1, why), why.c_str());
+            CHECK(slabs[0].init(pools[0], 3 * G0, 0, why), why.c_str());
+            CHECK(slabs[1].init(pools[1], 3 * G1, 0, why), why.c_str());
+            CHECK(kvs[0].dev == 0 && kvs[1].dev == 1, "ElasticBuf dev ids");
+            CHECK(slabs[0].dev == 0 && slabs[1].dev == 1, "ExpertSlab dev ids");
+
+            // Cross-device mismatch must fail cleanly (never teleport GPU0 handle to GPU1)
+            CHECK(slabs[0].shrink_to(pools[1], 0) == 0, "cross-device slab shrink rejected");
+            CHECK(!kvs[0].grow_to(pools[1], 2 * G0, why), "cross-device kv grow rejected");
+            CHECK(!slabs[1].grow_to(pools[0], 3 * G1, why), "cross-device slab grow rejected");
+
+            // Distinct device-resident patterns on GPU 0 and GPU 1
+            std::vector<uint32_t> pat0(G0 / 4, 0xDEADBEEFu), pat1(G1 / 4, 0xCAFEBABEu);
+            std::vector<uint32_t> sp0(G0 / 4, 0x11223344u), sp1(G1 / 4, 0x55667788u);
+            CHECK(cudaSetDevice(0) == cudaSuccess &&
+                      cudaMemcpy(kvs[0].ptr, pat0.data(), G0, cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(slabs[0].ptr, sp0.data(), G0, cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaDeviceSynchronize() == cudaSuccess,
+                  "write GPU 0 initial patterns");
+            CHECK(cudaSetDevice(1) == cudaSuccess &&
+                      cudaMemcpy(kvs[1].ptr, pat1.data(), G1, cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(slabs[1].ptr, sp1.data(), G1, cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaDeviceSynchronize() == cudaSuccess,
+                  "write GPU 1 initial patterns");
+
+            // Lockstep teleport: shrink both slabs by 2 chunks -> grow both KV buffers to 3 chunks
+            CHECK(slabs[0].shrink_to(pools[0], 1 * G0) == 2, "GPU 0 slab freed 2 chunks");
+            CHECK(slabs[1].shrink_to(pools[1], 1 * G1) == 2, "GPU 1 slab freed 2 chunks");
+            CHECK(pools[0].free_h.size() == 2 && pools[1].free_h.size() == 2, "both pools hold 2 chunks");
+            CHECK(kvs[0].grow_to(pools[0], 3 * G0, why), why.c_str());
+            CHECK(kvs[1].grow_to(pools[1], 3 * G1, why), why.c_str());
+            CHECK(kvs[0].mapped_bytes() == 3 * G0 && kvs[1].mapped_bytes() == 3 * G1, "both KVs grew to 3*G");
+            CHECK(pools[0].free_h.empty() && pools[1].free_h.empty(), "both pools drained");
+
+            // Verify chunk 0 preserved and newly grown chunk 2 zeroed on both devices
+            std::vector<uint32_t> g0_c0(G0 / 4, 0), g0_c2(G0 / 4, 0xFFFFFFFFu);
+            std::vector<uint32_t> g1_c0(G1 / 4, 0), g1_c2(G1 / 4, 0xFFFFFFFFu);
+            CHECK(cudaSetDevice(0) == cudaSuccess &&
+                      cudaMemcpy(g0_c0.data(), kvs[0].ptr, G0, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(g0_c2.data(), (uint8_t*) kvs[0].ptr + 2 * G0, G0, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "readback GPU 0 kv");
+            CHECK(cudaSetDevice(1) == cudaSuccess &&
+                      cudaMemcpy(g1_c0.data(), kvs[1].ptr, G1, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(g1_c2.data(), (uint8_t*) kvs[1].ptr + 2 * G1, G1, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "readback GPU 1 kv");
+            CHECK(g0_c0[0] == 0xDEADBEEFu && g0_c0.back() == 0xDEADBEEFu && g0_c2[0] == 0u && g0_c2.back() == 0u,
+                  "GPU 0 kv preserved + tail zeroed");
+            CHECK(g1_c0[0] == 0xCAFEBABEu && g1_c0.back() == 0xCAFEBABEu && g1_c2[0] == 0u && g1_c2.back() == 0u,
+                  "GPU 1 kv preserved + tail zeroed");
+
+            // Lockstep shrink KVs back to 1*G and regrow both slabs back to 3*G
+            CHECK(kvs[0].shrink_to(pools[0], 1 * G0) == 2, "GPU 0 kv shrink freed 2 chunks");
+            CHECK(kvs[1].shrink_to(pools[1], 1 * G1) == 2, "GPU 1 kv shrink freed 2 chunks");
+            CHECK(slabs[0].grow_to(pools[0], 3 * G0, why), why.c_str());
+            CHECK(slabs[1].grow_to(pools[1], 3 * G1, why), why.c_str());
+            CHECK(slabs[0].mapped_bytes() == 3 * G0 && slabs[1].mapped_bytes() == 3 * G1, "both slabs regrew");
+            CHECK(pools[0].free_h.empty() && pools[1].free_h.empty(), "both pools empty after regrow");
+
+            // Verify slab chunk 0 preserved and regrown chunk 2 writable on both GPUs
+            std::vector<uint32_t> s0_got(G0 / 4, 0), s1_got(G1 / 4, 0);
+            CHECK(cudaSetDevice(0) == cudaSuccess &&
+                      cudaMemcpy(s0_got.data(), slabs[0].ptr, G0, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy((uint8_t*) slabs[0].ptr + 2 * G0, pat0.data(), G0, cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaDeviceSynchronize() == cudaSuccess,
+                  "verify GPU 0 slab restore");
+            CHECK(cudaSetDevice(1) == cudaSuccess &&
+                      cudaMemcpy(s1_got.data(), slabs[1].ptr, G1, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy((uint8_t*) slabs[1].ptr + 2 * G1, pat1.data(), G1, cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaDeviceSynchronize() == cudaSuccess,
+                  "verify GPU 1 slab restore");
+            CHECK(s0_got[0] == 0x11223344u && s0_got.back() == 0x11223344u, "GPU 0 slab prefix intact");
+            CHECK(s1_got[0] == 0x55667788u && s1_got.back() == 0x55667788u, "GPU 1 slab prefix intact");
+            (void) cudaSetDevice(0);
+            std::printf("ds4_kv_vmm_test: 2-GPU lockstep teleport verified (dev 0 & 1)\n");
+        }
+    } else {
+        std::printf("ds4_kv_vmm_test: < 2 CUDA devices (%d), skipping 2-GPU subtest\n", n_dev);
+    }
 
     CHECK(cudaGetLastError() == cudaSuccess, "no sticky CUDA error");
     std::printf("ds4_kv_vmm_test: %s\n", g_fail ? "FAILED" : "OK");
