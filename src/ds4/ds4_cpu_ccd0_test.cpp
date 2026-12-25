@@ -464,6 +464,35 @@ static void test_exl3_bit_exact_parity() {
                                          k2, (int) flow, split_w, cold_spill, b.size(), idx, ref[idx], yd[idx]);
                         }
                     }
+
+        // Single-tier pool regression check (#42 P1 #4): must fall back to untiered exl3_experts without deadlocking
+        // and preserve bit-exact output.
+        {
+            Pool single_tier(3, {}, 200, {0, 0, 0});
+            single_tier.set_caller_tier(0);
+            expect(single_tier.tier_size(0) == 4 && single_tier.tier_size(1) == 0, "single-tier pool sizes 4 and 0");
+            const auto& b = batches[2];
+            int rows = 0;
+            for (const LaneEnt& en : b) rows = std::max(rows, en.slot0 + en.n);
+            c.split_w = 0;
+            poison();
+            exl3_experts(c, x.data(), E, b.data(), (int) b.size(), part, nodes, nophase, false);
+            std::vector<float> ref(yd.begin(), yd.begin() + (size_t) rows * E);
+
+            Ccd0Config cfg;
+            cfg.enabled = true;
+            cfg.slots = 6;
+            Ccd0WarmTracker tracker(cfg);
+            for (int r = 0; r < 3; ++r)
+                for (int e = 0; e < 3; ++e) tracker.record(0, e, tracker.is_warm(0, e));
+            poison();
+            exl3_experts_ccd0(c, x.data(), E, b.data(), (int) b.size(), part, single_tier, nophase, true, tracker, 0);
+            ++cases;
+            if (std::memcmp(ref.data(), yd.data(), ref.size() * sizeof(float)) != 0) {
+                ++diffs;
+                std::fprintf(stderr, "PARITY FAIL single-tier fallback k2=%d\n", k2);
+            }
+        }
     }
     std::printf("exl3 parity: %ld cases, %ld diffs (tier %d)\n", cases, diffs, kc::exl3_cpu_tier());
     expect(cases > 0 && diffs == 0, "all EXL3 CCD0 parity cases bit-exact");

@@ -2495,6 +2495,7 @@ struct Model::Impl {
         std::vector<int32_t> toks, ctoks;
         Check ck[3];
         std::vector<Check> mk;
+        std::vector<std::pair<int64_t, uint8_t>> mark_prio_hints;
         bool slot_held = false;
         bool state_dirty = false;
         std::vector<uint8_t*> win;                   // [layer member] (sq_base[layer] + member)
@@ -15169,9 +15170,11 @@ struct Model::Impl {
     static constexpr double kLaneGain = 0.05;
     void tune_lane() {
         if (o.cpu_threads > 0 || std::getenv("MAYA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
+        if (ccd0_cfg.mode == Ccd0Mode::Ccd0Cores || ccd0_cfg.mode == Ccd0Mode::Ccd0Smt) return;
         std::vector<LaneCfg> cfgs = lane_cfgs();
         cfgs.erase(std::remove_if(cfgs.begin(), cfgs.end(), [](const LaneCfg& c) { return !c.measured; }), cfgs.end());
         if (cfgs.size() < 2) return;   // (one way on this host: nothing to measure)
+        std::unique_ptr<Ccd0WarmTracker> saved_ccd0_warm = std::move(ccd0_warm);
         constexpr int kPer = 4, kSets = 6, kRounds = 5, kCalls = 8;
         int il = -1, most = 0;
         for (int i = 0; i < g.nl; ++i) {
@@ -15248,6 +15251,11 @@ struct Model::Impl {
             lane_name = cfgs[pick].name;
         }
         cand.clear();   // (the others' workers stopped)
+        if (saved_ccd0_warm && ccd0_cfg.mode == Ccd0Mode::Split && NH == 1 && l3_topo.asymmetric &&
+            !pools.empty() && pools[0]->tier_size(0) > 0 && pools[0]->tier_size(1) > 0) {
+            saved_ccd0_warm->reset();
+            ccd0_warm = std::move(saved_ccd0_warm);
+        }
         std::fprintf(stderr, "ds4: CPU lane: %s, %d threads (measured, %d experts of one token a call: %s)\n",
                      lane_name.c_str(), cpu_threads(), kPer, lane_report.c_str());
     }
@@ -15349,6 +15357,8 @@ struct Model::Impl {
         for (int i = 0; i < 3; ++i) q.ck[i] = std::move(ck[i]);
         q.mk = std::move(mk);
         mk.clear();
+        q.mark_prio_hints = std::move(mark_prio_hints);
+        mark_prio_hints.clear();
         q.slot_held = slot_held;
         q.state_dirty = state_dirty;
         toks.clear();
@@ -15362,6 +15372,8 @@ struct Model::Impl {
         for (int i = 0; i < 3; ++i) ck[i] = std::move(q.ck[i]);
         mk = std::move(q.mk);
         q.mk.clear();
+        mark_prio_hints = std::move(q.mark_prio_hints);
+        q.mark_prio_hints.clear();
         slot_held = q.slot_held;
         state_dirty = q.state_dirty;
         q.toks.clear();
@@ -15413,6 +15425,7 @@ struct Model::Impl {
         taps_on_dev = false;
         ck[0].pos = ck[1].pos = ck[2].pos = -1;
         mk.clear();
+        mark_prio_hints.clear();
         if (skip_gpu) return;
         for (Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m) {
@@ -17979,7 +17992,8 @@ struct Model::Impl {
         static const bool flow_check = flow_on && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
         static const bool w16_check = kc::exl3_cpu_w16() && std::getenv("DS4_CPU_W16_CHECK") != nullptr;
         const int ne = (int) ents.size();
-        if (NH == 1 && ccd0_warm && pools.size() == 1 && l3_topo.asymmetric && ne > 0) {
+        if (NH == 1 && ccd0_warm && pools.size() == 1 && l3_topo.asymmetric && ne > 0 &&
+            pools[0]->tier_size(0) > 0 && pools[0]->tier_size(1) > 0) {
             exl3_experts_ccd0(c, x, ldx, ents.data(), ne, part, *pools[0], phase, flow_on, *ccd0_warm, l.il);
             if (!flow_check && !w16_check) return;
         } else {
