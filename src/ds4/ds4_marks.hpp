@@ -33,6 +33,7 @@ inline int latest_point(const std::vector<int64_t>& at, int64_t limit, int64_t p
 struct MarkAt {
     int64_t pos = 0;
     bool shared = false;
+    uint8_t prio = 0;   // optional semantic retention priority (FreeToken); 0 = default/tail
 };
 
 // The restore points the read of a prompt's tokens [from, total) keeps, in order, from the positions a request asks
@@ -134,6 +135,7 @@ struct MarkUse {
     int64_t pos = 0;
     bool shared = false;
     uint64_t used = 0;   // (its last use: kept or gone back to - a clock that only grows)
+    uint8_t prio = 0;    // optional semantic retention priority (FreeToken); 0 = default/tail
 };
 
 // the restore point that gives way to a new one when a conversation holds its cap: the least recently used of those
