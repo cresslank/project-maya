@@ -225,3 +225,122 @@ Recommended `"env"` entries for `v1.2.33-kdesk.3` on `bailey` (all other experim
 ```
 
 When invoking `maya-ds4 --serve` directly without `serve/server.py` generating `mprio=`, also pass the DeepSeek-V4.1 special-token delimiter IDs (`DS4_FREETOKEN_USER_IDS=128803`, `DS4_FREETOKEN_ASSISTANT_IDS=128804`, `DS4_FREETOKEN_THINK_IDS=128821,128822`). Under `serve/server.py`, `DS4_FREETOKEN_MARKS=1` alone is sufficient and safe to combine with those IDs thanks to the P0 #3 `have_prios` guard.
+
+---
+
+## 6. Phase 2 Follow-Up (`v1.2.33-kdesk.4`)
+
+Following the `v1.2.33-kdesk.3` launch, `bailey`'s mixed-DIMM non-ECC DDR5-4000 RAM ceiling remained fixed for stability. Phase 2 therefore targeted software-only, strictly lossless improvements across four items: DICE alpha calibration, Track C1++ per-CCD LPT expert sharding with profile seeding, domain-matched `expert-profile.bin` refresh, and Track F (`Draft-OPD` post-norm residual adapter, fast-fail gated before C++ integration).
+
+### 6.1 End-to-End Progression (`v1.2.33-kdesk.2` to `v1.2.33-kdesk.4`)
+
+| Metric | `v1.2.33-kdesk.2` (3s) | `v1.2.33-kdesk.3` (3s) | **`v1.2.33-kdesk.4` (5s stacked)** | Total Delta vs `.2` |
+|---|---:|---:|---:|---:|
+| Solo decode (`N=1`) | `75.00 +/- 3.23 tok/s` | `85.72 +/- 4.41 tok/s` | **`88.21 +/- 3.79 tok/s`** | **+17.6%** |
+| Concurrent decode (`N=4` agg) | `92.20 +/- 13.47 tok/s` | `102.10 +/- 14.68 tok/s` | **`102.93 +/- 9.65 tok/s`** (`stat 101.99`) | **+11.6%** |
+| Verify latency (`N=1`) | `29.77 ms/rd` | `25.36 ms/rd` | **`25.16 ms/rd`** (`draft 2.406 ms/rd`) | **-15.5%** |
+| CPU-lane miss rate (`N=1`) | `7.86%` | `7.09%` | **`6.89%`** (`N=4`: `8.46%`) | **-0.97 pp** |
+| Prefill (`8K / 32K / 128K`) | `2292 / 3131 / 3384 tok/s` | `2287 / 3120 / 3371 tok/s` | `2262 / 3090 / 3343 tok/s` | `-1.2%` to `-1.3%` |
+| Warm prefix TTFT speedup (`8K/32K/128K`) | baseline | `6.94x / 13.69x / 51.89x` (`t2` rewind) | `6.67x / 29.67x / 132.01x` (full reuse) | preserved |
+| VRAM experts / free / HugeTLB | `5593 / 640 MiB / 43/43` | `5592 / 634 MiB / 43/43` | **`5598 / 606 MiB / 43/43`** (`130.7/154.6 GB`) | `0 B` extra VRAM |
+
+*Post-prefill decode on `v1.2.33-kdesk.4`:* `58.38 tok/s` (`8K`, miss `12.82%`), `87.84 tok/s` (`32K`, miss `6.24%`), `75.01 tok/s` (`128K`, miss `5.86%`).
+
+### 6.2 `DS4_DICE_ALPHA` Calibration (`v1.2.33-kdesk.3`, `WARM=1`, `FT=1`)
+
+Initial 3-seed sweep (`101, 202, 303`):
+
+| `alpha` | Solo `N=1` (`tok/s`) | `N=4` Agg (`tok/s`) | `tau` (`N1 / N4`) | Acc% (`N1`) | Miss% (`N1`) | Ver ms/rd (`N1`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1.00` | `83.06 +/- 5.86` | `99.97 +/- 10.90` | `2.651 / 2.544` | `78.2%` | `7.39%` | `25.95` |
+| `1.25` | `85.43 +/- 5.91` | `102.89 +/- 10.92` | `2.794 / 2.526` | `82.3%` | `7.68%` | `26.45` |
+| `1.40` | `83.57 +/- 7.79` | `103.38 +/- 13.87` | `2.811 / 2.562` | `81.5%` | `7.91%` | `27.64` |
+| `1.60` | `84.93 +/- 7.97` | `98.17 +/- 12.85` | `2.785 / 2.546` | `80.3%` | `7.56%` | `26.85` |
+| `1.85` | `84.23 +/- 4.22` | `97.65 +/- 13.24` | `2.881 / 2.516` | `82.2%` | `8.06%` | `28.72` |
+| `2.10` | `82.24 +/- 6.67` | `101.65 +/- 12.68` | `2.610 / 2.593` | `77.8%` | `7.27%` | `24.97` |
+
+5-seed confirmation (`101..505`):
+
+| `alpha` | Solo `N=1` (`tok/s`) | `N=4` Agg (`tok/s`) | `tau` (`N1 / N4`) | Acc% (`N1`) | Miss% (`N1`) | Verdict |
+|---:|---:|---:|---:|---:|---:|---|
+| `1.25` | `87.50 +/- 6.82` | `102.19 +/- 9.45` | `2.817 / 2.551` | `81.3%` | `7.20%` | prev default |
+| **`1.40`** | **`87.88 +/- 9.26`** | **`103.53 +/- 7.22`** | **`2.839 / 2.592`** | **`81.9%`** | `7.30%` | **SHIPPED** |
+| `1.60` | `87.29 +/- 7.38` | `100.78 +/- 8.85` | `2.788 / 2.669` | `80.4%` | `7.26%` | dropped |
+
+### 6.3 Track C1++: CCD0 Profile Seeding & Per-CCD LPT Sharding (`WARM=4, 5`)
+
+A live probe of `WARM=1` (`DECAY=4096, ADMIT=1.0, SLOTS=7`) confirmed only `0.26%` warm hits (`341 / 129,630`), because 7 global warm slots cannot cover `~10,151` non-VRAM experts. Track C1++ (`src/ds4/ds4_cpu_ccd0.hpp`, `src/ds4/ds4_model.cu`, `src/ds4/ds4_cpu_ccd0_test.cpp`; `0 B` extra VRAM, format enums intact) adds:
+
+- `DS4_CPU_CCD0_SEED_PROFILE=1`: seeds the hottest non-VRAM boundary experts from `expert-profile.bin` at startup.
+- `shard_entries_by_tokens()`: LPT greedy partitioning across CCD0 and CCD1 (`ne=1` routed to CCD1).
+- `WARM=4` (`CcdShard`) and `WARM=5` (`WarmPlusShard`).
+
+5-seed confirmation on `bailey` (`101..505`, `DS4_DICE=1, DS4_DICE_ALPHA=1.40, DS4_FREETOKEN_MARKS=1`, `43/43` HugeTLB, `5592/15744`, `634 MiB` free):
+
+| Mode | Solo `N=1` (`tok/s`) | `N=4` Agg (`tok/s`) | `tau` (`N1 / N4`) | Miss% (`N1`) | Ver ms/rd (`N1`) | Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| `WARM=1` | `85.56 +/- 7.08` | `104.91 +/- 7.50` | `2.839 / 2.545` | `7.48%` | `26.83` | prev default |
+| `WARM=4` (`CcdShard`) | `86.16 +/- 4.56` | `104.44 +/- 8.66` | `2.752 / 2.618` | `7.18%` | `25.60` | alt |
+| **`WARM=5` (`WarmPlusShard` seeded)** | **`89.03 +/- 8.07`** (**+4.1%**) | `103.75 +/- 6.54` (tightest std) | `2.803 / 2.576` | **`6.78%`** | **`25.26`** | **SHIPPED** |
+
+Losslessness verification:
+- `ds4_cpu_ccd0_test` passed **`195 cases, 0 diffs`** natively on `bailey` on both AVX-512 (tier 3) and AVX2 (tier 1).
+- Frozen-cache KL (`DS4_CACHE_MARGIN=1e9`, `window=16`, `1024 tok`): `w1_r2_vs_w1_r1`, `w4_vs_w1_r1`, and `w5_vs_w1_r1` are **bit-for-bit identical** (`mean=0.003359273084619678`, `med=7.42e-6`, `p99=0.03315`, `top1=99.12%`).
+
+### 6.4 Domain-Matched `expert-profile.bin` Refresh
+
+The shipped `expert-profile.bin` (`43 x 384`, `66,048 B`, SHA-256 `2da5cb7b40833c0cb393260407e82d991fd8b3f92e1902c049cceef009765137`) had `20.58M` stale counts per layer on `L00-L19` versus `380K-945K` linearly decaying counts on `L20-L39`, drowning online adaptation on early layers. Two disjoint multi-domain decode calibration passes (`seeds 777 & 888`, `5,234,190` fresh routing observations, zero empty/decreasing layers across all 43 rows) were blended via `tools/refresh_ds4_profile.py`.
+
+Reversed-order held-out A/B (`bailey_bench.py --mode full`, 3 seeds, `WARM=5, alpha=1.40`, `43/43` HugeTLB):
+
+| Profile | Solo `N=1` (`tok/s`) | `N=4` Agg (`tok/s`) | `tau` (`N1`) | Miss% (`N1`) | Ver ms/rd (`N1`) | VRAM (free MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `orig_a` | `82.40 +/- 5.67` | `103.77 +/- 12.01` | `2.756` | `7.98%` | `27.04` | `5593 (640)` |
+| `rw08` | `84.80 +/- 5.76` | `100.06 +/- 9.68` | `2.651` | `6.79%` | `24.46` | `5598 (602)` |
+| **`rw095` (SHIPPED)** | **`87.40 +/- 3.76`** (**+5.5%** vs orig mean) | `101.14 +/- 13.35` | `2.753` | **`6.98%`** (-0.90 pp) | **`25.41`** | `5596 (632)` |
+| `rw05` | `85.83 +/- 5.34` | `100.60 +/- 11.58` | `2.749` | `7.22%` | `26.10` | `5597 (632)` |
+| `orig_b` | `83.34 +/- 6.12` | `99.53 +/- 10.15` | `2.748` | `7.78%` | `26.80` | `5593 (640)` |
+
+Second completely unseen held-out domain (`go_conc`, `phys_thermo`, `ops_systemd`, 3 seeds):
+- `orig`: `82.13 tok/s`, `tau=2.492`, `miss=8.32%`
+- `rw08`: `83.65 tok/s` (+1.9%), `tau=2.502`, `miss=7.92%` (-0.40 pp)
+- **`rw095`**: `83.63 tok/s` (+1.8% despite lower `tau=2.376`), **`miss=7.64%`** (**-0.68 pp**)
+
+Installed SHA-256: `bb862099fe1bb8fd67f30fff116aa42b440474700876d624fa0702fbc2ab4cf5` (original backup retained as `expert-profile.bin.bak-orig` alongside `expert-profile.refresh-receipt.json`).
+
+### 6.5 Track F: `Draft-OPD` Post-Norm Residual Adapter (Fast-Failed, NOT Merged)
+
+Collected `83,812` step rows (`50,001` strictly on-policy across `i=0..4`: `[16909, 12816, 9189, 6495, 4592]`, mean `top64_mass=0.99822`) across 120 disjoint prompts in 6 domains (`sys_cpp_cuda`, `py_rust_ts`, `math_proof`, `agent_json`, `arch_ops`, `long_multi`), plus the exact effective EXL3 `head_T.f16` (`[5120, 129280]`), `mk_embed.bf16`, and `mk_head.f16`.
+
+- **Exact reconstruction sanity check (500 rows):** `max |d_logit_err| = 0.01456`, `median = 0.003195`, exact Philox draft match **`500 / 500 (100.00%)`**.
+- **Leakage-free stratified prompt split:** `90` train (`37,439` on-policy), `12` calib (`4,990`), `18` test (`7,572`).
+- **Sweep 1 (`lr=1e-3`, `r_h in {64, 128, 256}`, dual-path Markov, mixed FKL+DICE fine-tune, all-rows `w=0.25`):** overfit past epoch 1; best model (`m1b_h128_wd1e2`, `12.7 MiB` FP16) regressed `tau05` `-0.0164`, `tau5` `-0.0293`, and `greedy` `-0.0303`.
+- **Sweep 2 (low-LR `3e-5` to `3e-4`, `dropout=0.2`, `wd=0.01` to `0.05`, identity-gated on `calib_fkl=1.24795`):**
+
+| Model | Params | Test `FKL` (`nats`) | `tau5` (`delta`) | `tau05` (`delta`) | `greedy` (`delta`) |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`alpha=1.40`) | `0` | `1.36882` | `2.1187` | `1.7948` | `2.1851` |
+| Per-step `alpha` (`m0b`) | `5` | `1.36882` | `2.1189` (`+0.0002`) | `1.7979` (`+0.0031`) | `2.1851` (`0.0000`) |
+| `f_affine_lr1e4` | `0.05M` | `1.35803` | `2.1179` (`-0.0008`) | `1.7975` (`+0.0027`) | `2.1740` (`-0.0111`) |
+| `f_shared_r32_lr1e4` | `0.38M` | `1.34987` | `2.1185` (`-0.0001`) | **`1.8030` (`+0.0081`)** | `2.1618` (`-0.0232`) |
+| `f_shared_r64_lr1e4` | `0.71M` | **`1.34674`** | `2.1160` (`-0.0027`) | `1.8024` (`+0.0075`) | `2.1673` (`-0.0178`) |
+| `f_step_r32_lr1e4` | `1.69M` | `1.35699` | **`2.1241` (`+0.0054`)** | `1.8004` (`+0.0056`) | `2.1770` (`-0.0080`) |
+| `f_markov_m32_lr3e4` | `0.90M` | `1.36024` | `2.1129` (`-0.0058`) | `1.7964` (`+0.0015`) | `2.1738` (`-0.0113`) |
+| `f_dual_sh32_m64_lr1e4` | `2.18M` | `1.35109` | `2.1069` (`-0.0118`) | `1.7984` (`+0.0035`) | `2.1538` (`-0.0313`) |
+
+Conclusion: DSpark's `head` and `markov_head` projections are already tightly aligned with the EXL3 target at `alpha=1.40`. Post-norm residual adapters reduce full-vocab cross-entropy by only `1.6%` (`-0.022 nats`) and yield `< +0.01 tok/rd` under strict DICE verification (gate: `+0.12` prod / `+0.15` full-5). Track F was closed cleanly with zero C++ code merged; meaningful further drafter gains require adapting internal DSpark transformer/MoE layers.
+
+### 6.6 Production `bailey-server.config.json` Configuration (`v1.2.33-kdesk.4`)
+
+```json
+{
+  "DS4_CPU_CCD0_WARM": "5",
+  "DS4_CPU_CCD0_DECAY": "4096",
+  "DS4_CPU_CCD0_ADMIT": "1.0",
+  "DS4_CPU_CCD0_SLOTS": "6",
+  "DS4_CPU_CCD0_SEED_PROFILE": "1",
+  "DS4_DICE": "1",
+  "DS4_DICE_ALPHA": "1.40",
+  "DS4_FREETOKEN_MARKS": "1"
+}
+```
