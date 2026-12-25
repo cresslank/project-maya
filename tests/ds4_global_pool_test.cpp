@@ -232,6 +232,167 @@ static void test_gp_clamp_swap_mode() {
     assert(gp_clamp_swap_mode(9) == 2);
 }
 
+static void test_v2_dyn_frac_one_and_two_class_invariants() {
+    constexpr size_t kU30 = 13315584ull;
+    constexpr size_t kU25 = 11103744ull;
+    constexpr int kNL = 40, kNE = 384;
+    const size_t budget = 90400000000ull;
+
+    // 2-class pack (2.9bpw / 2.70) with dyn_frac=0.35, k25_share=1.0, elastic reserve, and lend_need.
+    std::vector<GpLayerSpec> specs2;
+    for (int il = 0; il < kNL; ++il) {
+        const bool is25 = (il >= 18 && il <= 25);
+        std::vector<uint32_t> p((size_t) kNE);
+        for (int e = 0; e < kNE; ++e) p[(size_t) e] = (uint32_t) (10000000 / (e + 4));
+        specs2.push_back({il, kNE, is25 ? kU25 : kU30, is25 ? kU25 : kU30, place::shares(p.data(), kNE)});
+    }
+    GpPlanConfig cfg2;
+    cfg2.recent_n = 32;
+    cfg2.k25_share = 1.0;
+    cfg2.dyn_frac = 0.35;
+    cfg2.elastic_reserve_bytes = 3800000000ull;
+    cfg2.min_static_per_layer = 16;
+    cfg2.max_inflight_swaps = 8;
+    cfg2.lend_need = 2200000000ull;
+
+    const GpPlanResult r2 = gp_plan_classes(specs2, budget, cfg2);
+    assert(r2.ok);
+    assert(r2.classes.size() == 2);
+    assert(r2.total_bytes <= budget);
+    assert(r2.lend_cls == 0);
+    assert((size_t) r2.classes[0].dyn_n * r2.classes[0].unit >= cfg2.lend_need);
+    const size_t dyn_b2 = (size_t) r2.classes[0].dyn_n * kU30 + (size_t) r2.classes[1].dyn_n * kU25;
+    // Dynamic share lands cleanly near 35% of budget, and both classes expand proportionally.
+    assert((double) dyn_b2 / (double) budget > 0.33 && (double) dyn_b2 / (double) budget < 0.37);
+    assert(r2.classes[1].dyn_n > 256);   // expanded above legacy 32*8=256 cap
+    for (int il = 0; il < kNL; ++il) assert(r2.layer_statics[(size_t) il] >= 16 && r2.layer_statics[(size_t) il] < kNE);
+
+    // 1-class pack (2.67_asym / 2.50) with dyn_frac=0.45 and lend_need.
+    std::vector<GpLayerSpec> specs1;
+    for (int il = 0; il < kNL; ++il) {
+        std::vector<uint32_t> p((size_t) kNE);
+        for (int e = 0; e < kNE; ++e) p[(size_t) e] = (uint32_t) (10000000 / (e + 4));
+        specs1.push_back({il, kNE, kU25, kU25, place::shares(p.data(), kNE)});
+    }
+    GpPlanConfig cfg1 = cfg2;
+    cfg1.dyn_frac = 0.45;
+    const GpPlanResult r1 = gp_plan_classes(specs1, budget, cfg1);
+    assert(r1.ok);
+    assert(r1.classes.size() == 1);
+    assert(r1.total_bytes <= budget);
+    assert(r1.lend_cls == 0);
+    assert((size_t) r1.classes[0].dyn_n * kU25 >= cfg1.lend_need);
+    const size_t dyn_b1 = (size_t) r1.classes[0].dyn_n * kU25;
+    assert((double) dyn_b1 / (double) budget > 0.43 && (double) dyn_b1 / (double) budget < 0.47);
+    for (int il = 0; il < kNL; ++il) assert(r1.layer_statics[(size_t) il] >= 16 && r1.layer_statics[(size_t) il] < kNE);
+
+    // Extreme dyn_frac=0.60 still respects min_static_per_layer + elastic_reserve_bytes without failing.
+    GpPlanConfig cfg_hi = cfg1;
+    cfg_hi.dyn_frac = 0.60;
+    const GpPlanResult r_hi = gp_plan_classes(specs1, budget, cfg_hi);
+    assert(r_hi.ok && r_hi.total_bytes <= budget);
+    for (int il = 0; il < kNL; ++il) assert(r_hi.layer_statics[(size_t) il] >= 16);
+
+    // Legacy v1 backward compatibility: dyn_frac=0.0 matches exact v1 k25_share=1.0 split (256 + 1024 = 1280).
+    GpPlanConfig cfg_v1;
+    cfg_v1.recent_n = 32;
+    cfg_v1.k25_share = 1.0;
+    cfg_v1.dyn_frac = 0.0;
+    cfg_v1.lend_need = 2200000000ull;
+    const GpPlanResult rv1 = gp_plan_classes(specs2, budget, cfg_v1);
+    assert(rv1.ok);
+    assert(rv1.classes[1].dyn_n == 256);
+    assert(rv1.classes[0].dyn_n == 1024);
+}
+
+static void test_v2_adapt_need_and_warm_qmax() {
+    GpAdaptState ad;
+    // Starts cold (0.10) -> N=1 stays aggressive (2), N=4 drops to 2 on severe spike (>= 0.068 + 0.018 = 0.086).
+    assert(ad.eff_need(0, 2, 24, 24, 1, 3, 0.068f) == 2);    // adapt=0 -> exact v1
+    assert(ad.eff_need(0, 2, 24, 24, 1, 12, 0.068f) == 3);   // adapt=0 -> exact v1
+    assert(ad.eff_need(1, 2, 24, 24, 1, 3, 0.068f) == 2);    // cold N=1 stays 2
+    assert(ad.eff_need(1, 2, 24, 24, 1, 12, 0.068f) == 2);   // severe cold N=4 spike drops to 2
+    assert(ad.eff_qmax(1, 24, 10, 3, 0.068f) == 24);         // cold N=1 keeps full qmax
+
+    // Warm up with low miss rate (5.0%): N=1 shifts to conservative NEED=3 and warm_qmax=10; N=4 shifts to NEED=3.
+    for (int i = 0; i < 20; ++i) ad.update(36, 720);   // 5.0%
+    assert(ad.miss_ema < 0.060f);
+    assert(ad.eff_need(1, 2, 24, 24, 1, 3, 0.068f) == 3);    // warm N=1 conservative
+    assert(ad.eff_need(1, 2, 24, 24, 1, 12, 0.068f) == 3);   // warm N=4 stays 3
+    assert(ad.eff_qmax(1, 24, 10, 3, 0.068f) == 10);         // warm N=1 throttles qmax
+    assert(ad.eff_qmax(1, 24, 10, 12, 0.068f) == 24);        // N=4 keeps full qmax
+    assert(ad.eff_qmax(0, 24, 10, 3, 0.068f) == 24);         // adapt=0 keeps full qmax
+
+    // Topic-shift miss spike (12.0%) immediately pulls N=1 back to aggressive NEED=2.
+    for (int i = 0; i < 5; ++i) ad.update(86, 720);   // ~12%
+    assert(ad.miss_ema >= 0.068f);
+    assert(ad.eff_need(1, 2, 24, 24, 1, 3, 0.068f) == 2);
+}
+
+static void test_v2_hazard_eviction_and_tinylfu_admit() {
+    constexpr int kNL = 4, kNE = 16;
+    std::vector<uint32_t> prof((size_t) kNL * kNE, 10u);
+    // Make L0:e1 globally popular in profile, L1:e2 unpopular.
+    prof[0 * kNE + 1] = 5000u;
+    prof[1 * kNE + 2] = 10u;
+
+    GpFreqState fq;
+    fq.init(kNL, kNE, prof.data(), prof.size());
+    assert(fq.active());
+
+    // Simulate 10 ticks: L0:e1 hit every tick (active hot), L2:e3 hit heavily early then quiet (stale burst).
+    for (int t = 0; t < 10; ++t) {
+        prof[0 * kNE + 1] += 2u;
+        if (t < 2) prof[2 * kNE + 3] += 10u;
+        fq.tick_from_profile(prof.data(), prof.size());
+    }
+    // Wait 30 quiet ticks for L2:e3 while L0:e1 keeps ticking occasionally.
+    for (int t = 0; t < 30; ++t) {
+        if (t % 3 == 0) prof[0 * kNE + 1] += 1u;
+        fq.tick_from_profile(prof.data(), prof.size());
+    }
+
+    // Active popular L0:e1 must outscore stale burst L2:e3 and cold L1:e2.
+    const float sc_hot = fq.hazard_score(0, 1, 20.0f, 100u, 105u);
+    const float sc_stale = fq.hazard_score(2, 3, 5.0f, 70u, 105u);
+    const float sc_cold = fq.hazard_score(1, 2, 1.0f, 102u, 105u);
+    assert(sc_hot > sc_stale);
+    assert(sc_hot > sc_cold);
+
+    // Scored batch victim selection picks lowest hazard scores first, skipping protected/filling slots.
+    GpDynState dyn;
+    dyn.init(4);
+    for (int i = 0; i < 4; ++i) {
+        dyn.begin_fill(i, i, i + 1, 1u);
+        int oil = -1, oe = -1;
+        dyn.finish_fill(i, RcFillDone::kOk, (unsigned) (90 + i * 3), false, oil, oe);
+    }
+    // Slot 0 = (L0, e1) hot, Slot 1 = (L1, e2) cold, Slot 2 = (L2, e3) stale, Slot 3 = (L3, e4) cold-preseed (stamp=0)
+    dyn.stamp[3] = 0u;
+    std::vector<int> vics;
+    dyn.select_victims_batch_scored(
+        2, true, [](int, int) { return false; },
+        [&](int oil, int oe, unsigned st, uint8_t) {
+            const float h = (oil == 0 && oe == 1) ? 20.0f : 1.0f;
+            return fq.hazard_score(oil, oe, h, st, 105u);
+        },
+        vics);
+    assert(vics.size() == 2);
+    assert(vics[0] == 3);        // unhit preseed (age=500) evicted first
+    assert(vics[1] != 0);        // hot L0:e1 protected!
+
+    // TinyLFU admission filter:
+    // - Cold L1:e2 trying to evict recently-hit hot L0:e1 (age=5 <= 24) is REJECTED.
+    assert(!fq.should_admit(1, 2, 1.0f, 0, 1, 20.0f, 100u, 105u, 24, 1.0f));
+    // - Hot L0:e1 trying to evict cold L1:e2 (age=3 <= 24) is ADMITTED.
+    assert(fq.should_admit(0, 1, 20.0f, 1, 2, 1.0f, 102u, 105u, 24, 1.0f));
+    // - Even cold L1:e2 trying to evict a STALE victim (age=40 > 24) or unhit preseed (stamp=0) is ADMITTED!
+    assert(fq.should_admit(1, 2, 1.0f, 0, 1, 20.0f, 65u, 105u, 24, 1.0f));
+    assert(fq.should_admit(1, 2, 1.0f, 0, 1, 20.0f, 0u, 105u, 24, 1.0f));
+    // - Guard off (admit_age=0) always admits (v1 backward compat).
+    assert(fq.should_admit(1, 2, 1.0f, 0, 1, 20.0f, 100u, 105u, 0, 1.0f));
+}
+
 int main() {
     test_slot_domain_encoding();
     test_geometry_class_planner_ds41();
@@ -239,6 +400,9 @@ int main() {
     test_global_static_swap_state();
     test_smoothed_qmax_and_eff_need();
     test_gp_clamp_swap_mode();
+    test_v2_dyn_frac_one_and_two_class_invariants();
+    test_v2_adapt_need_and_warm_qmax();
+    test_v2_hazard_eviction_and_tinylfu_admit();
     std::puts("ds4_global_pool_test: ok");
     return 0;
 }
