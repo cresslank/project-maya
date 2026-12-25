@@ -45,9 +45,14 @@ struct FreeTokenConfig {
 
     static const char* default_getenv(const char* k) { return std::getenv(k); }
 
+    static const char* ft_getenv(const char* (*getenv_fn)(const char*), const char* k, const char* maya_k) {
+        const char* v = getenv_fn(k);
+        if (v == nullptr || v[0] == '\0') v = getenv_fn(maya_k);
+        return v;
+    }
+
     static bool env_enabled(const char* (*getenv_fn)(const char*) = default_getenv) {
-        const char* v = getenv_fn("DS4_FREETOKEN_MARKS");
-        if (v == nullptr) v = getenv_fn("MAYA_DS4_FREETOKEN_MARKS");
+        const char* v = ft_getenv(getenv_fn, "DS4_FREETOKEN_MARKS", "MAYA_DS4_FREETOKEN_MARKS");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }
 
@@ -75,16 +80,19 @@ struct FreeTokenConfig {
     static FreeTokenConfig from_env(const char* (*getenv_fn)(const char*) = default_getenv) {
         FreeTokenConfig c;
         c.enabled = env_enabled(getenv_fn);
-        if (const char* v = getenv_fn("DS4_FREETOKEN_MIN_POS"); v != nullptr && v[0] != '\0')
+        if (const char* v = ft_getenv(getenv_fn, "DS4_FREETOKEN_MIN_POS", "MAYA_DS4_FREETOKEN_MIN_POS");
+            v != nullptr && v[0] != '\0')
             c.min_pos = std::max<int64_t>(0, std::atoll(v));
-        if (const char* v = getenv_fn("DS4_FREETOKEN_MIN_GAP"); v != nullptr && v[0] != '\0')
+        if (const char* v = ft_getenv(getenv_fn, "DS4_FREETOKEN_MIN_GAP", "MAYA_DS4_FREETOKEN_MIN_GAP");
+            v != nullptr && v[0] != '\0')
             c.min_gap = std::max<int64_t>(1, std::atoll(v));
-        c.user_ids = parse_id_list(getenv_fn("DS4_FREETOKEN_USER_IDS"));
-        c.assistant_ids = parse_id_list(getenv_fn("DS4_FREETOKEN_ASSISTANT_IDS"));
-        c.system_ids = parse_id_list(getenv_fn("DS4_FREETOKEN_SYSTEM_IDS"));
-        c.tool_ids = parse_id_list(getenv_fn("DS4_FREETOKEN_TOOL_IDS"));
-        c.think_ids = parse_id_list(getenv_fn("DS4_FREETOKEN_THINK_IDS"));
-        c.delim_ids = parse_id_list(getenv_fn("DS4_FREETOKEN_DELIM_IDS"));
+        c.user_ids = parse_id_list(ft_getenv(getenv_fn, "DS4_FREETOKEN_USER_IDS", "MAYA_DS4_FREETOKEN_USER_IDS"));
+        c.assistant_ids =
+            parse_id_list(ft_getenv(getenv_fn, "DS4_FREETOKEN_ASSISTANT_IDS", "MAYA_DS4_FREETOKEN_ASSISTANT_IDS"));
+        c.system_ids = parse_id_list(ft_getenv(getenv_fn, "DS4_FREETOKEN_SYSTEM_IDS", "MAYA_DS4_FREETOKEN_SYSTEM_IDS"));
+        c.tool_ids = parse_id_list(ft_getenv(getenv_fn, "DS4_FREETOKEN_TOOL_IDS", "MAYA_DS4_FREETOKEN_TOOL_IDS"));
+        c.think_ids = parse_id_list(ft_getenv(getenv_fn, "DS4_FREETOKEN_THINK_IDS", "MAYA_DS4_FREETOKEN_THINK_IDS"));
+        c.delim_ids = parse_id_list(ft_getenv(getenv_fn, "DS4_FREETOKEN_DELIM_IDS", "MAYA_DS4_FREETOKEN_DELIM_IDS"));
         return c;
     }
 };
@@ -127,12 +135,15 @@ inline std::vector<MarkAt> detect_semantic_anchors(const std::vector<int32_t>& i
             }
         } else if (ft_contains_id(cfg.assistant_ids, t) || ft_contains_id(cfg.system_ids, t) ||
                    ft_contains_id(cfg.delim_ids, t)) {
+            if (!seen_user) continue;
             match = true;
             prio = kAnchorTurn;
         } else if (ft_contains_id(cfg.tool_ids, t)) {
+            if (!seen_user) continue;
             match = true;
             prio = kAnchorTool;
         } else if (ft_contains_id(cfg.think_ids, t)) {
+            if (!seen_user) continue;
             match = true;
             prio = kAnchorThink;
         }
@@ -177,7 +188,9 @@ inline std::vector<MarkAt> freetoken_mark_plan(const std::vector<int64_t>& asked
         push_one(asked[i], false, pr);
     }
     if (shared >= 0) push_one(shared, true, kAnchorShared);
-    for (const MarkAt& a : detect_semantic_anchors(ids, cfg, from, total, spans)) push_one(a.pos, a.shared, a.prio);
+    if (!(have_prios && !asked.empty())) {
+        for (const MarkAt& a : detect_semantic_anchors(ids, cfg, from, total, spans)) push_one(a.pos, a.shared, a.prio);
+    }
 
     if (cand.empty()) return cand;
     std::stable_sort(cand.begin(), cand.end(), [](const MarkAt& a, const MarkAt& b) {

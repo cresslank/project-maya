@@ -13,8 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import ds41_encoding as reference  # noqa: E402
 from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
-from serve.server import (FT_PRIO_THINK, FT_PRIO_TOOL, FT_PRIO_TURN, MockEngine, Service,  # noqa: E402
-                          StrataEngine, deepseek_freetoken_points, freetoken_marks_enabled)
+from serve.server import (FT_PRIO_THINK, FT_PRIO_TOOL, FT_PRIO_TURN, SERVER_ENV, MockEngine, Service,  # noqa: E402
+                          StrataEngine, apply_server_env, deepseek_freetoken_points, freetoken_marks_enabled)
 from serve.test_ds4_restore_points import DOC, SYSTEM, TOOL, Tok  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +49,13 @@ class FreeTokenMarksTest(unittest.TestCase):
         self.assertFalse(freetoken_marks_enabled({"DS4_FREETOKEN_MARKS": "bad"}))
         self.assertTrue(freetoken_marks_enabled({"DS4_FREETOKEN_MARKS": "1"}))
         self.assertTrue(freetoken_marks_enabled({"MAYA_DS4_FREETOKEN_MARKS": "1"}))
+        self.assertIn("DS4_FREETOKEN_MARKS", SERVER_ENV)
+        self.assertIn("MAYA_DS4_FREETOKEN_MARKS", SERVER_ENV)
+        for key in ("DS4_FREETOKEN_MARKS", "MAYA_DS4_FREETOKEN_MARKS"):
+            with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                apply_server_env({"env": {key: "1"}})
+                self.assertEqual(os.environ.get(key), "1")
+                self.assertTrue(freetoken_marks_enabled(os.environ))
 
     def test_semantic_boundaries_and_priorities(self):
         call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": '{"q": "r3"}'}}

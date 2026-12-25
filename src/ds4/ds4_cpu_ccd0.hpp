@@ -663,6 +663,11 @@ template <class Part, class Phase>
 void exl3_experts_ccd0(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
                        Pool& pool, const Phase& phase, bool flow, Ccd0WarmTracker& tracker, int layer) {
     if (ne <= 0) return;
+    if (pool.tier_size(0) <= 0 || pool.tier_size(1) <= 0) {
+        auto nodes = [&](int n, const std::function<void(int)>* f, int) { pool.run(n, f[0]); };
+        exl3_experts(c, x, ldx, ents, ne, part, nodes, phase, flow);
+        return;
+    }
     std::vector<LaneEnt>& warm = tracker.warm_buf();
     std::vector<LaneEnt>& cold = tracker.cold_buf();
     tracker.classify_and_record_batch(layer, ents, ne, warm, cold);

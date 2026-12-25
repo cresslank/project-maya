@@ -67,6 +67,17 @@ int main() {
         assert(cfg.min_pos == 512 && cfg.min_gap == 128);
         assert(cfg.user_ids.size() == 1 && cfg.user_ids[0] == kUser);
         assert(cfg.think_ids.size() == 2);
+
+        env.clear();
+        env["MAYA_DS4_FREETOKEN_MARKS"] = "1";
+        env["MAYA_DS4_FREETOKEN_MIN_POS"] = "256";
+        env["MAYA_DS4_FREETOKEN_MIN_GAP"] = "64";
+        env["MAYA_DS4_FREETOKEN_USER_IDS"] = "2001";
+        env["MAYA_DS4_FREETOKEN_THINK_IDS"] = "2005";
+        cfg = FreeTokenConfig::from_env(fake_getenv);
+        assert(cfg.enabled && cfg.min_pos == 256 && cfg.min_gap == 64);
+        assert(cfg.user_ids.size() == 1 && cfg.user_ids[0] == 2001);
+        assert(cfg.think_ids.size() == 1 && cfg.think_ids[0] == 2005);
         g_env = nullptr;
     }
 
@@ -221,6 +232,39 @@ int main() {
         assert(held[(size_t) freetoken_best_prefix(held, 1200, 20000)].pos == 1024);
         // Diverges inside system prompt -> -1 (no invalid anchor used).
         assert(freetoken_best_prefix(held, 500, 20000) == -1);
+    }
+
+    // 8. Regression checks (#42 P0 #3): server-supplied mprio preserves Tool (2) demotion when user_ids is set,
+    // and detect_semantic_anchors gates non-user IDs on seen_user.
+    {
+        FreeTokenConfig cfg;
+        cfg.enabled = true;
+        cfg.min_pos = 100;
+        cfg.min_gap = 64;
+        cfg.user_ids = {kUser};
+        cfg.assistant_ids = {kAsst};
+        cfg.tool_ids = {kTool};
+        cfg.think_ids = {kThinkOpen, kThinkEnd};
+
+        std::vector<int32_t> ids(2500, 1);
+        ids[150] = kThinkOpen;   // inside system prompt before first user -> must be ignored
+        ids[200] = kAsst;        // before first user -> must be ignored
+        ids[300] = kTool;        // before first user -> must be ignored
+        ids[400] = kUser;        // first user >= min_pos: Shared
+        ids[1200] = kUser;       // tool-result turn demoted to Tool (2) by server mprio=
+        ids[1800] = kThinkOpen;  // after first user -> Think
+
+        auto anchors = detect_semantic_anchors(ids, cfg, 0, (int64_t) ids.size());
+        assert(anchors.size() == 3);
+        assert(anchors[0].pos == 400 && anchors[0].shared && anchors[0].prio == kAnchorShared);
+        assert(anchors[1].pos == 1200 && anchors[1].prio == kAnchorTurn);
+        assert(anchors[2].pos == 1800 && anchors[2].prio == kAnchorThink);
+
+        auto plan = freetoken_mark_plan({1200, 1800}, {kAnchorTool, kAnchorThink}, 400, -1, ids, 0, 2500, 4, 64, cfg);
+        assert(plan.size() == 3);
+        assert(plan[0].pos == 400 && plan[0].shared && plan[0].prio == kAnchorShared);
+        assert(plan[1].pos == 1200 && !plan[1].shared && plan[1].prio == kAnchorTool);
+        assert(plan[2].pos == 1800 && !plan[2].shared && plan[2].prio == kAnchorThink);
     }
 
     std::printf("ds4_freetoken_test: ok\n");
