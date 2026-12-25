@@ -389,6 +389,8 @@ public:
     /// besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (MAYA_DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    /// Hint semantic retention priorities (FreeToken, DS4_FREETOKEN_MARKS=1) for positions marked by the next prompt.
+    void set_mark_prios(const std::vector<std::pair<int64_t, uint8_t>>& prios);
     int marks_cap() const;
     size_t check_bytes() const;
     /// The positions restore() can go back to, latest first (a slot keeps them: it can be taken back at any of them).

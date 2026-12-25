@@ -29,6 +29,7 @@
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_freetoken.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
@@ -677,6 +678,7 @@ struct Req {
     // message, a point near the prompt's tail; the end of a start other conversations share, given up last) - a later
     // prompt that leaves this one past one of them goes back there (ds4_marks.hpp); none: as before
     std::vector<int64_t> marks;
+    std::vector<uint8_t> mprio;   // optional aligned FreeToken priorities for marks= (0..255)
     long long shared = -1;
     // tail=<pos>: the point near the prompt's tail (MAYA_DS4_RESTORE_TAIL), kept as the marks are unless its read stop
     // costs more on this PC than reading its tokens again (TailCost, ds4_marks.hpp); -1: none
@@ -825,6 +827,8 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "marks") {
             for (int x : parse_ids(v))
                 if (x > 0) r.marks.push_back(x);
+        } else if (k == "mprio") {
+            for (int x : parse_ids(v)) r.mprio.push_back((uint8_t) std::clamp(x, 0, 255));
         } else if (k == "shared") r.shared = std::atoll(v.c_str());
         else if (k == "tail") r.tail = std::atoll(v.c_str());
         else if (k == "logprobs") {
@@ -1658,6 +1662,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* v = std::getenv("MAYA_DS4_RESTORE_TAIL_AUTO");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    static const maya::ds4::FreeTokenConfig ft_cfg = maya::ds4::FreeTokenConfig::from_env();
     maya::ds4::TailCost tail_cost;
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P,
                                   const std::vector<std::vector<Pic>>* seq_pics = nullptr) -> bool {
@@ -1964,9 +1969,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the tail point (tail=): only where the read reaches it, and - once two reads measured it - where its run
         // costs no more than reading its tokens again (TailCost: most experts outside VRAM make it a whole pass)
         std::vector<int64_t> asked = r.marks;
+        std::vector<uint8_t> asked_prios = r.mprio.size() == r.marks.size() ? r.mprio : std::vector<uint8_t>{};
         if (r.tail > (long long) from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
             const bool was = tail_cost.costly();
-            if (!tail_auto || tail_cost.keep()) asked.push_back(r.tail);
+            if (!tail_auto || tail_cost.keep()) {
+                asked.push_back(r.tail);
+                if (!asked_prios.empty()) asked_prios.push_back((uint8_t) maya::ds4::kAnchorTail);
+            }
             static bool said_off = false;
             if (tail_auto && was && !said_off) {
                 std::fprintf(stderr, "maya ds4 serve: the tail restore point is left out on this PC: its read stop cost "
@@ -1978,10 +1987,29 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 said_off = true;
             }
         }
-        if ((!asked.empty() || r.shared >= 0) && m.marks_cap() > 0) {
+        if ((!asked.empty() || r.shared >= 0 || ft_cfg.enabled) && m.marks_cap() > 0) {
             std::vector<std::pair<int64_t, int64_t>> spans;
             for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
-            cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16, spans);
+            if (ft_cfg.enabled) {
+                cuts = maya::ds4::freetoken_mark_plan(asked, asked_prios, r.shared, r.tail, r.ids, (int64_t) from,
+                                                      (int64_t) r.ids.size(), m.marks_cap(),
+                                                      std::max<int64_t>(16, ft_cfg.min_gap), ft_cfg, spans);
+                std::vector<std::pair<int64_t, uint8_t>> prios;
+                prios.reserve(cuts.size());
+                for (const maya::ds4::MarkAt& c : cuts) prios.emplace_back(c.pos, c.prio);
+                m.set_mark_prios(prios);
+                static bool said_ft = false;
+                if (!said_ft) {
+                    std::fprintf(stderr, "maya ds4 serve: FreeToken semantic anchors enabled (DS4_FREETOKEN_MARKS=1, "
+                                         "min_pos=%lld, min_gap=%lld, cap=%d)\n",
+                                 (long long) ft_cfg.min_pos, (long long) std::max<int64_t>(16, ft_cfg.min_gap),
+                                 m.marks_cap());
+                    said_ft = true;
+                }
+            } else {
+                cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16,
+                                            spans);
+            }
             for (const maya::ds4::MarkAt& c : cuts)
                 if (c.pos == (int64_t) r.tail && c.pos > (int64_t) from) P.tail_at = c.pos;   // (the plan kept it there)
             static bool said = false;

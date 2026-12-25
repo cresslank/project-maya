@@ -61,10 +61,12 @@
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
+#include "ds4_cpu_ccd0.hpp"
 #include "ds4_pool.hpp"
 #include "ds4_path_policy.hpp"
 #include "ds4_place.hpp"
 #include "ds4_prefill_stats.hpp"
+#include "ds4_freetoken.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
 #include "ds4_reader_cpus.hpp"
@@ -2218,6 +2220,9 @@ struct Model::Impl {
     uint16_t* embed_pinned = nullptr;
     std::vector<float> freqs_win, freqs_comp;
     std::vector<std::unique_ptr<Pool>> pools;   // one per NUMA node, its workers on that node's cores
+    L3Topology l3_topo;                         // asymmetric L3 topology (DS4_CPU_CCD0_WARM=1)
+    Ccd0Config ccd0_cfg;                        // DS4_CPU_CCD0_* knobs
+    std::unique_ptr<Ccd0WarmTracker> ccd0_warm; // non-null only when CCD0 warm-cold pinning is active
     std::vector<std::vector<int>> cores;        // each node's physical cores
     std::vector<std::vector<os::Core>> core_threads;   // ... each with its logical CPUs and efficiency class
     std::string lane_name = "cores";            // the CPU lane's pools: which of lane_cfgs() (tune_lane picks one)
@@ -2466,6 +2471,7 @@ struct Model::Impl {
         std::vector<std::vector<float>> comp;
         bool shared = false;          // (a mark's: the end of a shared start, kept before the others)
         uint64_t used = 0;            // (a mark's: its last use, mark_clock)
+        uint8_t prio = 0;             // (FreeToken: semantic retention priority, in-memory only; 0 = default/tail)
     };
     Check ck[3];                      // the end of the last prompt, the position before it, and the anchor: the
                                       // position before the end of the first prompt of the run of prompts that each
@@ -2477,6 +2483,8 @@ struct Model::Impl {
     // or before pos and holds the state of the conversation's own tokens up to it
     std::vector<Check> mk;
     uint64_t mark_clock = 0;
+    const bool freetoken_on = FreeTokenConfig::env_enabled();
+    std::vector<std::pair<int64_t, uint8_t>> mark_prio_hints;   // (FreeToken: cleared/replaced per prompt when on)
     bool slot_held = false;           // slot_save took this state and nothing has changed it since
     // --parallel (Options::seqs > 1): every conversation's state.  The bound one's host state lives in the fields above
     // (pos, toks, ctoks, ck, mk, slot_held) and its device buffers in the layers and the sources; seq_park() moves that
@@ -15033,6 +15041,13 @@ struct Model::Impl {
         const bool leaves_none = logical == 0 || logical - std::min(logical, used) < (size_t) spare_cores + 1;
         for (size_t X = 0; X < c.cpus.size(); ++X) {
             std::vector<int> v = c.cpus[X];
+            const bool ccd0_only = (X == 0 && NH == 1 && l3_topo.asymmetric &&
+                                    (ccd0_cfg.mode == Ccd0Mode::Ccd0Cores || ccd0_cfg.mode == Ccd0Mode::Ccd0Smt) &&
+                                    !core_threads.empty());
+            if (ccd0_only) {
+                std::vector<int> ccd0 = select_ccd0_cpus(core_threads[0], l3_topo, ccd0_cfg.mode == Ccd0Mode::Ccd0Smt);
+                if (!ccd0.empty()) v = std::move(ccd0);
+            }
             // Opt-in: order only the CPU-lane workers without restricting the rest of the engine.
             // The list is filtered to this part's allowed CPUs and any unlisted CPUs retain their original order.
             if (X == 0 && c.cpus.size() == 1) {
@@ -15053,17 +15068,40 @@ struct Model::Impl {
                 }
             }
             if (X == 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());   // (the service thread's)
-            if (X == 0 && o.cpu_threads <= 0 && leaves_none && (int) v.size() > spare_cores + 1)
+            if (X == 0 && !ccd0_only && o.cpu_threads <= 0 && leaves_none && (int) v.size() > spare_cores + 1)
                 v.resize(v.size() - (size_t) spare_cores);
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
-            out.push_back(std::make_unique<Pool>(nw, v, lane_spin_us()));
+            std::vector<int> tiers;
+            if (X == 0 && NH == 1 && ccd0_cfg.mode == Ccd0Mode::Split && l3_topo.asymmetric) {
+                tiers.reserve((size_t) nw);
+                for (int i = 0; i < nw; ++i) {
+                    const int t = l3_topo.tier_of(v[(size_t) i]);
+                    tiers.push_back(t >= 0 ? t : 1);
+                }
+            }
+            auto pool = std::make_unique<Pool>(nw, v, lane_spin_us(), tiers);
+            if (!tiers.empty()) {
+                const int ct = l3_topo.tier_of(svc);
+                pool->set_caller_tier(ct >= 0 ? ct : 0);
+            }
+            out.push_back(std::move(pool));
         }
         return out;
     }
     // the CPU lane's workers: lane_cfgs' first (cores), or the one MAYA_DS4_CPU_LANE=<name> asks for; tune_lane may
     // change them once the experts are placed
     void make_pools() {
+        ccd0_cfg = ccd0_config_from_env();
+        l3_topo = L3Topology{};
+        ccd0_warm.reset();
+        if (ccd0_cfg.enabled) {
+            std::vector<int> allowed;
+            for (const auto& p : core_threads)
+                for (const os::Core& co : p)
+                    for (int cpu : co.cpus) allowed.push_back(cpu);
+            l3_topo = detect_host_l3_topology(allowed);
+        }
         const std::vector<LaneCfg> cfgs = lane_cfgs();
         size_t pick = 0;
         if (const char* v = std::getenv("MAYA_DS4_CPU_LANE"))
@@ -15071,6 +15109,31 @@ struct Model::Impl {
                 if (cfgs[i].name == v) pick = i;
         lane_name = cfgs[pick].name;
         pools = pools_for(cfgs[pick]);
+        if (ccd0_cfg.enabled) {
+            if (ccd0_cfg.mode == Ccd0Mode::Split && NH == 1 && l3_topo.asymmetric && !pools.empty() &&
+                pools[0]->tier_size(0) > 0 && pools[0]->tier_size(1) > 0) {
+                ccd0_warm = std::make_unique<Ccd0WarmTracker>(ccd0_cfg);
+                std::fprintf(stderr,
+                             "ds4: CPU lane CCD0 V-Cache pinning on (DS4_CPU_CCD0_WARM=1 split): CCD0 %d thr (%.0f MiB L3), "
+                             "CCD1 %d thr (%.0f MiB L3), slots=%d cold_spill=%d decay=%d admit=%.2f margin=%.2f\n",
+                             pools[0]->tier_size(0), (double) l3_topo.ccd0_l3_bytes / (1024.0 * 1024.0),
+                             pools[0]->tier_size(1), (double) l3_topo.ccd1_l3_bytes / (1024.0 * 1024.0),
+                             ccd0_cfg.slots, ccd0_cfg.cold_spill, ccd0_cfg.decay_every, (double) ccd0_cfg.admit_min,
+                             (double) ccd0_cfg.promote_margin);
+            } else if ((ccd0_cfg.mode == Ccd0Mode::Ccd0Cores || ccd0_cfg.mode == Ccd0Mode::Ccd0Smt) && NH == 1 &&
+                       l3_topo.asymmetric && !pools.empty()) {
+                std::fprintf(stderr,
+                             "ds4: CPU lane CCD0-only %s (DS4_CPU_CCD0_WARM=%d): %d thr on CCD0 (%.0f MiB L3), "
+                             "CCD1 untouched\n",
+                             ccd0_cfg.mode == Ccd0Mode::Ccd0Smt ? "SMT" : "cores", (int) ccd0_cfg.mode,
+                             pools[0]->size(), (double) l3_topo.ccd0_l3_bytes / (1024.0 * 1024.0));
+            } else {
+                std::fprintf(stderr,
+                             "ds4: CPU lane CCD0 V-Cache pinning requested (DS4_CPU_CCD0_WARM=%d): no-op (%s)\n",
+                             (int) ccd0_cfg.mode,
+                             NH != 1 ? "NH != 1" : (!l3_topo.asymmetric ? "symmetric or undetected L3" : "single tier active"));
+            }
+        }
         bool spin_bad = false;
         const int spin = lane_spin_us(&spin_bad);
         if (spin_bad)
@@ -15456,23 +15519,35 @@ struct Model::Impl {
         }
     }
     // the restore point at position `at` to fill (nullptr: none kept, or one there already - in use again)
+    uint8_t mark_prio_of(int64_t at, bool shared) const {
+        if (!freetoken_on) return 0;
+        for (const auto& kv : mark_prio_hints)
+            if (kv.first == at) return shared ? std::max<uint8_t>(kv.second, kAnchorShared) : kv.second;
+        return shared ? (uint8_t) kAnchorShared : 0;
+    }
+    void set_mark_prios(const std::vector<std::pair<int64_t, uint8_t>>& prios) {
+        if (freetoken_on) mark_prio_hints = prios;
+    }
     Check* mark_room(int64_t at, bool shared) {
         if (marks_cap() <= 0 || at <= 0) return nullptr;
+        const uint8_t prio = mark_prio_of(at, shared);
         for (Check& x : mk)
             if (x.pos == at) {
                 x.shared = x.shared || shared;
+                if (freetoken_on) x.prio = std::max(x.prio, prio);
                 x.used = ++mark_clock;
                 return nullptr;
             }
         size_t k = mk.size();
         if ((int) k >= marks_cap()) {
             std::vector<MarkUse> u;
-            for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used});
-            k = (size_t) mark_victim(u);
+            for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used, x.prio});
+            k = (size_t) (freetoken_on ? freetoken_mark_victim(u) : mark_victim(u));
         } else
             mk.emplace_back();
         Check& c = mk[k];   // (one given up: its buffers taken over)
         c.shared = shared;
+        c.prio = prio;
         c.used = ++mark_clock;
         slot_held = false;   // (a slot taken before holds no such point)
         return &c;
@@ -15992,11 +16067,14 @@ struct Model::Impl {
         for (int k = 0; k < 3; ++k) ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
                                                                // this one replaced)
         mk = std::move(got_mk);
-        for (Check& x : mk) x.used = ++mark_clock;   // (in the slot's order; past this engine's cap, the ones
+        for (Check& x : mk) {
+            x.used = ++mark_clock;   // (in the slot's order; past this engine's cap, the ones
+            if (freetoken_on) x.prio = x.shared ? (uint8_t) kAnchorShared : 0;
+        }
         while ((int) mk.size() > marks_cap()) {       //  mark_victim() picks go)
             std::vector<MarkUse> u;
-            for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used});
-            mk.erase(mk.begin() + mark_victim(u));
+            for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used, x.prio});
+            mk.erase(mk.begin() + (freetoken_on ? freetoken_mark_victim(u) : mark_victim(u)));
         }
         slot_held = false;
         ok = true;
@@ -17899,8 +17977,14 @@ struct Model::Impl {
         static const bool flow_on =
             !stats && (std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0);
         static const bool flow_check = flow_on && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
+        static const bool w16_check = kc::exl3_cpu_w16() && std::getenv("DS4_CPU_W16_CHECK") != nullptr;
         const int ne = (int) ents.size();
-        exl3_experts(c, x, ldx, ents.data(), ne, part, nodes, phase, flow_on);
+        if (NH == 1 && ccd0_warm && pools.size() == 1 && l3_topo.asymmetric && ne > 0) {
+            exl3_experts_ccd0(c, x, ldx, ents.data(), ne, part, *pools[0], phase, flow_on, *ccd0_warm, l.il);
+            if (!flow_check && !w16_check) return;
+        } else {
+            exl3_experts(c, x, ldx, ents.data(), ne, part, nodes, phase, flow_on);
+        }
         if (flow_check && ne > 0) {
             int rows = 0;
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
@@ -17918,7 +18002,6 @@ struct Model::Impl {
         }
         // DS4_CPU_W16_CHECK=1 (with DS4_CPU_W16=1): each call's outputs against the same call without the 16-bit lanes,
         // bit for bit (twice the time; the switch is off only between the two runs, when no lane job is running)
-        static const bool w16_check = kc::exl3_cpu_w16() && std::getenv("DS4_CPU_W16_CHECK") != nullptr;
         if (w16_check && ne > 0) {
             int rows = 0;
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
@@ -26155,6 +26238,32 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDefault, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
+            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
+            next = h_idx[m];
+        } else if (dice_cfg.enabled) {
+            // DS4_DICE=1 (Proposition 1): exact Gumbel-max target picks y*_0..y*_n in one launch; accept iff draft == y*.
+            maya::kernels::SamplerParams sp;
+            sp.greedy = false;
+            sp.temperature = temperature;
+            sp.top_p = top_p;
+            sp.top_k = top_k;
+            sp.min_p = min_p;
+            sp.seed = seed;
+            sp.counter = counter;
+            sp.logit_bias = cur_bias;
+            int h = 0;
+            const int* hr = pen_rows(p0 + 1, T, sp, h);
+            dice_sample_verify(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
+            if (spec_hmap) {
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+                std::memcpy(h_idx, d_ints + 16, (size_t) T * 4);
+            } else {
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+            }
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
             next = h_idx[m];
@@ -37435,6 +37544,16 @@ struct Model::Impl {
                              cpu_job_n[i] ? cpu_job_ns[i] / 1e3 / cpu_job_n[i] : 0.0,
                              100.0 * cpu_job_ns[i] / 1e6 / (cpu_ph_ms[i] * thr), thr);
         }
+        if (ccd0_warm && ccd0_cfg.stats) {
+            const Ccd0WarmTracker::Stats s = ccd0_warm->stats();
+            std::fprintf(stderr,
+                         "CCD0 V-Cache: warm_hits=%llu cold_misses=%llu cold_spills=%llu promotions=%llu "
+                         "evictions=%llu decays=%llu active_warm=%d/%d\n",
+                         (unsigned long long) s.warm_hits, (unsigned long long) s.cold_misses,
+                         (unsigned long long) s.cold_spills, (unsigned long long) s.promotions,
+                         (unsigned long long) s.evictions, (unsigned long long) s.decays, s.warm_count,
+                         ccd0_cfg.slots);
+        }
         const auto write = [](const std::string& path, const std::vector<uint32_t>& v) {
             const std::string tmp = path + ".tmp";
             std::FILE* f = std::fopen(tmp.c_str(), "wb");
@@ -38165,6 +38284,7 @@ void Model::pin() {
     if (p_->pin() && p_->part_link()) p_->part_mirror(part::kPin, part::Writer());
 }
 void Model::mark(bool shared) { p_->mark(shared); }
+void Model::set_mark_prios(const std::vector<std::pair<int64_t, uint8_t>>& prios) { p_->set_mark_prios(prios); }
 int Model::marks_cap() const { return Impl::marks_cap(); }
 size_t Model::check_bytes() const { return p_->check_bytes(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
