@@ -344,3 +344,67 @@ Conclusion: DSpark's `head` and `markov_head` projections are already tightly al
   "DS4_FREETOKEN_MARKS": "1"
 }
 ```
+
+---
+
+## 7. Phase 3 Wave 1 & Elastic VMM KV (`v1.2.33-kdesk.5`)
+
+With `bailey`'s mixed-DIMM non-ECC DDR5-4000 RAM fixed for stability and `--parallel 4 --max-context 1048576 --reserve-mib 600` preserved, Phase 3 Wave 1 profiled CPU/HBM rooflines and screened built-in flags before shipping **Elastic VMM KV (`DS4_KV_ELASTIC=1`)** in `v1.2.33-kdesk.5`.
+
+### 7.1 End-to-End Progression (`v1.2.33-kdesk.2` to `v1.2.33-kdesk.5`)
+
+| Metric | `v1.2.33-kdesk.2` (3s) | `v1.2.33-kdesk.3` (3s) | `v1.2.33-kdesk.4` (5s) | **`v1.2.33-kdesk.5` (5s)** | Delta vs `.4` / `.2` |
+|---|---:|---:|---:|---:|---:|
+| Solo decode (`N=1`) | `75.00 +/- 3.23 tok/s` | `85.72 +/- 4.41 tok/s` | `88.37 +/- 3.10 tok/s` | **`90.85 +/- 3.84 tok/s`** | **+2.8%** / **+21.1%** |
+| Concurrent decode (`N=4` agg) | `92.20 +/- 13.47 tok/s` | `102.10 +/- 14.68 tok/s` | `105.14 +/- 10.28 tok/s` | **`114.05 +/- 10.87 tok/s`** (`stat 112.95`) | **+8.5%** / **+23.7%** |
+| Verify latency (`N=1`) | `29.77 ms/rd` | `25.36 ms/rd` | `24.90 ms/rd` | **`24.24 ms/rd`** (`draft 2.346 ms/rd`) | **-2.6%** / **-18.6%** |
+| CPU-lane miss rate (`N=1 / N=4`) | `7.86% / 8.21%` | `7.09% / 8.35%` | `6.62% / 7.98%` | **`6.34% / 7.10%`** | **-0.28 / -0.88 pp** |
+| Prefill (`8K / 32K / 128K`) | `2292 / 3131 / 3384 tok/s` | `2287 / 3120 / 3371 tok/s` | `2271 / 3088 / 3342 tok/s` | **`2308 / 3111 / 3357 tok/s`** | **+1.6% / +0.7% / +0.4%** |
+| Warm prefix TTFT speedup (`8K/32K/128K`) | baseline | `6.94x / 13.69x / 51.89x` | `6.77x / 30.98x / 136.0x` | **`6.84x / 31.98x / 139.21x`** | preserved |
+| VRAM experts / HugeTLB | `5593 / 43/43` | `5592 / 43/43` | `5596 / 43/43` | **`5874-5879 / 43/43`** (`130.8/154.6 GB`) | **`+278..283` experts** |
+
+*Headroom note:* On a settled `--parallel 4` startup (`vram-late.txt` recorded `320 MiB`), `DS4_KV_ELASTIC=1` keeps **`648 MiB` free VRAM** (`>= 600 MiB` reserve). The 5-seed benchmark run immediately followed the `--parallel 1` `1d` proof (which wrote `256 MiB` into `vram-late.txt`), reporting `582 MiB` free.
+
+### 7.2 Wave 1 Hardware Roofline and Rejected Experiments
+
+- **CPU EXL3 roofline (`exl3_cpu_bench`, `avx512vnni`, `16t`, GLM-5.3 geometry `E=4096, FF=2048`; scale `~1.41x` for DS4):**
+  - `K=3.0`: `T=1` `0.229 ms` (`41.1 GB/s`), `T=4` `0.291 ms` (`32.4 GB/s`), `T=8` `0.373 ms`, `T=16` `0.714 ms`.
+  - `K=2.5 / 2.0 / 1.5`: faster at `T=1` (`0.218 / 0.176 / 0.149 ms`), but all bitwidths converge to `0.356-0.373 ms` (`T=8`) and `0.707-0.739 ms` (`T=16`), proving wide verify/prefill batches are compute-bound in dequant+FP32 FMA. Raw DDR5 STREAM (`256 MiB`): `READ T8=55.84 GB/s`, `READ T16=70.25 GB/s`, `TRIAD T16=53.99 GB/s`.
+- **Blackwell probes (`sm_120`):**
+  - `CU_MEM_ALLOCATION_COMP_GENERIC`: supported (`actual_comp=1`), zero HBM read speedup on random EXL3 (`1624.74` vs `1618.44 GB/s`), sparse 75% zeros (`1618.92` vs `1621.27`), or all zeros (`1623.98` vs `1620.33`). Dropped.
+  - Decode clocks (`nvidia-smi dmon`): `sm=98-100%`, steady P2 `mclk=13365 MHz`, `pclk=2070-2302 MHz`, `174-299 W`. No idle downclocking; `-lgc` unnecessary.
+- **Built-in zero-code HIP fusion flags (dropped):** 5-seed stacked `all9` (`HC_FUSE=2, HC_MSN=1, HC_MIX_SPLIT=2, KV_ONE=1, FIN_FOLD=1, ROUTE_FUSE=2, X_EARLY=1, DECODE_TRIM=12, MARKOV_Q8=1`) regressed `N=1` `87.58` (`-0.9%`, `ver +5.2%`) and `N=4` `102.86` (`-2.2%`); `exact8` (excl. `MARKOV_Q8`) regressed `N=1` `86.59` (`-2.0%`, `ver +6.7%`) and `N=4` `103.52` (`-1.5%`).
+- **`exl3.cu` cache hints (dropped):** `L1::evict_first.L2::evict_first.u32` rejected by `ptxas` on `sm_120` (requires `.v8.b32/.v4.b64`). `L1::evict_first.L2::256B.u32` 5-seed was mixed/noise (`N=1` `90.53` `+2.4%`, `N=4` `104.32` `-0.8%`, `ver +0.4%`). Keep `__ldcs`.
+- **`HeteroMoE` `N=4` cold-expert multiplicity audit (skipped for decode):** `DS4_MULT_STATS=1` (`25,116` cold calls, `30,521` expert-toks) measured `n=1: 85.34%`, `n=2..3: 12.94%`, `n=4..7: 1.63%`, `n>=8: 0.08%`. Only `1.71%` reach the CPU-vs-PCIe crossover.
+- **`--suffix-draft 3 vs 0` (keep default `3`):** 4-prompt repetitive coding probe ran faster off (`98.97` vs `95.41`), but balanced 5-seed `sfx=0` regressed slightly (`N=1` `87.41` `-1.1%`, `N=4` `103.63` `-1.4%`).
+- **Draft VRAM (`MAYA_DS4_DRAFT_VRAM`):** `48` and `32` regressed draft latency (`2.41 -> 2.73 / 3.32 ms`); keep `64`.
+- **`lxe/inference-optimization` synthesis:** motivated Elastic VMM KV (`--kv-grow` pattern) and confirmed single-epoch offline KL distillation into MTP stays flat while multi-step rollout wins.
+
+### 7.3 Elastic VMM KV (`DS4_KV_ELASTIC=1`, `DS4_KV_ELASTIC_INIT=65536`)
+
+- **Design (`src/ds4/ds4_kv_vmm.hpp`, `src/ds4/ds4_kv_vmm_test.cpp`, `src/ds4/ds4_model.cu`):**
+  - Reuses runtime-loaded CUDA Driver VMM APIs from `ds4_peer_vmm.hpp` (no `libcuda` link dependency). Opt-in behind `DS4_KV_ELASTIC=1` on single-GPU non-GGUF/non-FITQ uniform EXL3 builds (`helper_n == 0`, `!file_experts`, `!part_srv`).
+  - Reserves full `max_context` (`1,048,576`) virtual address space for all 4 slots' KV caches (`ckv` and `ik`) while mapping only `DS4_KV_ELASTIC_INIT` (`65,536`) tokens of physical `2 MiB` chunks.
+  - Carves the coldest static trunk experts (`284-285` experts, `~3.74 GB` mapped, covering `3.64 GB` unmapped KV VA) into dedicated shrinkable VMM `ExpertSlab` regions (`slots [l.n_slots, l.n_slots + l.n_el_live)`, `min_bytes=0`) with permanent HugeTLB RAM copies, trimming `vram_pad` 2 MiB VMM alignment slack from static `n_vram` so cold-start headroom stays above `--reserve-mib 600`.
+  - When any sequence grows past its mapped boundary (`ensure_kv_mapped`, also invoked in `slot_load()`), the coldest elastic experts are evicted after `cache_drain()` + `rc_drain()`, and their `2 MiB` handles teleport via `ChunkPool` directly into the growing KV `ElasticBuf`. When a sequence resets (`maybe_shrink_kv`), KV unmaps back to `init` and `parts_to_blob` restores tail experts (falling back to the hottest unresident expert if the original was promoted while evicted), with clean rollback on copy failure.
+- **Hardening fixes verified before merge:**
+  - Tightened activation guard (`helper_n == 0`, `!file_experts`, `!part_srv`, `!front_only`, `!rh_lead`, `!rh_serve`, `!l.vram_mxp2`).
+  - Post-`apply_slots()` elastic expert selection (eliminating a 33-expert placement hole) + `vmm_pad_bytes` slack trimming.
+  - Bounded `lc_take`, `save_x3_check`, `lend_prefetch`, `lend_hold`, and `borrow_end` with `< l.n_slots` so `MAYA_DS4_EXL3_LEND=1` does not redundantly re-upload all 285 elastic experts after every chunked prefill.
+  - Included `L0.n_el_live` in `chunk_layer`'s `n_vs` (plus non-`flow` chunk `run_set` on `el_base`) so `moe_sort`, `b[]`, and `flow_layer` never drop elastic experts or read past `b.end()`.
+  - Updated `INFO expert_slots` / `cpu_experts`, `VRAM slots=`, and `Model::tiers()` to include `l.n_el_live`.
+- **Losslessness and lifecycle verification (`bailey`, `maya-ds4-kvel` @ `95afa81a`):**
+  - `ds4_kv_vmm_test`: `OK` (`gran=2.0 MiB`); `ds4_gguf_test --parity`: `ALL OK (0 failed)`; `kdesk` DS4/DICE test suite: `6/6` passed.
+  - **Bit-exact post-restore lifecycle proof (`--parallel 1 --no-expert-cache --dspark off --suffix-draft 0`, `MAYA_DS4_SPEC_HEAD=0`, `DS4_RECENT=0`, `DS4_SERVE_DUMP`):** `64K -> 196,608` grow (evicted 9 tail experts) -> `131K` chunked prefill + 16 decode -> `reset()` -> shrink (`freed 56 chunks`, restored 9 tail experts) -> **`64/64` exact tokens, `nan_inf = 0`, `row0_max_abs = 0.0`, `all_max_abs = 0.0`, `mean_kl = 0.0`, `max_kl = 0.0`, `top1_pct = 100.0%`** across all 64 x 129,280 logits.
+  - **`--parallel 4` lifecycle proof:** `64K -> 196,608` grow (evicted 10) -> `reset()` -> shrink (`freed 56 chunks`, restored 10), `64/64` exact tokens, `free = 648 MiB`, `5874/15744` VRAM experts, `INFO expert_slots=5490 cpu_experts=9870`, `43/43` HugeTLB.
+  - **1024-token frozen-cache KL (`DS4_RECENT=0`, `kvel_64k_v4` vs `base_r1`):** `window16` `mean=0.003832, med=1.22e-5, p99=0.0470, max=0.1312, top1=97.85%`; `chunk8192` `mean=0.003936, med=1.00e-5, p99=0.0584, max=0.0921, top1=97.75%` (`nan=0` in both; identical order to CPU-vs-GPU placement FP rounding).
+  - **5-seed balanced `mode=full` (`kv_elastic_v4_64k_full_5s`):** solo `N=1 = 90.85 +/- 3.84 tok/s` (`tau=2.768`, `ver=24.24 ms`, `miss=6.34%`), agg `N=4 = 114.05 +/- 10.87 tok/s` (`stat 112.95`, `+8.48%`, `miss=7.10%`), prefill `8K / 32K / 128K = 2308 / 3111 / 3357 tok/s` (warm TTFT `6.84x / 31.98x / 139.21x`).
+
+### 7.4 Production `bailey-server.config.json` Additions (`v1.2.33-kdesk.5`)
+
+```json
+{
+  "DS4_KV_ELASTIC": "1",
+  "DS4_KV_ELASTIC_INIT": "65536"
+}
+```
