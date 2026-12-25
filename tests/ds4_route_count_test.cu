@@ -5,6 +5,8 @@
 // Needs a GPU, no model.
 #include "../src/ds4/ds4_kernels.cuh"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -110,6 +112,126 @@ int main() {
             CK(cudaFree(d_x));
             CK(cudaFree(d_v));
         }
+    // DS4_ROUTER_EPS_TIE / DS4_ROUTE_PRIOR contract: prior=0 is bit-exact with no-prior, prior=eps>0 swaps
+    // non-resident top-k picks for VRAM-resident experts within eps on sqrt(softplus(logit))+bias (both unfolded and
+    // folded route_publish paths), and leaves picks outside eps untouched with weights renormalized over selected sc.
+    {
+        auto softplus_sqrt = [](float l) -> float {
+            const float sp = l > 20.0f ? l : std::log1pf(std::expf(l));
+            return std::sqrtf(sp);
+        };
+        auto inv_softplus_sq = [](float sc) -> float {
+            const float sp = sc * sc;
+            return sp > 20.0f ? sp : std::logf(std::expm1f(sp));
+        };
+        const int n = 256, T = 1;
+        std::vector<float> lg(1024, -40.0f), bias(n, 0.0f), x(dim, 0.0f);
+        // Set exact target selection scores (bias=0 so bs == sc) for a deterministic multi-swap scenario:
+        //   0..3 resident: 1.00, 0.99, 0.98, 0.97
+        //   4..5 non-resident (in baseline top-6): 0.96, 0.95
+        //   6..7 resident (outside baseline top-6): 0.946 (gap 0.004 to #5, 0.014 to #4),
+        //                                           0.942 (gap 0.008 to #5, 0.018 to #4)
+        //   8    resident (outside eps=0.010):      0.930 (gap 0.020 to #5)
+        const int ids_sc[] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+        const float target_sc[] = {1.00f, 0.99f, 0.98f, 0.97f, 0.96f, 0.95f, 0.946f, 0.942f, 0.930f};
+        for (size_t i = 0; i < 9; ++i) lg[ids_sc[i]] = inv_softplus_sq(target_sc[i]);
+        std::vector<unsigned long long> vram(n, 0ull);
+        for (int i : {0, 1, 2, 3, 6, 7, 8}) vram[i] = 0x10000ull + (unsigned long long) i * 256;
+
+        float* d_lg = dev<float>(lg.size());
+        float* d_b = dev<float>(n);
+        float* d_x = dev<float>(x.size());
+        unsigned long long* d_v = dev<unsigned long long>(n);
+        CK(cudaMemcpy(d_lg, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_b, bias.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_v, vram.data(), (size_t) n * 8, cudaMemcpyHostToDevice));
+        Req* d_req = dev<Req>(1);
+        Resp* d_resp = dev<Resp>(1);
+        int* d_cpu_any = dev<int>(1);
+        unsigned* d_hd = dev<unsigned>(1);
+        unsigned* d_pub_cnt = dev<unsigned>(1);
+
+        auto run_case = [&](float prior, bool folded, std::vector<int>& out_idx, std::vector<float>& out_w,
+                            std::vector<unsigned long long>& out_p) {
+            int* d_idx = dev<int>(kPicks);
+            float* d_w = dev<float>(kPicks);
+            unsigned long long* d_p = dev<unsigned long long>(kPicks);
+            CK(cudaMemset(d_req, 0, sizeof(Req)));
+            CK(cudaMemset(d_cpu_any, 0, sizeof(int)));
+            CK(cudaMemset(d_pub_cnt, 0, sizeof(unsigned)));
+            route_publish(d_lg, d_b, n, k, T, 2.5f, d_v, d_x, dim, d_idx, d_w, d_p,
+                          folded ? d_req : nullptr, 1u, s, nullptr, 0, 0, 0,
+                          folded ? d_resp : nullptr, folded ? d_cpu_any : nullptr, folded ? d_hd : nullptr,
+                          nullptr, prior, folded ? d_pub_cnt : nullptr);
+            CK(cudaStreamSynchronize(s));
+            out_idx.resize(kPicks), out_w.resize(kPicks), out_p.resize(kPicks);
+            CK(cudaMemcpy(out_idx.data(), d_idx, kPicks * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(out_w.data(), d_w, kPicks * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(out_p.data(), d_p, kPicks * 8, cudaMemcpyDeviceToHost));
+            CK(cudaFree(d_idx));
+            CK(cudaFree(d_w));
+            CK(cudaFree(d_p));
+        };
+
+        auto check_set = [&](const char* name, float prior, const std::vector<int>& want_sorted, bool folded) {
+            std::vector<int> idx;
+            std::vector<float> w;
+            std::vector<unsigned long long> p;
+            run_case(prior, folded, idx, w, p);
+            std::vector<int> got(idx.begin(), idx.begin() + k);
+            std::sort(got.begin(), got.end());
+            float wsum = 0.0f, scsum = 0.0f;
+            for (int r = 0; r < k; ++r) {
+                wsum += w[r];
+                scsum += softplus_sqrt(lg[idx[r]]);
+            }
+            bool ok = (got == want_sorted) && std::fabs(wsum - 2.5f) < 1e-5f;
+            for (int r = 0; r < k && ok; ++r) {
+                const float exp_w = softplus_sqrt(lg[idx[r]]) / (scsum + 1e-20f) * 2.5f;
+                ok = ok && std::fabs(w[r] - exp_w) < 1e-5f && p[r] == vram[idx[r]];
+            }
+            ++cases;
+            if (!ok) {
+                ++fails;
+                std::printf("FAIL eps_tie %s (folded=%d prior=%g): got [%d,%d,%d,%d,%d,%d] wsum=%g\n",
+                            name, (int) folded, prior, got[0], got[1], got[2], got[3], got[4], got[5], wsum);
+            }
+        };
+
+        for (bool folded : {false, true}) {
+            // eps=0 and eps=0.002 (< 0.004 gap): baseline {0,1,2,3,4,5}
+            check_set("zero", 0.0f, {0, 1, 2, 3, 4, 5}, folded);
+            check_set("below_gap", 0.002f, {0, 1, 2, 3, 4, 5}, folded);
+            // eps=0.005: only #6 (0.946) beats #5 (0.950), #7 (0.942) stays out -> {0,1,2,3,4,6}
+            check_set("single_swap", 0.005f, {0, 1, 2, 3, 4, 6}, folded);
+            // eps=0.010: #6 (0.946) and #7 (0.942) beat #5 (0.950) -> wait: #6 replaces #5 (0.950),
+            // leaving #4 (0.960) with gap 0.018 to #7 (0.942) > 0.010! So still {0,1,2,3,4,6}.
+            check_set("one_not_two", 0.010f, {0, 1, 2, 3, 4, 6}, folded);
+            // eps=0.020: #6 (0.946) and #7 (0.942) beat #4 (0.960) and #5 (0.950); #8 (0.930) gap 0.030 > 0.020
+            check_set("two_swaps", 0.020f, {0, 1, 2, 3, 6, 7}, folded);
+            // Bit-exact check: prior=0.0f matches prior=-1.0f (disabled) identically
+            std::vector<int> i0, im;
+            std::vector<float> w0, wm;
+            std::vector<unsigned long long> p0, pm;
+            run_case(0.0f, folded, i0, w0, p0);
+            run_case(-1.0f, folded, im, wm, pm);
+            ++cases;
+            if (i0 != im || std::memcmp(w0.data(), wm.data(), w0.size() * 4) != 0 || p0 != pm) {
+                ++fails;
+                std::printf("FAIL eps_tie zero_vs_neg folded=%d\n", (int) folded);
+            }
+        }
+        CK(cudaFree(d_pub_cnt));
+        CK(cudaFree(d_hd));
+        CK(cudaFree(d_cpu_any));
+        CK(cudaFree(d_resp));
+        CK(cudaFree(d_req));
+        CK(cudaFree(d_v));
+        CK(cudaFree(d_x));
+        CK(cudaFree(d_b));
+        CK(cudaFree(d_lg));
+    }
     CK(cudaStreamDestroy(s));
     std::printf("ds4_route_count_test: %d of %d cases %s\n", cases - fails, cases, fails ? "FAILED" : "pass");
     return fails ? 1 : 0;
