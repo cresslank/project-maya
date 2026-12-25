@@ -3788,6 +3788,12 @@ struct Model::Impl {
         for (std::thread& t : cache_ths)
             if (t.joinable()) t.join();
         if (ram_th.joinable()) ram_th.join();
+        // Join rc_th before freeing ram_chunks/chunks so no in-flight async H2D DMA reads unmapped host memory.
+        {
+            std::lock_guard<std::mutex> lk(rc_mu);
+        }
+        rc_cv.notify_all();
+        if (rc_th.joinable()) rc_th.join();
         // Stop all flow I/O queues before freeing staging/RAM/store memory they may read or write.
         for (auto& c : chunks)
             if (c) c->io.reset();
@@ -3803,11 +3809,6 @@ struct Model::Impl {
             if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
             if (cudaSetDevice(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
         }
-        {
-            std::lock_guard<std::mutex> lk(rc_mu);
-        }
-        rc_cv.notify_all();
-        if (rc_th.joinable()) rc_th.join();
         for (GlobalPoolClass& gp : gp_classes) {
             if (gp.dev >= 0 && (size_t) gp.dev < devs.size() && cudaSetDevice(devs[(size_t) gp.dev].id) == cudaSuccess)
                 for (cudaEvent_t e : gp.ev)
@@ -12284,6 +12285,101 @@ struct Model::Impl {
             gp_all_eligible = l.nm == 1 && l.dev == di && l.n_cls <= 1 && !l.vram_mxp2 && fmt_ok && !away(l.il) &&
                               l.blob > 0 && (unit(l) & 255u) == 0u;
         }
+        std::vector<double> gp_group_budget(groups.size(), 0.0);
+        std::vector<double> gp_group_want(groups.size(), 0.0);
+        std::vector<double> gp_group_seen(groups.size(), 0.0);
+        std::vector<uint8_t> gp_group_used(groups.size(), 0u);
+        auto print_group_place = [&](size_t gi, double budget) {
+            if (!o.verbose) return;
+            int nv = 0, ne = 0;
+            for (const Layer& l : L)
+                if (l.grp == (int) gi) nv += l.n_vram, ne += l.n_exp;
+            std::fprintf(stderr, "ds4: group %zu (%zu GPUs): %.2f GB a member for experts, %d of %d in VRAM\n", gi,
+                         groups[gi].mem.size(), budget / 1e9, nv, ne);
+            for (const Layer& l : L)
+                if (l.grp == (int) gi && std::getenv("DS4_PLACE_DEBUG"))
+                    std::fprintf(stderr, "  layer %d%s: blob %.2f MB, mean unit %.2f MB, member 0 %.2f MB, %d of %d\n",
+                                 l.il, l.mtp ? " (mtp)" : "", l.blob / 1e6, ucount(l) / 1e6, unit(member(l, 0)) / 1e6,
+                                 l.n_vram, l.n_exp);
+        };
+        auto place_group_per_layer = [&](size_t gi, double budget, double want, double seen) {
+            // DS4_RECENT_FIT=2 (ds4_place.hpp): by the profile, each layer first its recent set, a static and the spare,
+            // then the queue below with each slot priced at the static it adds (the split keeps recent_n + 1 of a
+            // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1.
+            // Safe alongside MAYA_DS4_EXL3_LEND=1 because the fit=2 floor guarantees every layer keeps its full recent
+            // set (>= tail_keep) plus at least one static and the spare.
+            bool fitted = false;
+            if (recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
+                o.expert_cache && (!file_experts || (pk.gguf && ln_land) || pk.fitq)) {
+                std::vector<place::QLayer> q;
+                for (const Layer& l : L)
+                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il))
+                        q.push_back({l.il, l.n_exp, ucount(l), place::shares(prof.data() + (size_t) l.il * g.n_exp, l.n_exp)});
+                std::vector<int> s0, s2;
+                place::queue(q, budget, recent_n, 0, s0);
+                fitted = place::queue(q, budget, recent_n, 2, s2, place_cost_exp);
+                for (size_t i = 0; i < q.size() && fitted; ++i) {
+                    L[(size_t) q[i].il].n_vram = s2[i];
+                    fit0[(size_t) q[i].il] = s0[i];
+                }
+                if (!fitted)
+                    std::fprintf(stderr, "ds4: DS4_RECENT_FIT=2: group %zu's floor (%d recent slots, a static and the spare "
+                                         "a layer) is over its %.2f GB for experts: placed as at 1\n",
+                                 gi, recent_n, budget / 1e9);
+            }
+            if (fitted) {
+                // (placed above)
+            } else if (seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr) {
+                // by the profile: the room to the experts that take the largest share of their layer's routes a byte
+                // (every layer routes as often; one whose routes spread wider gets more of the room) - each layer's
+                // shares smoothed a tenth toward even, so a layer the profile barely saw is not left without
+                std::vector<std::vector<double>> sh(L.size());
+                using Top = std::pair<double, int>;   // (the next expert's share a byte, layer)
+                std::priority_queue<Top> pq;
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
+                    l.n_vram = 0;
+                    if (away(l.il)) continue;   // (the pool: another PC runs this layer)
+                    const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                    double sum = 0;
+                    for (int e = 0; e < l.n_exp; ++e) sum += p[e];
+                    std::vector<double>& s = sh[(size_t) l.il];
+                    for (int e = 0; e < l.n_exp; ++e)
+                        s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
+                    std::sort(s.begin(), s.end(), std::greater<double>());
+                    pq.push({s[0] / ucount(l), l.il});
+                }
+                double used = 0;
+                while (!pq.empty()) {
+                    const int il = pq.top().second;
+                    pq.pop();
+                    Layer& l = L[(size_t) il];
+                    if (used + ucount(l) > budget) continue;   // (this layer's experts no longer fit; smaller ones may)
+                    used += ucount(l);
+                    if (++l.n_vram < l.n_exp) pq.push({sh[(size_t) il][(size_t) l.n_vram] / ucount(l), il});
+                }
+            } else {   // as even as the room goes: each layer the same share of its experts
+                const double frac = want > 0 ? std::min(1.0, budget / want) : 0.0;
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
+                    l.n_vram = away(l.il) ? 0 : std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
+                    // never more than fits: the floor of each layer's share can still round up the total
+                    while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
+                }
+                double used = 0;
+                for (Layer& l : L)
+                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1) used += (double) ucount(l) * l.n_vram;
+                // what the floors left: whole experts, layer by layer
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1 || away(l.il)) continue;
+                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
+                        ++l.n_vram;
+                        used += (double) ucount(l);
+                    }
+                }
+            }
+            print_group_place(gi, budget);
+        };
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             std::vector<double> mroom;   // each member's
             bool charged = false;
@@ -12530,92 +12626,14 @@ struct Model::Impl {
                              (int) pk.fitq, (int) o.expert_cache, recent_n,
                              std::getenv("DS4_PLACE_UNIFORM") != nullptr ? 1 : 0);
             }
-            // DS4_RECENT_FIT=2 (ds4_place.hpp): by the profile, each layer first its recent set, a static and the spare,
-            // then the queue below with each slot priced at the static it adds (the split keeps recent_n + 1 of a
-            // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1.
-            // Safe alongside MAYA_DS4_EXL3_LEND=1 because the fit=2 floor guarantees every layer keeps its full recent
-            // set (>= tail_keep) plus at least one static and the spare.
-            bool fitted = gp_placed;
-            if (!gp_placed && recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
-                o.expert_cache && (!file_experts || (pk.gguf && ln_land) || pk.fitq)) {
-                std::vector<place::QLayer> q;
-                for (const Layer& l : L)
-                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il))
-                        q.push_back({l.il, l.n_exp, ucount(l), place::shares(prof.data() + (size_t) l.il * g.n_exp, l.n_exp)});
-                std::vector<int> s0, s2;
-                place::queue(q, budget, recent_n, 0, s0);
-                fitted = place::queue(q, budget, recent_n, 2, s2, place_cost_exp);
-                for (size_t i = 0; i < q.size() && fitted; ++i) {
-                    L[(size_t) q[i].il].n_vram = s2[i];
-                    fit0[(size_t) q[i].il] = s0[i];
-                }
-                if (!fitted)
-                    std::fprintf(stderr, "ds4: DS4_RECENT_FIT=2: group %zu's floor (%d recent slots, a static and the spare "
-                                         "a layer) is over its %.2f GB for experts: placed as at 1\n",
-                                 gi, recent_n, budget / 1e9);
-            }
-            if (fitted) {
-                // (placed above)
-            } else if (seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr) {
-                // by the profile: the room to the experts that take the largest share of their layer's routes a byte
-                // (every layer routes as often; one whose routes spread wider gets more of the room) - each layer's
-                // shares smoothed a tenth toward even, so a layer the profile barely saw is not left without
-                std::vector<std::vector<double>> sh(L.size());
-                using Top = std::pair<double, int>;   // (the next expert's share a byte, layer)
-                std::priority_queue<Top> pq;
-                for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
-                    l.n_vram = 0;
-                    if (away(l.il)) continue;   // (the pool: another PC runs this layer)
-                    const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
-                    double sum = 0;
-                    for (int e = 0; e < l.n_exp; ++e) sum += p[e];
-                    std::vector<double>& s = sh[(size_t) l.il];
-                    for (int e = 0; e < l.n_exp; ++e)
-                        s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
-                    std::sort(s.begin(), s.end(), std::greater<double>());
-                    pq.push({s[0] / ucount(l), l.il});
-                }
-                double used = 0;
-                while (!pq.empty()) {
-                    const int il = pq.top().second;
-                    pq.pop();
-                    Layer& l = L[(size_t) il];
-                    if (used + ucount(l) > budget) continue;   // (this layer's experts no longer fit; smaller ones may)
-                    used += ucount(l);
-                    if (++l.n_vram < l.n_exp) pq.push({sh[(size_t) il][(size_t) l.n_vram] / ucount(l), il});
-                }
-            } else {   // as even as the room goes: each layer the same share of its experts
-                const double frac = want > 0 ? std::min(1.0, budget / want) : 0.0;
-                for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
-                    l.n_vram = away(l.il) ? 0 : std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
-                    // never more than fits: the floor of each layer's share can still round up the total
-                    while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
-                }
-                double used = 0;
-                for (Layer& l : L)
-                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1) used += (double) ucount(l) * l.n_vram;
-                // what the floors left: whole experts, layer by layer
-                for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1 || away(l.il)) continue;
-                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
-                        ++l.n_vram;
-                        used += (double) ucount(l);
-                    }
-                }
-            }
-            if (o.verbose) {
-                int nv = 0, ne = 0;
-                for (const Layer& l : L)
-                    if (l.grp == (int) gi) nv += l.n_vram, ne += l.n_exp;
-                std::fprintf(stderr, "ds4: group %zu (%zu GPUs): %.2f GB a member for experts, %d of %d in VRAM\n", gi,
-                             groups[gi].mem.size(), budget / 1e9, nv, ne);
-                for (const Layer& l : L)
-                    if (l.grp == (int) gi && std::getenv("DS4_PLACE_DEBUG"))
-                        std::fprintf(stderr, "  layer %d%s: blob %.2f MB, mean unit %.2f MB, member 0 %.2f MB, %d of %d\n",
-                                     l.il, l.mtp ? " (mtp)" : "", l.blob / 1e6, ucount(l) / 1e6, unit(member(l, 0)) / 1e6,
-                                     l.n_vram, l.n_exp);
+            if (gp_placed) {
+                gp_group_budget[gi] = budget;
+                gp_group_want[gi] = want;
+                gp_group_seen[gi] = seen;
+                gp_group_used[gi] = 1u;
+                print_group_place(gi, budget);
+            } else {
+                place_group_per_layer(gi, budget, want, seen);
             }
             // (multi-member TP groups - EXL3 uneven split128, GGUF uneven blocks, FITQ: the mean above only proposed -
             //  each member's exact bytes, its own part of every split slot plus any single-device MTP blocks it holds,
@@ -12635,6 +12653,12 @@ struct Model::Impl {
                 gp_lend_cls.assign(devs.size(), -1);
                 gp_classes.clear();
                 for (Layer& l : L) l.gp_cls = -1;
+                for (size_t gi = 0; gi < groups.size(); ++gi) {
+                    if (!gp_group_used[gi]) continue;
+                    for (Layer& l : L)
+                        if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il)) l.n_vram = 0;
+                    place_group_per_layer(gi, gp_group_budget[gi], gp_group_want[gi], gp_group_seen[gi]);
+                }
             } else {
                 if (gp_evict_pol == GpEvictPolicy::kHazard || gp_admit_age > 0)
                     gp_freq.init(g.nl, g.n_exp, prof.data(), prof.size());
@@ -16635,6 +16659,10 @@ struct Model::Impl {
             if (ln_one || ln_land || rc) rc_drain(rc);
             int prev_dev = 0;
             (void) cudaGetDevice(&prev_dev);
+            struct DevGuard {
+                int dev;
+                ~DevGuard() { (void) cudaSetDevice(dev); }
+            } dev_guard_{prev_dev};
             int total_evicted = 0;
             size_t total_pool_free = 0;
             for (size_t di = 0; di < devs.size(); ++di) {
@@ -16657,7 +16685,8 @@ struct Model::Impl {
                         }
                     }
                     if (best_li < 0) {
-                        (void) cudaSetDevice(prev_dev);
+                        kv_seq_mapped_toks[(size_t) s] = target;
+                        maybe_shrink_kv(s);
                         err = "DS4_KV_ELASTIC: CUDA" + std::to_string(d.id) + " out of shrinkable elastic experts";
                         return false;
                     }
@@ -16686,7 +16715,8 @@ struct Model::Impl {
                     if (kv_ckv_bufs[bi].ptr) {
                         const size_t old_b = kv_ckv_bufs[bi].mapped_bytes();
                         if (!kv_ckv_bufs[bi].grow_to(kv_pools[di], rows * ckv_rb(), vwhy)) {
-                            (void) cudaSetDevice(prev_dev);
+                            kv_seq_mapped_toks[(size_t) s] = target;
+                            maybe_shrink_kv(s);
                             err = "DS4_KV_ELASTIC grow ckv[CUDA" + std::to_string(d.id) + "]: " + vwhy;
                             return false;
                         }
@@ -16695,7 +16725,8 @@ struct Model::Impl {
                     if (kv_ik_bufs[bi].ptr) {
                         const size_t old_b = kv_ik_bufs[bi].mapped_bytes();
                         if (!kv_ik_bufs[bi].grow_to(kv_pools[di], rows * ik_rb(), vwhy)) {
-                            (void) cudaSetDevice(prev_dev);
+                            kv_seq_mapped_toks[(size_t) s] = target;
+                            maybe_shrink_kv(s);
                             err = "DS4_KV_ELASTIC grow ik[CUDA" + std::to_string(d.id) + "]: " + vwhy;
                             return false;
                         }
@@ -16704,7 +16735,6 @@ struct Model::Impl {
                 }
                 total_pool_free += kv_pools[di].free_h.size();
             }
-            (void) cudaSetDevice(prev_dev);
             std::fprintf(stderr, "ds4: elastic KV seq %d grew to %lld tokens (evicted %d tail experts, %zu free pool chunks)\n",
                          s, (long long) target, total_evicted, total_pool_free);
         }
@@ -20087,6 +20117,7 @@ struct Model::Impl {
                 return false;
             };
             for (size_t i = 0; i < held.size();) {
+                if (quit.load(std::memory_order_acquire)) break;
                 RcJob j = held[i];
                 Layer& l = L[(size_t) j.layer];
                 bool open = true;   // (a layer's members are one group's)

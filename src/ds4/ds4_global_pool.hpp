@@ -149,10 +149,11 @@ inline GpPlanResult gp_plan_classes(const std::vector<GpLayerSpec>& specs, size_
         if (spare_bytes + min_static_bytes >= budget_bytes) return res;
         const size_t hard_max_dyn = budget_bytes - spare_bytes - min_static_bytes;
         const size_t safe_max_dyn =
-            (spare_bytes + st_reserve < budget_bytes) ? (budget_bytes - spare_bytes - st_reserve) : hard_max_dyn;
+            (spare_bytes + st_reserve < budget_bytes) ? (budget_bytes - spare_bytes - st_reserve) : 0u;
         size_t target_dyn_bytes = std::min(safe_max_dyn, (size_t) std::llround((double) budget_bytes * df));
         if (cfg.lend_need > 0 && target_dyn_bytes < cfg.lend_need)
             target_dyn_bytes = std::min(hard_max_dyn, cfg.lend_need + res.classes[0].unit);
+        if (cfg.lend_need == 0 && target_dyn_bytes < res.classes[0].unit) return res;
 
         double w_sum = 0.0;
         std::vector<double> weights(res.classes.size(), 0.0);

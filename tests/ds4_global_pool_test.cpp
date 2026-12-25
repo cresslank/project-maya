@@ -293,6 +293,12 @@ static void test_v2_dyn_frac_one_and_two_class_invariants() {
     assert(r_hi.ok && r_hi.total_bytes <= budget);
     for (int il = 0; il < kNL; ++il) assert(r_hi.layer_statics[(size_t) il] >= 16);
 
+    // Tight elastic reserve with lend_need=0 must clamp safe_max_dyn=0 and return ok=false rather than starving reserve.
+    GpPlanConfig cfg_tight = cfg1;
+    cfg_tight.lend_need = 0;
+    cfg_tight.elastic_reserve_bytes = budget;
+    assert(!gp_plan_classes(specs1, budget, cfg_tight).ok);
+
     // Legacy v1 backward compatibility: dyn_frac=0.0 matches exact v1 k25_share=1.0 split (256 + 1024 = 1280).
     GpPlanConfig cfg_v1;
     cfg_v1.recent_n = 32;
