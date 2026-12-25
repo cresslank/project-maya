@@ -252,6 +252,23 @@ int main() {
         check(last_t >= 3 && last_t <= 4 && wp >= 3 && wp <= 4 && w0 >= 3 && w0 <= 4,
               "closed-loop cold-start convex: recovers cleanly without left-tail spike-clamp collapse");
     }
+    {
+        DraftPolicy p(16);
+        p.set_context(512);
+        p.observe_cost(8, 50.0);
+        p.observe_cost(4, 30.0);
+        p.observe_cost(6, 20.0);   // out-of-order lower sample for larger window
+        check(p.cost_ms(4) <= p.cost_ms(6) && p.cost_ms(6) <= p.cost_ms(8),
+              "observe_cost enforces monotone non-decreasing costs");
+    }
+    {
+        DraftPolicy p(16);
+        p.set_context(512);
+        p.observe_cost(4, 50.0);
+        p.observe_cost(8, 35.0);
+        check(p.cost_ms(4) <= 35.0 && p.cost_ms(8) == 35.0,
+              "observe_cost clamps slower smaller window down rather than inflating larger");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

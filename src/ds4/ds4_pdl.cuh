@@ -131,7 +131,7 @@ inline void* stage(void* slot, A&& a) {
     return slot;
 }
 // every argument staged, then the journal and (a capture) the launch from the same bytes
-template <typename... P, size_t... I, typename... A>
+template <bool kPdl, typename... P, size_t... I, typename... A>
 inline bool staged(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, std::index_sequence<I...>,
                    A&&... args) {
     constexpr auto kOff = slot_offsets<P...>(std::index_sequence<I...>{});
@@ -141,19 +141,36 @@ inline bool staged(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cud
     if (note(reinterpret_cast<void (*)()>(kernel), grid, block, smem, (int) sizeof...(P), sz, vp))
         return true;   // (the fill suppresses the launch: the graph replays it)
     // a capture: the launch itself from the staged bytes, so the node the capture bakes holds exactly what the
-    // journal took (on a compute-capability 9.0 device this plain launch drops the eager path's PDL attribute:
-    // a scheduling property, never the arithmetic)
+    // journal took. Preserve the eager path's PDL attribute on Hopper/Blackwell (CUDA >= 12.3) when kPdl && pdl_on().
+#if !defined(MAYA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+    if constexpr (kPdl) {
+        if (pdl_on()) {
+            cudaLaunchAttribute at[1];
+            at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            at[0].val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg = {};
+            cfg.gridDim = grid;
+            cfg.blockDim = block;
+            cfg.dynamicSmemBytes = smem;
+            cfg.stream = s;
+            cfg.attrs = at;
+            cfg.numAttrs = 1;
+            (void) cudaLaunchKernelExC(&cfg, reinterpret_cast<const void*>(kernel), (void**) vp);
+            return true;
+        }
+    }
+#endif
     (void) cudaLaunchKernel(reinterpret_cast<const void*>(kernel), grid, block, (void**) vp, smem, s);
     return true;
 }
 }  // namespace detail
 
-template <typename... P, typename... A>
+template <bool kPdl = false, typename... P, typename... A>
 inline bool hook(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A&&... args) {
     // true: the launch is done - a fill suppressed it, a capture launched it from the staged bytes; false: eager
     if constexpr (sizeof...(P) > 0) {
-        return detail::staged<P...>(kernel, grid, block, smem, s, std::index_sequence_for<P...>{},
-                                    std::forward<A>(args)...);
+        return detail::staged<kPdl, P...>(kernel, grid, block, smem, s, std::index_sequence_for<P...>{},
+                                          std::forward<A>(args)...);
     } else if (note(reinterpret_cast<void (*)()>(kernel), grid, block, smem, 0, nullptr, nullptr))
         return true;
     (void) s;
@@ -166,7 +183,7 @@ inline bool hook(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaS
 template <typename... P, typename... A>
 inline void pdl_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A&&... args) {
 #if !defined(MAYA_DS4_IQ_ONLY)
-    if (graphs::t_mode != graphs::Mode::kEager && graphs::hook(kernel, grid, block, smem, s, args...)) return;
+    if (graphs::t_mode != graphs::Mode::kEager && graphs::hook<true>(kernel, grid, block, smem, s, args...)) return;
 #endif
 #if !defined(MAYA_USE_HIP)
     if (pdl_on()) {
@@ -193,7 +210,7 @@ inline void pdl_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem,
 /// launch left it.
 template <typename... P, typename... A>
 inline void raw_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A&&... args) {
-    if (graphs::t_mode != graphs::Mode::kEager && graphs::hook(kernel, grid, block, smem, s, args...)) return;
+    if (graphs::t_mode != graphs::Mode::kEager && graphs::hook<false>(kernel, grid, block, smem, s, args...)) return;
     kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);
 }
 #endif  // !MAYA_DS4_IQ_ONLY
