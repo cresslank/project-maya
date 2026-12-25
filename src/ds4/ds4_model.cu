@@ -16092,7 +16092,12 @@ struct Model::Impl {
         };
         std::vector<Cand> cands;
         for (const Layer& l : L) {
-            if (l.mtp || l.n_vram >= l.n_exp) continue;
+            const bool ccd0_fmt_ok =
+                l.lay.fmt != fq::kFmtFITQ && !l.packed_host &&
+                (l.lay.fmt != gg::kFmtMXFP4 ||
+                 (!lane_par_layer(l) && gg::expert_type(l.lay, 0) == gg::kTypeMXFP4 &&
+                  gg::expert_type(l.lay, 2) == gg::kTypeMXFP4));
+            if (l.mtp || l.n_vram >= l.n_exp || !ccd0_fmt_ok) continue;
             const size_t base = (size_t) l.il * (size_t) g.n_exp;
             if (base + (size_t) l.n_exp > prof.size()) continue;
             double lsum = 0.0;
@@ -17931,6 +17936,35 @@ struct Model::Impl {
         uint8_t* xq = (uint8_t*) c_xh.data();
         uint8_t* hq = xq + (size_t) kWin * xa;
         uint8_t* xq_extra = hq + (size_t) kSlots * ha;
+        static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
+        if (NH == 1 && ccd0_warm && pools.size() == 1 && l3_topo.asymmetric && ne > 0 &&
+            pools[0]->tier_size(0) > 0 && pools[0]->tier_size(1) > 0) {
+            static const bool act_copy =
+                std::getenv("DS4_ACT_COPY") == nullptr || std::atoi(std::getenv("DS4_ACT_COPY")) != 0;
+            static const bool lpt_on = [] {
+                const char* v = ds4_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            static const bool wave_on = lane_wave_enabled(ds4_env("DS4_LANE_WAVE"));
+            MxLane c;
+            c.E = E;
+            c.FF = FF;
+            c.slots = kSlots;
+            c.k_win = kWin;
+            c.lim = lim;
+            c.band_q = band_q;
+            c.act_copy = act_copy;
+            c.lpt_on = lpt_on;
+            c.wave_on = wave_on;
+            c.xq = xq;
+            c.hq = hq;
+            c.xq_extra = xq_extra;
+            c.xhd = c_xhd.data();
+            c.yd = c_yd.data();
+            auto part = [&](const Ent& en, int r) -> const uint8_t* { return ent_part(l, en, r, 0); };
+            mx_experts_ccd0(c, x, ldx, ents.data(), ne, part, *pools[0], ord, flow, *ccd0_warm, l.il);
+            return;
+        }
         auto x_act = [&](const Ent& en, int i) -> const void* {
             const int t = en.tok[i];
             return t < kWin ? xq + (size_t) t * xa : xq_extra + (size_t) (en.slot0 + i) * xa;
@@ -17945,7 +17979,6 @@ struct Model::Impl {
                     gg::mx_quant(x + (size_t) t * ldx, E, (void*) x_act(en, i));
                 }
         }
-        static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
         const int J0 = ne * GB, J2 = ne * DB;
         // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows, the SwiGLU and
         // (band_q) its quantized h band into hq; step 2: entry (ord ? ord[j / DB] : j / DB)'s down band j % DB

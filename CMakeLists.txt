@@ -1589,7 +1589,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       set_tests_properties(ds4_cpu_split_test_avx2 PROPERTIES ENVIRONMENT MAYA_FORCE_AVX2=1)
       set_tests_properties(ds4_cpu_split_test ds4_cpu_split_test_avx2 PROPERTIES TIMEOUT 600)
 
-      add_executable(ds4_cpu_ccd0_test src/ds4/ds4_cpu_ccd0_test.cpp)
+      add_executable(ds4_cpu_ccd0_test src/ds4/ds4_cpu_ccd0_test.cpp src/ds4/ds4_gguf_cpu.cpp)
       target_include_directories(ds4_cpu_ccd0_test PRIVATE include src/ds4)
       target_link_libraries(ds4_cpu_ccd0_test PRIVATE maya_kernels_cpu Threads::Threads)
       add_test(NAME ds4_cpu_ccd0_test COMMAND ds4_cpu_ccd0_test)

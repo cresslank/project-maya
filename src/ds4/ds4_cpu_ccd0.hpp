@@ -1,19 +1,23 @@
 // src/ds4/ds4_cpu_ccd0.hpp - Asymmetric L3 (3D V-Cache CCD0 vs standard CCD1) warm-cold boundary tier pinning
-// for single-node CPU-lane EXL3 experts (opt-in behind DS4_CPU_CCD0_WARM=1).
+// for single-node CPU-lane EXL3 and MXFP4 experts (opt-in behind DS4_CPU_CCD0_WARM=1..5).
 //
-// Physics (e.g. Ryzen 9 7950X3D on bailey: 8c/16t CCD0 with 96 MiB L3, 8c/16t CCD1 with 32 MiB L3, 50 GB/s DDR5-4000):
-//   - A 3.0 bpw EXL3 expert is ~12-13 MiB, so CCD0's 96 MiB L3 holds ~6-7 resident experts cleanly.
-//   - Today's single shared pool ticket lets one-off cold experts stream through CCD0 cores and evict warm experts.
+// Physics (e.g. Ryzen 9 7950X3D on bailey, Ryzen 9 9950X3D on kdesk: 8c/16t CCD0 with 96 MiB L3, 8c/16t CCD1 with
+// 32 MiB L3):
+//   - A 3.0 bpw EXL3 expert is ~12-13 MiB (~6-7 fit in 96 MiB L3); an MXFP4 expert is ~18.8 MiB (~4 fit in 96 MiB L3).
+//   - Today's single shared pool ticket lets one-off cold experts stream through CCD0 cores and evict warm experts,
+//     and bounces shared tickets / flow counters across CCDs.
 //   - This module dynamically detects asymmetric L3 topology via sysfs (/sys/devices/system/cpu/cpu*/cache/index3/size),
 //     tracks per-(layer, expert) decaying CPU-lane frequency/recency with a global top-K resident set (default K=6),
 //     and dispatches warm boundary experts exclusively onto CCD0 threads (tier 0) while streaming cold experts onto
-//     CCD1 threads (tier 1) concurrently via Pool::run_tiered.
+//     CCD1 threads (tier 1) concurrently via Pool::run_tiered (plus LPT per-CCD whole-entry sharding in modes 4/5).
 //   - Safe no-op on symmetric L3 CPUs, L3 < 64 MiB, or malformed sysfs data.
 //   - Every entry keeps its original slot0 and executes identical arithmetic in identical order: 100% bit-exact parity
-//     with exl3_experts (both steps and flow, with or without DS4_CPU_SPLIT_COLS).
+//     with exl3_experts and cpu_experts_mx (both steps and flow, with or without DS4_CPU_SPLIT_COLS / band_q / ord).
 #pragma once
 
 #include "ds4_cpu_exl3.hpp"
+#include "ds4_gguf_cpu.hpp"
+#include "ds4_lane_wave.hpp"
 #include "ds4_pool.hpp"
 
 #include <algorithm>
@@ -388,10 +392,16 @@ public:
 
     void note_cold_spill() { ++stats_.cold_spills; }
 
+    /// Cache-line-isolated per-entry gate/up completion counter for single-node MXFP4 flow mode.
+    struct alignas(64) MxFlowCnt {
+        std::atomic<int> gu{0};
+    };
+
     /// Classifies all entries in a batch BEFORE recording scores so duplicate entries of the same (layer, expert)
-    /// always take the exact same tier inside one call.
+    /// always take the exact same tier inside one call.  When `ord != nullptr`, traverses entries in `ord[0..ne-1]`
+    /// order so both `warm_out` and `cold_out` preserve caller-specified priority (e.g. lookahead order).
     void classify_and_record_batch(int layer, const LaneEnt* ents, int ne, std::vector<LaneEnt>& warm_out,
-                                   std::vector<LaneEnt>& cold_out) {
+                                   std::vector<LaneEnt>& cold_out, const int* ord = nullptr) {
         warm_out.clear();
         cold_out.clear();
         if (ne <= 0) return;
@@ -399,12 +409,16 @@ public:
         cold_out.reserve((size_t) ne);
         warm_flags_.resize((size_t) ne);
         for (int i = 0; i < ne; ++i) {
-            const bool w = is_warm(layer, ents[i].e);
+            const LaneEnt& en = ents[ord != nullptr ? ord[i] : i];
+            const bool w = is_warm(layer, en.e);
             warm_flags_[(size_t) i] = w ? 1 : 0;
-            if (w) warm_out.push_back(ents[i]);
-            else cold_out.push_back(ents[i]);
+            if (w) warm_out.push_back(en);
+            else cold_out.push_back(en);
         }
-        for (int i = 0; i < ne; ++i) record(layer, ents[i].e, warm_flags_[(size_t) i] != 0);
+        for (int i = 0; i < ne; ++i) {
+            const LaneEnt& en = ents[ord != nullptr ? ord[i] : i];
+            record(layer, en.e, warm_flags_[(size_t) i] != 0);
+        }
     }
 
     /// Disjoint flow-mode atomic counter arrays for concurrent warm (CCD0) and cold (CCD1) execution.
@@ -415,6 +429,14 @@ public:
     std::atomic<int>* ensure_cold_cnt(int slots) {
         ensure_cnt(cnt_cold_, cnt_cold_slots_, slots);
         return cnt_cold_.get();
+    }
+    MxFlowCnt* ensure_mx_warm_cnt(int count) {
+        ensure_mx_cnt(mx_cnt_warm_, mx_cnt_warm_cap_, count);
+        return mx_cnt_warm_.get();
+    }
+    MxFlowCnt* ensure_mx_cold_cnt(int count) {
+        ensure_mx_cnt(mx_cnt_cold_, mx_cnt_cold_cap_, count);
+        return mx_cnt_cold_.get();
     }
 
     /// Reusable scratch vectors to avoid per-call heap allocations in the hot decode loop.
@@ -474,6 +496,11 @@ private:
         cur_slots = slots;
         buf.reset(new std::atomic<int>[(size_t) 3 * (size_t) slots]);
     }
+    static void ensure_mx_cnt(std::unique_ptr<MxFlowCnt[]>& buf, int& cur_cap, int count) {
+        if (buf && cur_cap >= count) return;
+        cur_cap = std::max(count, 64);
+        buf.reset(new MxFlowCnt[(size_t) cur_cap]);
+    }
 
     Ccd0Config cfg_;
     std::vector<Entry> entries_;
@@ -484,6 +511,8 @@ private:
     std::vector<LaneEnt> shard_ents_;
     std::unique_ptr<std::atomic<int>[]> cnt_warm_, cnt_cold_;
     int cnt_warm_slots_ = 0, cnt_cold_slots_ = 0;
+    std::unique_ptr<MxFlowCnt[]> mx_cnt_warm_, mx_cnt_cold_;
+    int mx_cnt_warm_cap_ = 0, mx_cnt_cold_cap_ = 0;
     uint64_t access_seq_ = 0;
     Stats stats_;
 };
@@ -807,6 +836,305 @@ void exl3_experts_ccd0(const Exl3Lane& c, const float* x, size_t ldx, const Lane
         std::function<void(int)> fc = [&, s](int j) { bc.run_step(s, j); };
         pool.run_tiered(bw.step_jobs(s), fw, bc.step_jobs(s), fc, spill_to_0);
         phase(s);
+    }
+}
+
+/// Single-node (NH == 1) MXFP4 CPU-lane geometry, scratch buffers, and dispatch knobs matching `cpu_experts_mx`.
+struct MxLane {
+    int E = 0, FF = 0, slots = 0, k_win = 0;
+    float lim = 0.0f;             // SwiGLU clamp (0: none)
+    bool band_q = true;           // FF % 32 == 0: quantize each gate/up band straight into hq
+    bool act_copy = true;         // DS4_ACT_COPY: copy hq row to thread-local aligned stack buffer before down
+    bool lpt_on = true;           // DS4_LANE_LPT: sort entries by token count desc in flow mode when ord == nullptr
+    bool wave_on = false;         // DS4_LANE_WAVE=1: wave-balanced row blocks for small ne <= 2
+    uint8_t* xq = nullptr;        // [k_win][mx_act_bytes(E)] quantized x for tok < k_win
+    uint8_t* hq = nullptr;        // [slots][mx_act_bytes(FF)] quantized SwiGLU hidden activations
+    uint8_t* xq_extra = nullptr;  // [slots][mx_act_bytes(E)] quantized x for tok >= k_win
+    float* xhd = nullptr;         // [slots][FF] F32 SwiGLU buffer (used only when !band_q)
+    float* yd = nullptr;          // [slots][E] F32 expert outputs
+};
+
+/// Quantizes every unique token activation referenced by `ents[0..ne-1]` into `c.xq` (for `0 <= t < c.k_win`) or
+/// `c.xq_extra` (for `t >= c.k_win`, indexed by `en.slot0 + i`), matching `cpu_experts_mx` bit-for-bit.
+inline void mx_quant_inputs(const MxLane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne) {
+    if (ne <= 0) return;
+    const size_t xa = gguf::mx_act_bytes(c.E);
+    bool done_stack[64] = {};
+    std::vector<uint8_t> done_heap;
+    if (c.k_win > 64) done_heap.assign((size_t) c.k_win, 0);
+    for (int k = 0; k < ne; ++k) {
+        const LaneEnt& en = ents[k];
+        for (int i = 0; i < en.n; ++i) {
+            const int t = en.tok[i];
+            if (t >= 0 && t < c.k_win) {
+                if (c.k_win <= 64) {
+                    if (done_stack[t]) continue;
+                    done_stack[t] = true;
+                } else {
+                    if (done_heap[(size_t) t]) continue;
+                    done_heap[(size_t) t] = 1;
+                }
+                gguf::mx_quant(x + (size_t) t * ldx, c.E, c.xq + (size_t) t * xa);
+            } else {
+                gguf::mx_quant(x + (size_t) t * ldx, c.E, c.xq_extra + (size_t) (en.slot0 + i) * xa);
+            }
+        }
+    }
+}
+
+/// Single-node (NH == 1) MXFP4 batch builder matching `cpu_experts_mx` arithmetic bit-for-bit.
+/// Each entry writes strictly to its own `en.slot0 .. en.slot0 + en.n - 1` rows in `hq` / `xhd` / `yd` and uses its
+/// own cache-line-aligned flow counter, so a warm batch on CCD0 and a cold batch on CCD1 execute concurrently with
+/// zero data races and zero cross-CCD ticket or flow-counter bouncing.
+template <class Part>
+struct SingleNodeMxBatch {
+    static_assert(maya::kernels::cpu::kExl3CpuMaxN <= gguf::kMxCpuMaxN, "a CPU-lane entry's tokens in one call");
+
+    const MxLane* c = nullptr;
+    const LaneEnt* ents = nullptr;
+    int ne = 0;
+    const Part* part = nullptr;
+    Ccd0WarmTracker::MxFlowCnt* cnt = nullptr;
+    int RB = 64, RD = 64;
+    int GB = 0, DB = 0;
+    int J0 = 0, J2 = 0;
+    size_t gr = 0, dr = 0, xa = 0, ha = 0;
+
+    SingleNodeMxBatch() = default;
+    SingleNodeMxBatch(const MxLane& lane, const LaneEnt* e_in, int ne_in, const Part& p_in,
+                      Ccd0WarmTracker::MxFlowCnt* cnt_in, int tier_threads, bool use_flow)
+        : c(&lane), ents(e_in), ne(ne_in), part(&p_in), cnt(cnt_in) {
+        if (ne <= 0) return;
+        const int E = lane.E, FF = lane.FF;
+        RB = lane_row_block(FF, ne, tier_threads, 0, 0, lane.wave_on, 32, 64);
+        RD = lane_row_block(E, ne, tier_threads, 0, 0, lane.wave_on, 8, 96);
+        GB = (FF + RB - 1) / RB;
+        DB = (E + RD - 1) / RD;
+        J0 = ne * GB;
+        J2 = ne * DB;
+        gr = (size_t) (E / 32) * 17;
+        dr = (size_t) (FF / 32) * 17;
+        xa = gguf::mx_act_bytes(E);
+        ha = gguf::mx_act_bytes(FF);
+        if (use_flow && cnt != nullptr) {
+            for (int i = 0; i < ne; ++i) cnt[i].gu.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    int flow_jobs() const { return J0 + J2; }
+    int step0_jobs() const { return J0; }
+    int step2_jobs() const { return J2; }
+
+    const void* x_act(const LaneEnt& en, int i) const {
+        const int t = en.tok[i];
+        return (t >= 0 && t < c->k_win) ? (c->xq + (size_t) t * xa) : (c->xq_extra + (size_t) (en.slot0 + i) * xa);
+    }
+
+    void run_step0(int j) const {
+        const LaneEnt& en = ents[j / GB];
+        const int E = c->E, FF = c->FF;
+        const int r0 = (j % GB) * RB;
+        const int r1 = std::min(FF, r0 + RB);
+        const void* ap[gguf::kMxCpuMaxN];
+        float yg[gguf::kMxCpuMaxN][64], yu[gguf::kMxCpuMaxN][64];   // RB <= 64
+        float *gp[gguf::kMxCpuMaxN], *up[gguf::kMxCpuMaxN];
+        for (int i = 0; i < en.n; ++i) {
+            ap[i] = x_act(en, i);
+            gp[i] = yg[i];
+            up[i] = yu[i];
+        }
+        gguf::mx_rows((*part)(en, 0), gr, E, r0, r1, ap, en.n, gp);
+        gguf::mx_rows((*part)(en, 1), gr, E, r0, r1, ap, en.n, up);
+        const float lim = c->lim;
+        const bool band_q = c->band_q;
+        for (int i = 0; i < en.n; ++i) {
+            float* h = band_q ? yg[i] : (c->xhd + (size_t) (en.slot0 + i) * FF + r0);
+            for (int r = r0; r < r1; ++r) {
+                float gv = yg[i][r - r0], uv = yu[i][r - r0];
+                if (lim > 0.0f) {
+                    gv = std::min(gv, lim);
+                    uv = std::min(std::max(uv, -lim), lim);
+                }
+                h[r - r0] = gv / (1.0f + std::exp(-gv)) * uv;
+            }
+            if (band_q) gguf::mx_quant_blocks(h, r0 / 32, r1 / 32, c->hq + (size_t) (en.slot0 + i) * ha, FF);
+        }
+    }
+
+    void run_quant1(int j) const {
+        const LaneEnt& en = ents[j];
+        const int FF = c->FF;
+        for (int i = 0; i < en.n; ++i)
+            gguf::mx_quant(c->xhd + (size_t) (en.slot0 + i) * FF, FF, c->hq + (size_t) (en.slot0 + i) * ha);
+    }
+
+    void run_step2(int j) const {
+        const LaneEnt& en = ents[j / DB];
+        const int E = c->E, FF = c->FF;
+        const int r0 = (j % DB) * RD;
+        const int r1 = std::min(E, r0 + RD);
+        const void* ap[gguf::kMxCpuMaxN];
+        float* yp[gguf::kMxCpuMaxN];
+        constexpr size_t kAct = 3072;
+        alignas(64) uint8_t abuf[gguf::kMxCpuMaxN * kAct];
+        const bool act_copy = c->act_copy;
+        for (int i = 0; i < en.n; ++i) {
+            ap[i] = c->hq + (size_t) (en.slot0 + i) * ha;
+            if (act_copy && ha <= kAct) {
+                std::memcpy(abuf + (size_t) i * kAct, ap[i], ha);
+                ap[i] = abuf + (size_t) i * kAct;
+            }
+            yp[i] = c->yd + (size_t) (en.slot0 + i) * E + r0;
+        }
+        gguf::mx_rows((*part)(en, 2), dr, FF, r0, r1, ap, en.n, yp);
+    }
+
+    void run_flow(int j) const {
+        if (j < J0) {
+            run_step0(j);
+            cnt[j / GB].gu.fetch_add(1, std::memory_order_release);
+            return;
+        }
+        j -= J0;
+        const std::atomic<int>& gu = cnt[j / DB].gu;
+        while (gu.load(std::memory_order_acquire) < GB) cpu_relax();
+        run_step2(j);
+    }
+};
+
+/// Single-node (NH == 1) untiered MXFP4 execution matching baseline `cpu_experts_mx` (`WARM=0`) bit-for-bit.
+/// Used both as the single-tier fallback of `mx_experts_ccd0` and as the `WARM=0` oracle in unit tests.
+template <class Part>
+void mx_experts_untiered(const MxLane& c, const LaneEnt* ents, int ne, const Part& part, Pool& pool, const int* ord,
+                         bool flow, std::vector<LaneEnt>& scratch, Ccd0WarmTracker::MxFlowCnt* cnt) {
+    if (ne <= 0) return;
+    const bool use_flow = flow && c.band_q && ne <= c.slots && cnt != nullptr;
+    const LaneEnt* run_ents = ents;
+    if (ord != nullptr || (use_flow && ne > 1 && c.lpt_on)) {
+        scratch.resize((size_t) ne);
+        for (int i = 0; i < ne; ++i) scratch[(size_t) i] = ents[ord != nullptr ? ord[i] : i];
+        if (use_flow && ord == nullptr && ne > 1 && c.lpt_on) {
+            std::stable_sort(scratch.begin(), scratch.end(),
+                             [](const LaneEnt& a, const LaneEnt& b) { return a.n > b.n; });
+        }
+        run_ents = scratch.data();
+    }
+    SingleNodeMxBatch<Part> b(c, run_ents, ne, part, cnt, pool.size(), use_flow);
+    if (use_flow) {
+        pool.run(b.flow_jobs(), [&](int j) { b.run_flow(j); });
+        return;
+    }
+    pool.run(b.step0_jobs(), [&](int j) { b.run_step0(j); });
+    if (!c.band_q) {
+        for (int j = 0; j < ne; ++j) b.run_quant1(j);
+    }
+    pool.run(b.step2_jobs(), [&](int j) { b.run_step2(j); });
+}
+
+/// Convenience wrapper for baseline `WARM=0` single-node MXFP4 execution (quantizes inputs then runs untiered).
+template <class Part>
+void mx_experts_single_node(const MxLane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
+                            Pool& pool, const int* ord = nullptr, bool flow = true) {
+    if (ne <= 0) return;
+    mx_quant_inputs(c, x, ldx, ents, ne);
+    std::vector<LaneEnt> scratch;
+    std::unique_ptr<Ccd0WarmTracker::MxFlowCnt[]> cnt;
+    const bool need_cnt = flow && c.band_q && ne <= c.slots;
+    if (need_cnt) cnt.reset(new Ccd0WarmTracker::MxFlowCnt[(size_t) ne]);
+    mx_experts_untiered(c, ents, ne, part, pool, ord, flow, scratch, cnt.get());
+}
+
+/// Executes a single-node (NH == 1) MXFP4 window using CCD0 warm-cold tier pinning or per-CCD expert sharding on
+/// `pool`, preserving 100% bit-exact parity with baseline `cpu_experts_mx` (`WARM=0`):
+///   Split (1)         : warm entries on tier-0 (CCD0), cold entries on tier-1 (CCD1); optional cold_spill when nw==0.
+///   CcdShard (4)      : LPT-shard whole experts independently across tier-0 (CCD0) and tier-1 (CCD1), bypassing tracker.
+///   WarmPlusShard (5) : Split when nw > 0; when nw == 0 && nc >= 2, LPT-shard cold entries across CCD0 and CCD1.
+template <class Part>
+void mx_experts_ccd0(const MxLane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
+                     Pool& pool, const int* ord, bool flow, Ccd0WarmTracker& tracker, int layer) {
+    if (ne <= 0) return;
+    mx_quant_inputs(c, x, ldx, ents, ne);
+    const bool use_flow = flow && c.band_q && ne <= c.slots;
+    if (pool.tier_size(0) <= 0 || pool.tier_size(1) <= 0) {
+        Ccd0WarmTracker::MxFlowCnt* cnt = use_flow ? tracker.ensure_mx_warm_cnt(ne) : nullptr;
+        mx_experts_untiered(c, ents, ne, part, pool, ord, flow, tracker.shard_buf(), cnt);
+        return;
+    }
+
+    std::vector<LaneEnt>& warm = tracker.warm_buf();
+    std::vector<LaneEnt>& cold = tracker.cold_buf();
+    const Ccd0Mode mode = tracker.config().mode;
+    bool spill_to_0 = false;
+
+    if (mode == Ccd0Mode::CcdShard) {
+        if (ord != nullptr) {
+            std::vector<LaneEnt>& tmp = tracker.shard_buf();
+            tmp.resize((size_t) ne);
+            for (int i = 0; i < ne; ++i) tmp[(size_t) i] = ents[ord[i]];
+            shard_entries_by_tokens(tmp.data(), ne, warm, cold);
+        } else {
+            shard_entries_by_tokens(ents, ne, warm, cold);
+        }
+    } else {
+        tracker.classify_and_record_batch(layer, ents, ne, warm, cold, ord);
+        const int nw0 = (int) warm.size();
+        const int nc0 = (int) cold.size();
+        bool sharded_cold = false;
+        if (mode == Ccd0Mode::WarmPlusShard) {
+            if (nw0 == 0 && nc0 >= 2) {
+                std::vector<LaneEnt>& tmp = tracker.shard_buf();
+                tmp.assign(cold.begin(), cold.end());
+                shard_entries_by_tokens(tmp.data(), nc0, warm, cold);
+                tracker.note_cold_spill();
+                sharded_cold = true;
+            }
+        } else {
+            const int spill_thr = tracker.config().cold_spill;
+            spill_to_0 = (nw0 == 0 && spill_thr > 0 && nc0 >= spill_thr);
+            if (spill_to_0) tracker.note_cold_spill();
+        }
+        // Within each tier, honor DS4_LANE_LPT in flow mode unless an explicit caller order (`ord`) took precedence
+        // or shard_entries_by_tokens already ordered both batches by descending token count.
+        if (use_flow && ord == nullptr && c.lpt_on && !sharded_cold) {
+            if (warm.size() > 1)
+                std::stable_sort(warm.begin(), warm.end(),
+                                 [](const LaneEnt& a, const LaneEnt& b) { return a.n > b.n; });
+            if (cold.size() > 1)
+                std::stable_sort(cold.begin(), cold.end(),
+                                 [](const LaneEnt& a, const LaneEnt& b) { return a.n > b.n; });
+        }
+    }
+
+    const int nw = (int) warm.size();
+    const int nc = (int) cold.size();
+    const int w0_thr = pool.tier_size(0);
+    const int w1_thr = spill_to_0 ? (w0_thr + pool.tier_size(1)) : pool.tier_size(1);
+
+    Ccd0WarmTracker::MxFlowCnt* cnt_w = (use_flow && nw > 0) ? tracker.ensure_mx_warm_cnt(nw) : nullptr;
+    Ccd0WarmTracker::MxFlowCnt* cnt_c = (use_flow && nc > 0) ? tracker.ensure_mx_cold_cnt(nc) : nullptr;
+
+    SingleNodeMxBatch<Part> bw(c, warm.data(), nw, part, cnt_w, w0_thr, use_flow);
+    SingleNodeMxBatch<Part> bc(c, cold.data(), nc, part, cnt_c, w1_thr, use_flow);
+
+    if (use_flow) {
+        std::function<void(int)> fw = [&](int j) { bw.run_flow(j); };
+        std::function<void(int)> fc = [&](int j) { bc.run_flow(j); };
+        pool.run_tiered(bw.flow_jobs(), fw, bc.flow_jobs(), fc, spill_to_0);
+        return;
+    }
+    {
+        std::function<void(int)> fw = [&](int j) { bw.run_step0(j); };
+        std::function<void(int)> fc = [&](int j) { bc.run_step0(j); };
+        pool.run_tiered(bw.step0_jobs(), fw, bc.step0_jobs(), fc, spill_to_0);
+    }
+    if (!c.band_q) {
+        for (int j = 0; j < nw; ++j) bw.run_quant1(j);
+        for (int j = 0; j < nc; ++j) bc.run_quant1(j);
+    }
+    {
+        std::function<void(int)> fw = [&](int j) { bw.run_step2(j); };
+        std::function<void(int)> fc = [&](int j) { bc.run_step2(j); };
+        pool.run_tiered(bw.step2_jobs(), fw, bc.step2_jobs(), fc, spill_to_0);
     }
 }
 
