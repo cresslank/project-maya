@@ -31,6 +31,31 @@ struct ChunkPool {
     std::vector<CUmemGenericAllocationHandle> free_h;
     bool ok = false;
 
+    ChunkPool() = default;
+    ChunkPool(const ChunkPool&) = delete;
+    ChunkPool& operator=(const ChunkPool&) = delete;
+    ChunkPool(ChunkPool&& o) noexcept
+        : dev(o.dev), gran(o.gran), free_h(std::move(o.free_h)), ok(o.ok) {
+        o.dev = -1;
+        o.gran = 0;
+        o.free_h.clear();
+        o.ok = false;
+    }
+    ChunkPool& operator=(ChunkPool&& o) noexcept {
+        if (this != &o) {
+            release_free();
+            dev = o.dev;
+            gran = o.gran;
+            free_h = std::move(o.free_h);
+            ok = o.ok;
+            o.dev = -1;
+            o.gran = 0;
+            o.free_h.clear();
+            o.ok = false;
+        }
+        return *this;
+    }
+
     bool init(int cuda_dev, std::string& why) {
         release_free();
         const vmm::Api& a = vmm::api();
@@ -112,6 +137,34 @@ struct ElasticBuf {
     int dev = -1;
     std::vector<CUmemGenericAllocationHandle> mapped_h;
 
+    ElasticBuf() = default;
+    ElasticBuf(const ElasticBuf&) = delete;
+    ElasticBuf& operator=(const ElasticBuf&) = delete;
+    ElasticBuf(ElasticBuf&& o) noexcept
+        : ptr(o.ptr), va_bytes(o.va_bytes), gran(o.gran), dev(o.dev), mapped_h(std::move(o.mapped_h)) {
+        o.ptr = nullptr;
+        o.va_bytes = 0;
+        o.gran = 0;
+        o.dev = -1;
+        o.mapped_h.clear();
+    }
+    ElasticBuf& operator=(ElasticBuf&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr = o.ptr;
+            va_bytes = o.va_bytes;
+            gran = o.gran;
+            dev = o.dev;
+            mapped_h = std::move(o.mapped_h);
+            o.ptr = nullptr;
+            o.va_bytes = 0;
+            o.gran = 0;
+            o.dev = -1;
+            o.mapped_h.clear();
+        }
+        return *this;
+    }
+
     size_t mapped_bytes() const { return mapped_h.size() * gran; }
     size_t unmapped_bytes() const { return va_bytes > mapped_bytes() ? va_bytes - mapped_bytes() : 0; }
 
@@ -168,9 +221,10 @@ struct ElasticBuf {
                 return false;
             }
         }
-        if (cudaMemset(ptr, 0, mapped_bytes()) != cudaSuccess) {
+        const cudaError_t ce = cudaMemset(ptr, 0, mapped_bytes());
+        if (ce != cudaSuccess) {
             (void) cudaGetLastError();
-            why = "cudaMemset on ElasticBuf init failed";
+            why = std::string("cudaMemset on ElasticBuf init failed (") + cudaGetErrorString(ce) + ")";
             release();
             cudaSetDevice(cur);
             return false;
@@ -186,6 +240,10 @@ struct ElasticBuf {
     }
 
     bool grow_to(ChunkPool& pool, size_t target_bytes, std::string& why) {
+        if (pool.dev != dev) {
+            why = "ElasticBuf ChunkPool device mismatch";
+            return false;
+        }
         const size_t need = chunks_needed_for(target_bytes);
         if (need == 0) return true;
         const vmm::Api& a = vmm::api();
@@ -224,10 +282,11 @@ struct ElasticBuf {
             }
         }
         const size_t add_bytes = need * gran;
-        if (cudaMemset((uint8_t*) ptr + old_n * gran, 0, add_bytes) != cudaSuccess ||
-            cudaDeviceSynchronize() != cudaSuccess) {
+        cudaError_t ce = cudaMemset((uint8_t*) ptr + old_n * gran, 0, add_bytes);
+        if (ce == cudaSuccess) ce = cudaDeviceSynchronize();
+        if (ce != cudaSuccess) {
             (void) cudaGetLastError();
-            why = "ElasticBuf cudaMemset grow failed";
+            why = std::string("ElasticBuf cudaMemset grow failed (") + cudaGetErrorString(ce) + ")";
             cudaSetDevice(cur);
             return false;
         }
@@ -236,7 +295,7 @@ struct ElasticBuf {
     }
 
     size_t shrink_to(ChunkPool& pool, size_t keep_bytes) {
-        if (gran == 0 || ptr == nullptr) return 0;
+        if (gran == 0 || ptr == nullptr || pool.dev != dev) return 0;
         const size_t keep_n = std::min(mapped_h.size(), align_up(std::max<size_t>(keep_bytes, gran), gran) / gran);
         if (keep_n >= mapped_h.size()) return 0;
         const vmm::Api& a = vmm::api();
@@ -290,6 +349,45 @@ struct ExpertSlab {
     int dev = -1;
     CUmemGenericAllocationHandle static_h = 0;
     std::vector<CUmemGenericAllocationHandle> tail_h;
+
+    ExpertSlab() = default;
+    // Layer is copied before el_slab.init() (when empty); copying a live VMM slab is invalid.
+    ExpertSlab(const ExpertSlab& o) noexcept { (void) o; }
+    ExpertSlab& operator=(const ExpertSlab& o) noexcept {
+        if (this != &o) release();
+        return *this;
+    }
+    ExpertSlab(ExpertSlab&& o) noexcept
+        : ptr(o.ptr), va_bytes(o.va_bytes), static_bytes(o.static_bytes), gran(o.gran), dev(o.dev),
+          static_h(o.static_h), tail_h(std::move(o.tail_h)) {
+        o.ptr = nullptr;
+        o.va_bytes = 0;
+        o.static_bytes = 0;
+        o.gran = 0;
+        o.dev = -1;
+        o.static_h = 0;
+        o.tail_h.clear();
+    }
+    ExpertSlab& operator=(ExpertSlab&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr = o.ptr;
+            va_bytes = o.va_bytes;
+            static_bytes = o.static_bytes;
+            gran = o.gran;
+            dev = o.dev;
+            static_h = o.static_h;
+            tail_h = std::move(o.tail_h);
+            o.ptr = nullptr;
+            o.va_bytes = 0;
+            o.static_bytes = 0;
+            o.gran = 0;
+            o.dev = -1;
+            o.static_h = 0;
+            o.tail_h.clear();
+        }
+        return *this;
+    }
 
     size_t mapped_bytes() const { return static_bytes + tail_h.size() * gran; }
     size_t reclaimable_bytes() const { return va_bytes > static_bytes ? va_bytes - static_bytes : 0; }
@@ -383,7 +481,7 @@ struct ExpertSlab {
     }
 
     size_t shrink_to(ChunkPool& pool, size_t live_bytes) {
-        if (gran == 0 || ptr == nullptr) return 0;
+        if (gran == 0 || ptr == nullptr || pool.dev != dev) return 0;
         const size_t keep_end = std::max(static_bytes, align_up(live_bytes, gran));
         const size_t keep_n = keep_end > static_bytes ? (keep_end - static_bytes) / gran : 0;
         if (keep_n >= tail_h.size()) return 0;
@@ -406,6 +504,10 @@ struct ExpertSlab {
     }
 
     bool grow_to(ChunkPool& pool, size_t live_bytes, std::string& why) {
+        if (pool.dev != dev) {
+            why = "ExpertSlab ChunkPool device mismatch";
+            return false;
+        }
         const size_t need = chunks_needed_for(live_bytes);
         if (need == 0) return true;
         const vmm::Api& a = vmm::api();
