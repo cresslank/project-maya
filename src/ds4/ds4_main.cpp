@@ -3190,10 +3190,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const char* e = ds4_env("DS4_DRAFT_AR_MIN_ACC");
                     return e != nullptr ? std::atof(e) : 0.45;
                 }();
-                static std::array<double, 17> dar_ema{};
-                static std::array<int, 17> dar_seen{};
-                static std::array<int, 17> dar_cool{};
-                const int dar_w = std::clamp(nn, 0, 16);
+                static std::array<double, 33> dar_ema{};
+                static std::array<int, 33> dar_seen{};
+                static std::array<int, 33> dar_cool{};
+                const int dar_w = std::clamp(nn, 0, 32);
                 bool dar_skip = false;
                 if (draft_ar_bypass && nn >= 2 && !dsv.empty()) {
                     if (dar_cool[(size_t) dar_w] > 0) {
@@ -3208,10 +3208,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
                 const int nd = (int) dsv.size();
                 const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
-                int cap = 0;   // (the conversations one drafter pass holds: n * T <= the window, n * (T + 1) <= it + 2)
+                int cap = 0;   // (the conversations one drafter pass holds: n * T <= the window, n * (T + 1) <= 2 * it)
                 if (nd > 1 && !one_pass && m.draft_block() >= 1)
                     for (cap = std::min(nd, m.verify_max() / m.draft_block()); cap >= 2; --cap)
-                        if (cap * (m.draft_block() + 1) <= m.verify_max() + 2) break;
+                        if (cap * (m.draft_block() + 1) <= 2 * m.verify_max()) break;
                 // MAYA_DS4_DRAFT_MAX=<n> (opt-in, 0: no limit): at most n conversations draft in a step. With more
                 // wanting a draft the round drops every draft (a token of each), as when no group fits a pass - the
                 // cost gate under --parallel: on a TP4 host with a CPU lane, grouped drafting gained 38% at one

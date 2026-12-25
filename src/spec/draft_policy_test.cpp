@@ -189,6 +189,25 @@ int main() {
         check(p.cost_ms(4) <= 35.0 && p.cost_ms(8) == 35.0,
               "observe_cost clamps slower smaller window down rather than inflating larger");
     }
+    {
+        // kMaxT = 32: N=8 concurrent conversations can budget up to 32 total rows (4/stream = 3 drafts/stream)
+        DraftPolicy p(32);
+        for (int i = 0; i < 20; ++i) {
+            p.observe_cost(8, 60.0, 8.0);
+            p.observe_cost(24, 92.0, 20.0);
+            p.observe_cost(32, 108.0, 26.0);
+        }
+        const double q8[3] = {0.95, 0.90, 0.85};
+        const double* qs8[8] = {q8, q8, q8, q8, q8, q8, q8, q8};
+        const int lens8[8] = {3, 3, 3, 3, 3, 3, 3, 3};
+        const int caps8[8] = {4, 4, 4, 4, 4, 4, 4, 4};
+        int out8[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+        p.plan(qs8, lens8, caps8, 8, 32, 0, 0.0, out8);
+        int sum8 = 0;
+        for (int r : out8) sum8 += r;
+        check(sum8 == 32 && out8[0] == 4 && out8[7] == 4,
+              "kMaxT=32 parallel plan: allocates 4 rows (3 drafts) across all 8 streams");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

@@ -1987,8 +1987,10 @@ struct Model::Impl {
         float m0_2 = 1e9f, m0_3 = 1e9f, m1_2 = 1e9f;
     } dtree;
     double tree_cost_ms[kWin + 1] = {
-        0.0, 17.5, 21.0, 23.5, 26.0, 28.5, 31.5, 35.0, 38.5,
-        42.0, 46.0, 50.0, 54.0, 58.0, 62.0, 66.0, 70.0
+        0.0,  17.5, 21.0, 23.5, 26.0, 28.5, 31.5, 35.0, 38.5,
+        42.0, 46.0, 50.0, 54.0, 58.0, 62.0, 66.0, 70.0,
+        74.0, 78.0, 82.0, 86.0, 90.0, 94.0, 98.0, 102.0,
+        106.0, 110.0, 114.0, 118.0, 122.0, 126.0, 130.0, 134.0
     };
     double last_draft_ms = 2.5;
     int last_vt = 1;
@@ -2740,7 +2742,7 @@ struct Model::Impl {
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
-    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 16;   // windows up to this (16 = every window: a row's bits no longer depend on its window's size; 8 before - windows of 9-16 took the host-routed path, another rounding)
+    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : kWin;   // windows up to this (kWin = every window: a row's bits no longer depend on its window's size; 8 before - windows past it took the host-routed path, another rounding)
     // a layer on one GPU with every expert in its VRAM leaves the host out of its decode: no CPU lane part to wait
     // for, so no mailbox seq and no wait - each wait is a round trip through the host (on Windows HIP, ~1 ms a
     // layer).  DS4_HOST_FREE=0: every layer through the host as before (the same tokens either way)
@@ -7193,7 +7195,7 @@ struct Model::Impl {
                 !(want_spec_hmap ? hmap(d_confv, kWin, err) : dalloc(d, d_confv, kWin, err)))
                 return false;
             if (spec_bufs() && (int) di == head_dev &&
-                (!(want_spec_hmap ? hmap(d_ints, 64, err) : dalloc(d, d_ints, 64, err)) ||
+                (!(want_spec_hmap ? hmap(d_ints, (size_t) 4 * kWin, err) : dalloc(d, d_ints, (size_t) 4 * kWin, err)) ||
                  !dalloc(d, d_specq, kWin, err)))
                 return false;
             if ((int) di == head_dev && (g.n_mtp > 0 || spec_bufs())) spec_hmap = want_spec_hmap;
@@ -11516,7 +11518,7 @@ struct Model::Impl {
                                  th->bytes == (uint64_t) g.vocab * R * 2;
                 if (f16 && markov_q8) {   // (DS4_MARKOV_Q8: its rows as Q8_0 blocks, the whole head's bytes for them)
                     if (!mk_q8(d, *th, d.mk_v0, d.mk_vn, d.mk_share_q8, err, acct) ||
-                        !dalloc(d, d.mk_erow, (size_t) R, err) || !dalloc(d, d.mk_ints, (size_t) kWin + 2, err) ||
+                        !dalloc(d, d.mk_erow, (size_t) R, err) || !dalloc(d, d.mk_ints, (size_t) 2 * kWin, err) ||
                         !dalloc(d, d.mk_arg_v, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_i, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_cnt, 1, err))
@@ -11530,7 +11532,7 @@ struct Model::Impl {
                     if (th->dtype == "BF16")
                         for (uint16_t& h : rows) h = maya::kernels::f16_from_f32(bf16_to_f32(h));
                     if (!dalloc(d, d.mk_share, rows.size(), err, acct) || !dalloc(d, d.mk_erow, (size_t) R, err) ||
-                        !dalloc(d, d.mk_ints, (size_t) kWin + 2, err) ||
+                        !dalloc(d, d.mk_ints, (size_t) 2 * kWin, err) ||
                         !dalloc(d, d.mk_arg_v, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_i, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_cnt, 1, err))
@@ -25951,30 +25953,33 @@ struct Model::Impl {
     // jobs are dense only: it refuses fmt 0), so a list with both is split - an EXL3 pack whose attn.wq_a / wkv /
     // compressor.wkv are not all one kind (Mia-AiLab's 1214 v3: 11 matrices kept F16) sends one launch each.
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
-        bool has_fq = false, has_other = false;
-        for (int i = 0; i < n; ++i) {
-            if (j[i].m->fmt == fq::kFmtFITQ) has_fq = true;
-            else has_other = true;
-        }
-        if (has_fq) {
-            if (!has_other) return fq::mv(j, n, s);
-            x3::MvJob fj[x3::kMaxMvJobs], oj[x3::kMaxMvJobs];
-            int nf = 0, no = 0;
-            for (int i = 0; i < n; ++i) (j[i].m->fmt == fq::kFmtFITQ ? fj[nf++] : oj[no++]) = j[i];
-            return fq::mv(fj, nf, s) &&
-                   maya::ds4::mv_any_dispatch<x3::kMaxMvJobs>(
-                       oj, no, pre,
-                       [s](const x3::MvJob* dense, int nd, const gg::PreQ8* p) {
-                           return p != nullptr ? gg::mv(dense, nd, s, p) : gg::mv(dense, nd, s);
-                       },
-                       [s](const x3::MvJob* exl3, int ne) { return x3::mv(exl3, ne, s); });
-        }
-        return maya::ds4::mv_any_dispatch<x3::kMaxMvJobs>(
-            j, n, pre,
-            [s](const x3::MvJob* dense, int nd, const gg::PreQ8* p) {
-                return p != nullptr ? gg::mv(dense, nd, s, p) : gg::mv(dense, nd, s);
-            },
-            [s](const x3::MvJob* exl3, int ne) { return x3::mv(exl3, ne, s); });
+        return maya::ds4::mv_any_chunked<x3::kMaxMvJobs, x3::kMaxMvCols>(
+            j, n, pre, [s](const x3::MvJob* js, int nj, const gg::PreQ8* p0) {
+                bool has_fq = false, has_other = false;
+                for (int i = 0; i < nj; ++i) {
+                    if (js[i].m->fmt == fq::kFmtFITQ) has_fq = true;
+                    else has_other = true;
+                }
+                if (has_fq) {
+                    if (!has_other) return fq::mv(js, nj, s);
+                    x3::MvJob fj[x3::kMaxMvJobs], oj[x3::kMaxMvJobs];
+                    int nf = 0, no = 0;
+                    for (int i = 0; i < nj; ++i) (js[i].m->fmt == fq::kFmtFITQ ? fj[nf++] : oj[no++]) = js[i];
+                    return fq::mv(fj, nf, s) &&
+                           maya::ds4::mv_any_dispatch<x3::kMaxMvJobs>(
+                               oj, no, p0,
+                               [s](const x3::MvJob* dense, int nd, const gg::PreQ8* p) {
+                                   return p != nullptr ? gg::mv(dense, nd, s, p) : gg::mv(dense, nd, s);
+                               },
+                               [s](const x3::MvJob* exl3, int ne) { return x3::mv(exl3, ne, s); });
+                }
+                return maya::ds4::mv_any_dispatch<x3::kMaxMvJobs>(
+                    js, nj, p0,
+                    [s](const x3::MvJob* dense, int nd, const gg::PreQ8* p) {
+                        return p != nullptr ? gg::mv(dense, nd, s, p) : gg::mv(dense, nd, s);
+                    },
+                    [s](const x3::MvJob* exl3, int ne) { return x3::mv(exl3, ne, s); });
+            });
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
@@ -26998,7 +27003,7 @@ struct Model::Impl {
     // one conversation drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
         const int T = g.d_block;
-        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
+        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > 2 * kWin ||
             dump_d != nullptr || lend_broken)
             return false;
         for (int c = 0; c < n; ++c) {
@@ -27838,13 +27843,13 @@ struct Model::Impl {
                 sp.logit_bias = cur_bias;
                 int h = 0;
                 const int* hr = pen_rows(p0 + 1, T, sp, h);
-                maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
+                maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 2 * kWin, hd.st);   // (the T rows at once)
                 if (spec_hmap) {
                     if (!peer_ok()) return false;
                     CK(cudaStreamSynchronize(hd.st));
-                    std::memcpy(h_idx, d_ints + 16, (size_t) T * 4);
+                    std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) T * 4);
                 } else {
-                    CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                    CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
                     if (!peer_ok()) return false;
                     CK(cudaStreamSynchronize(hd.st));
                 }
@@ -27865,8 +27870,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
-            dice_sample_verify(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDefault, hd.st));
+            dice_sample_verify(hd.logits, T, V, hr, h, sp, d_ints + 2 * kWin, hd.st);
+            CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) T * 4, cudaMemcpyDefault, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -27885,13 +27890,13 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
-            dice_sample_verify(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
+            dice_sample_verify(hd.logits, T, V, hr, h, sp, d_ints + 2 * kWin, hd.st);
             if (spec_hmap) {
                 if (!peer_ok()) return false;
                 CK(cudaStreamSynchronize(hd.st));
-                std::memcpy(h_idx, d_ints + 16, (size_t) T * 4);
+                std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) T * 4);
             } else {
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
                 if (!peer_ok()) return false;
                 CK(cudaStreamSynchronize(hd.st));
             }
@@ -27915,7 +27920,7 @@ struct Model::Impl {
                                    cudaMemcpyHostToDevice, hd.st));
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
-            CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -27927,13 +27932,13 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
-            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 3 * kWin, d_ints + 2 * kWin, hd.st, hr, h);
             if (spec_hmap) {
                 if (!peer_ok()) return false;
                 CK(cudaStreamSynchronize(hd.st));
-                std::memcpy(h_idx, d_ints + 16, (size_t) n * 4);
+                std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) n * 4);
             } else {
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
                 if (!peer_ok()) return false;
                 CK(cudaStreamSynchronize(hd.st));
             }
@@ -38998,12 +39003,12 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
-            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
+            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 2 * kWin, hd.st);
             if (spec_hmap) {
                 if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize")) return false;
-                std::memcpy(h_idx, d_ints + 16, (size_t) r.n * 4);
+                std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) r.n * 4);
             } else {
-                if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st),
+                if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st),
                                 "verify_multi: cudaMemcpyAsync"))
                     return false;
                 if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize")) return false;
@@ -39024,8 +39029,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
-            dice_sample_verify(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
-            if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDefault, hd.st),
+            dice_sample_verify(lg, r.n, V, hr, h, sp, d_ints + 2 * kWin, hd.st);
+            if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) r.n * 4, cudaMemcpyDefault, hd.st),
                             "verify_multi: cudaMemcpyAsync"))
                 return false;
             if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize")) return false;
@@ -39053,18 +39058,18 @@ struct Model::Impl {
                                                 cudaMemcpyHostToDevice, hd.st),
                                 "verify_multi: cudaMemcpyAsync(d_specq)"))
                     return false;
-                if (!check_cuda(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st),
+                if (!check_cuda(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st),
                                 "verify_multi: cudaMemcpyAsync(d_ints)"))
                     return false;
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 3 * kWin, d_ints + 2 * kWin, hd.st, hr, h);
                 if (spec_hmap) {
                     if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(verdict)"))
                         return false;
-                    std::memcpy(h_idx, d_ints + 16, (size_t) n * 4);
+                    std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) n * 4);
                 } else {
-                    if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),
+                    if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),
                                     "verify_multi: cudaMemcpyAsync(verdict)"))
                         return false;
                     if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(verdict)"))

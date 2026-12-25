@@ -7670,14 +7670,20 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
         if (router_l2 && T <= kWin && (k & 3) == 0) {
             constexpr int WPB = 4;
             const dim3 gr(cdiv(n, WPB), 1);
-            if (T <= 2)
-                pdl_launch(router_gemv_l2_kernel<TW, WPB, 2>, gr, WPB * 32, 0, s, W, x, n, k, T, y, ldy);
-            else if (T <= 4)
-                pdl_launch(router_gemv_l2_kernel<TW, WPB, 4>, gr, WPB * 32, 0, s, W, x, n, k, T, y, ldy);
-            else if (T <= 6)
-                pdl_launch(router_gemv_l2_kernel<TW, WPB, 6>, gr, WPB * 32, 0, s, W, x, n, k, T, y, ldy);
-            else
-                pdl_launch(router_gemv_l2_kernel<TW, WPB, kWin>, gr, WPB * 32, 0, s, W, x, n, k, T, y, ldy);
+            // Keep NT <= 16 so T <= 16 preserves exact sm_120 register count / occupancy; slice T > 16 into 16-row chunks.
+            for (int t0 = 0; t0 < T; t0 += 16) {
+                const int tn = std::min(16, T - t0);
+                const float* xt = x + (size_t) t0 * k;
+                float* yt = y + (size_t) t0 * ldy;
+                if (tn <= 2)
+                    pdl_launch(router_gemv_l2_kernel<TW, WPB, 2>, gr, WPB * 32, 0, s, W, xt, n, k, tn, yt, ldy);
+                else if (tn <= 4)
+                    pdl_launch(router_gemv_l2_kernel<TW, WPB, 4>, gr, WPB * 32, 0, s, W, xt, n, k, tn, yt, ldy);
+                else if (tn <= 6)
+                    pdl_launch(router_gemv_l2_kernel<TW, WPB, 6>, gr, WPB * 32, 0, s, W, xt, n, k, tn, yt, ldy);
+                else
+                    pdl_launch(router_gemv_l2_kernel<TW, WPB, 16>, gr, WPB * 32, 0, s, W, xt, n, k, tn, yt, ldy);
+            }
             return;
         }
 #endif
