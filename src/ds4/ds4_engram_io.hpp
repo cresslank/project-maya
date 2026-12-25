@@ -1186,11 +1186,115 @@ struct EgRead {
     uint64_t key = 0;
 };
 
+/// Reusable power-of-two open-addressed generation-stamped flat hash table for per-batch Engram row dedup.
+/// Eliminates per-step std::unordered_map heap allocations and memset overhead: steady-state reset() is O(1)
+/// (single integer increment, handling UINT32_MAX wraparound by zeroing slot_gen_). Load factor stays <= 0.5.
+class EgDedupTable {
+public:
+    static inline uint64_t hash_key(uint64_t x) {
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return x;
+    }
+
+    void reset(size_t expected_entries) {
+        const size_t max_entries = (std::numeric_limits<size_t>::max)() / 2u;
+        const size_t clamped = expected_entries > max_entries ? max_entries : expected_entries;
+        const size_t need = clamped * 2u;
+        if (keys_.empty() || need > keys_.size()) {
+            const size_t cap = next_pow2((std::max)(static_cast<size_t>(16u), need));
+            slot_gen_.assign(cap, 0u);
+            keys_.resize(cap);
+            vals_.resize(cap);
+            mask_ = cap - 1u;
+            gen_ = 1u;
+            count_ = 0u;
+            return;
+        }
+        ++gen_;
+        if (gen_ == 0u) {
+            std::fill(slot_gen_.begin(), slot_gen_.end(), 0u);
+            gen_ = 1u;
+        }
+        count_ = 0u;
+    }
+
+    /// Returns existing canonical read index (>= 0) if key is already present, else inserts (key, value) and returns -1.
+    int find_or_insert(uint64_t key, int value) {
+        if (keys_.empty()) grow_rehash(16u);
+        size_t idx = static_cast<size_t>(hash_key(key)) & mask_;
+        while (slot_gen_[idx] == gen_) {
+            if (keys_[idx] == key) return vals_[idx];
+            idx = (idx + 1u) & mask_;
+        }
+        if ((count_ + 1u) * 2u > keys_.size()) {
+            const size_t new_cap = keys_.size() * 2u;
+            if (new_cap > keys_.size()) {
+                grow_rehash(new_cap);
+                idx = static_cast<size_t>(hash_key(key)) & mask_;
+                while (slot_gen_[idx] == gen_) idx = (idx + 1u) & mask_;
+            }
+        }
+        slot_gen_[idx] = gen_;
+        keys_[idx] = key;
+        vals_[idx] = value;
+        ++count_;
+        return -1;
+    }
+
+    size_t capacity() const { return keys_.size(); }
+    size_t size() const { return count_; }
+    uint32_t generation() const { return gen_; }
+    const uint64_t* keys_data() const { return keys_.data(); }
+    void set_generation_for_test(uint32_t g) { gen_ = g; }
+
+private:
+    static size_t next_pow2(size_t x) {
+        size_t p = 16u;
+        const size_t max_pow2 = static_cast<size_t>(1u) << (sizeof(size_t) * 8u - 1u);
+        while (p < x && p < max_pow2) p <<= 1u;
+        return p;
+    }
+
+    void grow_rehash(size_t new_cap) {
+        std::vector<uint32_t> ngen(new_cap, 0u);
+        std::vector<uint64_t> nkeys(new_cap);
+        std::vector<int> nvals(new_cap);
+        const size_t nmask = new_cap - 1u;
+        const size_t old_cap = keys_.size();
+        for (size_t i = 0; i < old_cap; ++i) {
+            if (slot_gen_[i] == gen_) {
+                size_t j = static_cast<size_t>(hash_key(keys_[i])) & nmask;
+                while (ngen[j] != 0u) j = (j + 1u) & nmask;
+                ngen[j] = 1u;
+                nkeys[j] = keys_[i];
+                nvals[j] = vals_[i];
+            }
+        }
+        slot_gen_.swap(ngen);
+        keys_.swap(nkeys);
+        vals_.swap(nvals);
+        mask_ = nmask;
+        gen_ = 1u;
+    }
+
+    std::vector<uint32_t> slot_gen_;
+    std::vector<uint64_t> keys_;
+    std::vector<int> vals_;
+    size_t mask_ = 0;
+    size_t count_ = 0;
+    uint32_t gen_ = 0;
+};
+
 /// A batch of rows (one Engram layer of a window): reads, the other places a row read once goes, and its state.
 struct EgBatch {
     std::vector<EgRead> reads;
     std::vector<std::pair<int, std::pair<uint8_t*, uint8_t*>>> dups;   // read i -> another (codes, scales)
     std::vector<uint8_t> ok;                                            // 0 pending/failed, 1 read, 2 sorted duplicate
+    EgDedupTable dedup;                                                 // reusable per-batch dedup table (single-owner)
     std::atomic<int> left{0};                                           // reads not yet done
     std::atomic<int> post{0};                                           // 0 pending, 1 finishing, 2 finished
     int64_t t0 = 0;                                                     // submitted (now_ns())
@@ -1210,6 +1314,285 @@ struct EgBatch {
         lookups = 0;
         io_reads = 0;
     }
+};
+
+/// Off-critical-path background inserter for EngramLruCache.
+/// Copies missed rows by value into a bounded pre-allocated contiguous ring buffer so decode/eg_finish()
+/// never stalls on 48+ GiB anonymous-mmap demand page faults, TLB misses, or 64-stripe LRU mutex contention.
+/// Drop-on-full policy ensures the LRU never back-pressures decode. Safe for concurrent multi-producer enqueue.
+class EngramAsyncInserter {
+public:
+    static constexpr size_t kDefaultQueueCap = 4096u;
+    static constexpr size_t kMinQueueCap = 1u;
+    static constexpr size_t kMaxQueueCap = 1u << 20;
+    static constexpr size_t kDrainBatch = 64u;
+
+    EngramAsyncInserter() = default;
+    EngramAsyncInserter(const EngramAsyncInserter&) = delete;
+    EngramAsyncInserter& operator=(const EngramAsyncInserter&) = delete;
+    ~EngramAsyncInserter() { stop(false); }
+
+    static size_t parse_queue_cap(const char* env, size_t default_cap = kDefaultQueueCap) {
+        const size_t def = (std::max)(kMinQueueCap, (std::min)(kMaxQueueCap, default_cap));
+        if (env == nullptr || *env == '\0') return def;
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end == env) return def;
+        while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (*end != '\0') return def;
+        if (errno == ERANGE) return v < 0 ? kMinQueueCap : kMaxQueueCap;
+        if (v < static_cast<long long>(kMinQueueCap)) return kMinQueueCap;
+        if (v > static_cast<long long>(kMaxQueueCap)) return kMaxQueueCap;
+        return static_cast<size_t>(v);
+    }
+
+    bool start(EngramLruCache* target, size_t entry_bytes, size_t queue_cap = kDefaultQueueCap) {
+        stop(false);
+        if (target == nullptr || !target->enabled() || entry_bytes == 0 || queue_cap == 0) return false;
+        const size_t cap = (std::max)(kMinQueueCap, (std::min)(kMaxQueueCap, queue_cap));
+        if (cap > (std::numeric_limits<size_t>::max)() / entry_bytes) return false;
+        const size_t drain_cap = (std::min)(cap, kDrainBatch);
+
+        try {
+            meta_.assign(cap, SlotMeta{});
+            payload_.assign(cap * entry_bytes, 0u);
+            drain_meta_.assign(drain_cap, SlotMeta{});
+            drain_payload_.assign(drain_cap * entry_bytes, 0u);
+        } catch (...) {
+            meta_.clear();
+            payload_.clear();
+            drain_meta_.clear();
+            drain_payload_.clear();
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            target_ = target;
+            entry_bytes_ = entry_bytes;
+            cap_ = cap;
+            drain_cap_ = drain_cap;
+            head_ = 0u;
+            tail_ = 0u;
+            count_ = 0u;
+            in_flight_ = 0u;
+            stop_ = false;
+            dropped_.store(0u, std::memory_order_relaxed);
+            enqueued_.store(0u, std::memory_order_relaxed);
+            inserted_.store(0u, std::memory_order_relaxed);
+            running_.store(false, std::memory_order_release);
+            try {
+                worker_ = std::thread([this] { worker_loop(); });
+            } catch (...) {
+                stop_ = true;
+                target_ = nullptr;
+                running_.store(false, std::memory_order_release);
+                throw;
+            }
+            running_.store(true, std::memory_order_release);
+        }
+        return true;
+    }
+
+    /// Stops and joins the background worker thread. Must be called BEFORE target EngramLruCache::close().
+    /// If drain is false (default), queued unstarted entries are discarded so shutdown never faults cold pages.
+    void stop(bool drain = false) {
+        if (drain) flush();
+        std::thread th;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_.load(std::memory_order_relaxed) && !worker_.joinable()) return;
+            stop_ = true;
+            if (!drain) {
+                head_ = 0u;
+                tail_ = 0u;
+                count_ = 0u;
+            }
+            running_.store(false, std::memory_order_release);
+            th = std::move(worker_);
+        }
+        cv_.notify_all();
+        if (th.joinable()) th.join();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            done_cv_.notify_all();
+            target_ = nullptr;
+        }
+    }
+
+    /// Blocks until every entry currently queued or in-flight has been inserted into target.
+    void flush() {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!running_.load(std::memory_order_acquire)) return;
+        if (count_ > 0u) cv_.notify_one();
+        done_cv_.wait(lk, [&] {
+            return !running_.load(std::memory_order_relaxed) || (count_ == 0u && in_flight_ == 0u);
+        });
+    }
+
+    void notify() { cv_.notify_one(); }
+
+    /// Copies one row by value into the ring buffer. Returns false and increments dropped_ if full or invalid.
+    bool enqueue(uint64_t key, const uint8_t* codes, size_t code_bytes, const uint8_t* scales, size_t scale_bytes,
+                 bool notify_now = true) {
+        if (!running_.load(std::memory_order_acquire)) return false;
+        if ((code_bytes > 0u && codes == nullptr) || (scale_bytes > 0u && scales == nullptr)) return false;
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_.load(std::memory_order_relaxed) || stop_) return false;
+            if (code_bytes > entry_bytes_ || scale_bytes > entry_bytes_ - code_bytes) return false;
+            if (count_ >= cap_) {
+                dropped_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            write_slot_locked(key, codes, code_bytes, scales, scale_bytes);
+            enqueued_.fetch_add(1u, std::memory_order_relaxed);
+            queued = true;
+        }
+        if (queued && notify_now) cv_.notify_one();
+        return queued;
+    }
+
+    /// Copies all successful canonical reads (b.ok[i] == 1) from b by value into the ring buffer.
+    /// Returns the number of entries enqueued. Excess entries when full are dropped without blocking.
+    size_t enqueue_batch(const EgBatch& b, size_t code_bytes, size_t scale_bytes, bool notify_now = true) {
+        if (!running_.load(std::memory_order_acquire)) return 0u;
+        const size_t n = b.reads.size();
+        if (n == 0u || b.ok.size() < n) return 0u;
+        size_t added = 0u;
+        size_t dropped_here = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_.load(std::memory_order_relaxed) || stop_) return 0u;
+            if (code_bytes > entry_bytes_ || scale_bytes > entry_bytes_ - code_bytes) return 0u;
+            for (size_t i = 0; i < n; ++i) {
+                if (b.ok[i] != 1u) continue;
+                if (count_ >= cap_) {
+                    ++dropped_here;
+                    continue;
+                }
+                const EgRead& r = b.reads[i];
+                const size_t cb = (r.dst != nullptr) ? code_bytes : 0u;
+                const size_t sb = (r.scales != nullptr) ? scale_bytes : 0u;
+                write_slot_locked(r.key, r.dst, cb, r.scales, sb);
+                ++added;
+            }
+            if (added > 0u) enqueued_.fetch_add(added, std::memory_order_relaxed);
+            if (dropped_here > 0u) dropped_.fetch_add(dropped_here, std::memory_order_relaxed);
+        }
+        if (added > 0u && notify_now) cv_.notify_one();
+        return added;
+    }
+
+    /// Predicate deciding whether a finished batch should enqueue into the bounded async LRU ring.
+    /// Restricts async insertion to accounted small/decode batches that fit within the ring cap so
+    /// read-ahead/prefetch (!account) and large prefill chunks insert synchronously without dropping rows.
+    static bool should_async_insert(bool use_lru, bool account, bool running, size_t n_reads, size_t qcap) {
+        return use_lru && account && running && qcap > 0u && n_reads <= qcap;
+    }
+
+    bool should_use(bool account, size_t n_reads) const {
+        const bool run = running();
+        return should_async_insert(true, account, run, n_reads, run ? cap_ : 0u);
+    }
+
+    bool running() const { return running_.load(std::memory_order_acquire); }
+    size_t queue_cap() const { return cap_; }
+    size_t ring_bytes() const { return meta_.size() * sizeof(SlotMeta) + payload_.size(); }
+    uint64_t enqueued() const { return enqueued_.load(std::memory_order_relaxed); }
+    uint64_t inserted() const { return inserted_.load(std::memory_order_relaxed); }
+    uint64_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
+    size_t pending() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return count_ + in_flight_;
+    }
+
+private:
+    struct SlotMeta {
+        uint64_t key = 0;
+        uint32_t code_bytes = 0;
+        uint32_t scale_bytes = 0;
+    };
+
+    void write_slot_locked(uint64_t key, const uint8_t* codes, size_t code_bytes, const uint8_t* scales,
+                           size_t scale_bytes) {
+        const size_t slot = tail_;
+        meta_[slot] = SlotMeta{key, static_cast<uint32_t>(code_bytes), static_cast<uint32_t>(scale_bytes)};
+        uint8_t* dst = payload_.data() + slot * entry_bytes_;
+        if (code_bytes > 0u) std::memcpy(dst, codes, code_bytes);
+        if (scale_bytes > 0u) std::memcpy(dst + code_bytes, scales, scale_bytes);
+        tail_ = (tail_ + 1u == cap_) ? 0u : (tail_ + 1u);
+        ++count_;
+    }
+
+    void worker_loop() {
+        for (;;) {
+            size_t take = 0u;
+            EngramLruCache* target = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || count_ > 0u; });
+                if (count_ == 0u) {
+                    if (stop_) break;
+                    continue;
+                }
+                take = (std::min)(count_, drain_cap_);
+                for (size_t i = 0; i < take; ++i) {
+                    const size_t slot = head_;
+                    const SlotMeta m = meta_[slot];
+                    drain_meta_[i] = m;
+                    const size_t bytes = static_cast<size_t>(m.code_bytes) + static_cast<size_t>(m.scale_bytes);
+                    if (bytes > 0u) {
+                        std::memcpy(drain_payload_.data() + i * entry_bytes_, payload_.data() + slot * entry_bytes_,
+                                    bytes);
+                    }
+                    head_ = (head_ + 1u == cap_) ? 0u : (head_ + 1u);
+                }
+                count_ -= take;
+                in_flight_ += take;
+                target = target_;
+            }
+            if (target != nullptr) {
+                for (size_t i = 0; i < take; ++i) {
+                    const SlotMeta& m = drain_meta_[i];
+                    const uint8_t* src = drain_payload_.data() + i * entry_bytes_;
+                    const uint8_t* codes = m.code_bytes > 0u ? src : nullptr;
+                    const uint8_t* scales = m.scale_bytes > 0u ? (src + m.code_bytes) : nullptr;
+                    target->insert_split(m.key, codes, m.code_bytes, scales, m.scale_bytes);
+                }
+                inserted_.fetch_add(take, std::memory_order_relaxed);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_flight_ -= take;
+                if (count_ == 0u && in_flight_ == 0u) done_cv_.notify_all();
+            }
+        }
+    }
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::thread worker_;
+    std::atomic<bool> running_{false};
+    bool stop_ = false;
+    EngramLruCache* target_ = nullptr;
+    size_t entry_bytes_ = 0;
+    size_t cap_ = 0;
+    size_t drain_cap_ = 0;
+    size_t head_ = 0;
+    size_t tail_ = 0;
+    size_t count_ = 0;
+    size_t in_flight_ = 0;
+    std::vector<SlotMeta> meta_;
+    std::vector<uint8_t> payload_;
+    std::vector<SlotMeta> drain_meta_;
+    std::vector<uint8_t> drain_payload_;
+    std::atomic<uint64_t> enqueued_{0};
+    std::atomic<uint64_t> inserted_{0};
+    std::atomic<uint64_t> dropped_{0};
 };
 
 /// The reader's threads: each read on whichever is free, in submission order, with that thread's own file handles.

@@ -2465,6 +2465,8 @@ struct Model::Impl {
     EgReader eg_io;
     EgRowCache eg_cache;
     EngramLruCache eg_lru;
+    EngramAsyncInserter eg_async_lru;
+    std::atomic<uint64_t> eg_async_dropped_logged{0};
     size_t eg_cache_cap() const {
         return eg_lru.enabled() ? static_cast<size_t>(eg_lru.capacity()) : eg_cache.capacity();
     }
@@ -3702,6 +3704,8 @@ struct Model::Impl {
         warm_end();
         eg_ahead_end();   // (its reads in flight: done before the reader stops)
         eg_io.stop();   // (its threads write into h_eg)
+        eg_async_lru.stop();   // (join background LRU inserter BEFORE clearing/closing eg_lru)
+        eg_log_async_drops();
         eg_io.clear_pinned_scales();
         eg_lru.close();
         for (auto& w : workers) w->stop();
@@ -7662,6 +7666,20 @@ struct Model::Impl {
             } else {
                 eg_cache.init(0, row);
             }
+            const bool want_async_lru =
+                eg_lru.enabled() && EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_ASYNC_LRU"), true);
+            const size_t async_q_cap =
+                EngramAsyncInserter::parse_queue_cap(ds4_env("DS4_ENGRAM_ASYNC_Q"), EngramAsyncInserter::kDefaultQueueCap);
+            bool async_lru_failed = false;
+            if (want_async_lru) {
+                if (!eg_async_lru.start(&eg_lru, row, async_q_cap)) {
+                    async_lru_failed = true;
+                    std::fprintf(stderr,
+                                 "ds4: WARNING - failed to start async Engram LRU inserter (queue=%zu); "
+                                 "falling back to synchronous insert_split\n",
+                                 async_q_cap);
+                }
+            }
             std::vector<std::string> paths;
             for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
             // Windows: the Engram tables' files that hold nothing else are unmapped and read unbuffered - an SSD's
@@ -7847,6 +7865,14 @@ struct Model::Impl {
                              (unsigned long long) lru_mb, (double) eg_lru.budget_bytes() / 1048576.0,
                              (unsigned long long) eg_lru.capacity(), (unsigned long long) eg_lru.n_sets(),
                              EngramLruCache::kWays, EngramLruCache::kStripes, eg_lru.entry_bytes());
+                if (eg_async_lru.running()) {
+                    std::fprintf(stderr,
+                                 "ds4: engram async LRU: active (queue=%zu, %.2f MiB, DS4_ENGRAM_ASYNC_LRU=1)\n",
+                                 eg_async_lru.queue_cap(), (double) eg_async_lru.ring_bytes() / 1048576.0);
+                } else {
+                    std::fprintf(stderr, "ds4: engram async LRU: off (%sDS4_ENGRAM_ASYNC_LRU=0)\n",
+                                 async_lru_failed ? "start failed, " : "");
+                }
             } else {
                 std::fprintf(stderr,
                              "ds4: engram LRU: off (DS4_ENGRAM_LRU_MB=0%s; legacy row cache %llu MB, %zu rows)\n",
@@ -17612,8 +17638,7 @@ struct Model::Impl {
         const bool mx8 = tw->dtype == "MXFP8";   // (a GGUF: the scales between the codes, one per 32)
         const int bfmt = eg_q6k[(size_t) li];        // (a GGUF's block rows, their scales inside: 1 Q6_K superblocks
                                                      //  of 256, 2 IQ4_NL blocks of 32, 3 Q5_K superblocks of 256)
-        std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
-        if (!defer_dups) first.reserve((size_t) T * cols);
+        if (!defer_dups) b.dedup.reset((size_t) T * cols);
         int64_t hits = 0;
         const bool use_lru = eg_lru.enabled();
         {
@@ -17681,12 +17706,11 @@ struct Model::Impl {
                             continue;
                         }
                         if (!defer_dups) {
-                            const auto fi = first.find(key);
-                            if (fi != first.end()) {
-                                b.dups.push_back({fi->second, {rd, sd}});
+                            const int prev = b.dedup.find_or_insert(key, (int) b.reads.size());
+                            if (prev >= 0) {
+                                b.dups.push_back({prev, {rd, sd}});
                                 continue;
                             }
-                            first.emplace(key, (int) b.reads.size());
                         }
                         EgRead r;
                         r.file = tw->file;
@@ -17750,8 +17774,10 @@ struct Model::Impl {
                     std::memset(d.second.second, 0, (size_t) hd / 32);
                 }
             }
+            const bool use_lru = eg_lru.enabled();
+            const bool use_async_lru = use_lru && eg_async_lru.should_use(account, b.reads.size());
+            bool async_queued = false;
             {
-                const bool use_lru = eg_lru.enabled();
                 std::unique_lock<std::mutex> lk(eg_cache_mu, std::defer_lock);
                 if (!use_lru) lk.lock();
                 for (size_t i = 0; i < b.reads.size(); ++i) {
@@ -17763,12 +17789,18 @@ struct Model::Impl {
                         continue;
                     }
                     if (use_lru) {
-                        eg_lru.insert_split(r.key, r.dst, (size_t) hd, r.scales, (size_t) (hd / 32));
+                        if (!use_async_lru) {
+                            eg_lru.insert_split(r.key, r.dst, (size_t) hd, r.scales, (size_t) (hd / 32));
+                        }
                     } else if (uint8_t* c = eg_cache.put(r.key)) {
                         std::memcpy(c, r.dst, (size_t) hd);
                         std::memcpy(c + hd, r.scales, (size_t) hd / 32);
                     }
                 }
+            }
+            if (use_async_lru) {
+                async_queued =
+                    eg_async_lru.enqueue_batch(b, (size_t) hd, (size_t) (hd / 32), /*notify_now=*/false) > 0u;
             }
             if (!account) {
                 // One logical lookup is either a canonical read attempt or served by cache/a duplicate destination.
@@ -17781,13 +17813,28 @@ struct Model::Impl {
             else eg_pf_io_ns += b.t1.load() - b.t0;
             b.live = false;
             b.post.store(2, std::memory_order_release);
+            if (async_queued) eg_async_lru.notify();
         } else {
             while (b.post.load(std::memory_order_acquire) != 2) std::this_thread::yield();
         }
         if (account) eg_wait_ns += now_ns() - t0;
         else eg_pf_wait_ns += now_ns() - t0;
     }
+    void eg_log_async_drops() {
+        const uint64_t dropped = eg_async_lru.dropped();
+        if (dropped == 0u) return;
+        uint64_t prev = eg_async_dropped_logged.load(std::memory_order_relaxed);
+        while (dropped > prev &&
+               !eg_async_dropped_logged.compare_exchange_weak(prev, dropped, std::memory_order_relaxed)) {
+        }
+        if (dropped > prev) {
+            std::fprintf(stderr, "ds4: engram async LRU: dropped %llu rows (enqueued=%llu, inserted=%llu)\n",
+                         (unsigned long long) dropped, (unsigned long long) eg_async_lru.enqueued(),
+                         (unsigned long long) eg_async_lru.inserted());
+        }
+    }
     void eg_stats() {
+        eg_log_async_drops();
         st.eg_rows = eg_rows_n.load();
         st.eg_hits = eg_hits_n.load();
         st.eg_reads = eg_reads_n.load();
