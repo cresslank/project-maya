@@ -11,6 +11,8 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -19,8 +21,10 @@
 #endif
 
 using maya::ds4::EgBatch;
+using maya::ds4::EgDedupTable;
 using maya::ds4::EgRead;
 using maya::ds4::EgReader;
+using maya::ds4::EngramAsyncInserter;
 using maya::ds4::EngramIo;
 using maya::ds4::EngramLruCache;
 using maya::ds4::EngramLruSizing;
@@ -826,6 +830,499 @@ void test_linux_uring_odirect_overlapping_and_fallbacks() {
 #endif
 }
 
+void test_eg_dedup_table() {
+    EgDedupTable tbl;
+    CHECK(tbl.capacity() == 0u && tbl.size() == 0u, "initial table allocates 0 slots");
+
+    // 1. Exact parity vs std::unordered_map across random/adversarial/boundary keys and repeated resets.
+    uint64_t rng = 0xd1b54a32d192ed03ULL;
+    auto next_rng = [&]() -> uint64_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 0x2545f4914f6cdd1dULL;
+    };
+
+    const uint64_t* stable_ptr = nullptr;
+    size_t stable_cap = 0;
+    for (int round = 0; round < 32; ++round) {
+        const size_t n = 256u;
+        tbl.reset(n);
+        if (round == 0) {
+            stable_ptr = tbl.keys_data();
+            stable_cap = tbl.capacity();
+            CHECK(stable_cap >= 512u && (stable_cap & (stable_cap - 1u)) == 0u,
+                  "power-of-two capacity enforcing load factor <= 0.5");
+        } else {
+            CHECK(tbl.keys_data() == stable_ptr && tbl.capacity() == stable_cap,
+                  "steady-state reset() performs zero reallocations");
+            CHECK(tbl.size() == 0u, "reset clears logical size");
+        }
+
+        std::unordered_map<uint64_t, int> ref;
+        ref.reserve(n);
+        std::vector<std::pair<int, int>> got_dups, ref_dups;
+        int got_reads = 0, ref_reads = 0;
+
+        // Seed boundary and stride-colliding keys on every round.
+        std::vector<uint64_t> batch_keys = {0ULL, 1ULL, UINT64_MAX, UINT64_MAX - 1ULL, 0ULL, UINT64_MAX,
+                                            (1ULL << 16), (2ULL << 16), (1ULL << 16), (1ULL << 32), (1ULL << 32)};
+        while (batch_keys.size() < n) {
+            const uint64_t r = next_rng();
+            // Mix low-entropy Engram-like keys (id * 8 + layer) to trigger duplicates and collisions.
+            const uint64_t k = (r & 3u) == 0u ? ((r % 32ULL) * 8ULL + (r & 1ULL)) : ((r % 96ULL) << 3);
+            batch_keys.push_back(k);
+        }
+
+        for (size_t i = 0; i < batch_keys.size(); ++i) {
+            const uint64_t k = batch_keys[i];
+            const int prev_got = tbl.find_or_insert(k, got_reads);
+            if (prev_got >= 0) {
+                got_dups.push_back({prev_got, static_cast<int>(i)});
+            } else {
+                ++got_reads;
+            }
+
+            const auto it = ref.find(k);
+            if (it != ref.end()) {
+                ref_dups.push_back({it->second, static_cast<int>(i)});
+            } else {
+                ref.emplace(k, ref_reads);
+                ++ref_reads;
+            }
+        }
+        CHECK(got_reads == ref_reads, "exact canonical read count parity");
+        CHECK(got_dups == ref_dups, "exact canonical-first dup order parity");
+        CHECK(tbl.size() == ref.size(), "exact unique entry count");
+        CHECK(tbl.size() * 2u <= tbl.capacity(), "load factor stays <= 0.5");
+    }
+
+    // 2. Dynamic growth when actual entries vastly exceed reset() hint.
+    tbl.reset(4u);
+    std::unordered_map<uint64_t, int> big_ref;
+    constexpr int kGrowN = 1000;
+    for (int i = 0; i < kGrowN; ++i) {
+        const uint64_t k = static_cast<uint64_t>(i) * 4096ULL + 1ULL;  // high-stride keys
+        CHECK(tbl.find_or_insert(k, i) == -1, "first insert returns -1 during growth");
+        big_ref.emplace(k, i);
+    }
+    CHECK(tbl.size() == static_cast<size_t>(kGrowN), "all grown entries accounted");
+    CHECK(tbl.size() * 2u <= tbl.capacity() && (tbl.capacity() & (tbl.capacity() - 1u)) == 0u,
+          "grown table stays power-of-two with load factor <= 0.5");
+    for (int i = 0; i < kGrowN; ++i) {
+        const uint64_t k = static_cast<uint64_t>(i) * 4096ULL + 1ULL;
+        CHECK(tbl.find_or_insert(k, 99999) == big_ref[k], "grown entries remain intact after rehash");
+    }
+
+    // 3. Generation wraparound: UINT32_MAX -> reset() -> 1 invalidates every prior entry cleanly.
+    const size_t cap_before_wrap = tbl.capacity();
+    tbl.reset(16u);
+    tbl.set_generation_for_test(std::numeric_limits<uint32_t>::max());
+    // Re-insert keys stamped directly at UINT32_MAX.
+    for (uint64_t k = 0; k < 64ULL; ++k) {
+        CHECK(tbl.find_or_insert(k, static_cast<int>(k)) == -1, "insert at UINT32_MAX");
+    }
+    CHECK(tbl.find_or_insert(42ULL, 999) == 42, "hit at UINT32_MAX");
+    tbl.reset(16u);  // wraps uint32_t UINT32_MAX + 1 == 0 -> zeros slot_gen_, sets gen_ = 1
+    CHECK(tbl.generation() == 1u, "gen wraps cleanly from UINT32_MAX to 1");
+    CHECK(tbl.capacity() == cap_before_wrap, "wraparound reset does not reallocate");
+    for (uint64_t k = 0; k < 64ULL; ++k) {
+        CHECK(tbl.find_or_insert(k, static_cast<int>(k + 1000)) == -1,
+              "no stale slot survives UINT32_MAX wraparound");
+    }
+    CHECK(tbl.find_or_insert(7ULL, 0) == 1007, "new entries valid after wraparound");
+    tbl.reset(16u);
+    CHECK(tbl.generation() == 2u, "gen increments normally after wraparound");
+}
+
+void test_engram_async_inserter() {
+    // 1. Env parser checks for DS4_ENGRAM_ASYNC_Q.
+    CHECK(EngramAsyncInserter::parse_queue_cap(nullptr) == EngramAsyncInserter::kDefaultQueueCap, "async q default");
+    CHECK(EngramAsyncInserter::parse_queue_cap("") == EngramAsyncInserter::kDefaultQueueCap, "async q empty");
+    CHECK(EngramAsyncInserter::parse_queue_cap("2048") == 2048u, "async q 2048");
+    CHECK(EngramAsyncInserter::parse_queue_cap(" 512 ") == 512u, "async q whitespace");
+    CHECK(EngramAsyncInserter::parse_queue_cap("0") == EngramAsyncInserter::kMinQueueCap, "async q 0 clamps to min");
+    CHECK(EngramAsyncInserter::parse_queue_cap("-5") == EngramAsyncInserter::kMinQueueCap, "async q negative clamps");
+    CHECK(EngramAsyncInserter::parse_queue_cap("999999999") == EngramAsyncInserter::kMaxQueueCap,
+          "async q huge clamps to max");
+    CHECK(EngramAsyncInserter::parse_queue_cap("bad") == EngramAsyncInserter::kDefaultQueueCap, "async q invalid");
+    CHECK(EngramAsyncInserter::parse_queue_cap("128x") == EngramAsyncInserter::kDefaultQueueCap, "async q trailing");
+
+    // 1b. Async insertion eligibility predicate (should_async_insert / should_use).
+    CHECK(!EngramAsyncInserter::should_async_insert(false, true, true, 16u, 4096u), "should_async_insert: !use_lru");
+    CHECK(!EngramAsyncInserter::should_async_insert(true, false, true, 16u, 4096u),
+          "should_async_insert: !account (prefetch/read-ahead must insert sync)");
+    CHECK(!EngramAsyncInserter::should_async_insert(true, true, false, 16u, 4096u), "should_async_insert: !running");
+    CHECK(!EngramAsyncInserter::should_async_insert(true, true, true, 16u, 0u), "should_async_insert: zero qcap");
+    CHECK(!EngramAsyncInserter::should_async_insert(true, true, true, 4097u, 4096u),
+          "should_async_insert: oversized prefill batch must insert sync");
+    CHECK(EngramAsyncInserter::should_async_insert(true, true, true, 4096u, 4096u),
+          "should_async_insert: exact queue_cap allowed");
+    CHECK(EngramAsyncInserter::should_async_insert(true, true, true, 256u, 4096u),
+          "should_async_insert: decode batch allowed");
+    {
+        EngramAsyncInserter idle;
+        CHECK(!idle.should_use(true, 1u), "should_use false when stopped");
+        CHECK(!idle.should_use(false, 1u), "should_use false when stopped and !account");
+    }
+
+    constexpr size_t kCode = 256;
+    constexpr size_t kScale = 8;
+    constexpr size_t kEntry = kCode + kScale;
+    const uint64_t lru_budget = 256ULL * (sizeof(EngramLruCache::SetMeta) + 8ULL * kEntry);  // 2048 slots
+
+    // 2. Single-producer enqueue_batch + immediate source poisoning (proves zero aliasing / lifetime safety)
+    //    and verifies ok != 1 rows (failed=0, sorted-dup=2) are skipped.
+    {
+        EngramLruCache lru;
+        CHECK(lru.init(lru_budget, kEntry), "async test lru init");
+        EngramAsyncInserter ins;
+        CHECK(ins.start(&lru, kEntry, 512u), "async inserter start");
+        CHECK(ins.should_use(true, 0u), "should_use true for accounted empty batch");
+        CHECK(ins.should_use(true, 512u), "should_use true at exact queue_cap");
+        CHECK(!ins.should_use(true, 513u), "should_use false above queue_cap");
+        CHECK(!ins.should_use(false, 1u), "should_use false for !account even when small");
+        CHECK(!ins.should_use(false, 512u), "should_use false for !account at queue_cap");
+
+        constexpr size_t kRows = 200;
+        std::vector<uint8_t> codes(kRows * kCode), scales(kRows * kScale);
+        EgBatch b;
+        b.reads.resize(kRows);
+        b.ok.assign(kRows, 1u);
+        for (size_t i = 0; i < kRows; ++i) {
+            for (size_t j = 0; j < kCode; ++j) codes[i * kCode + j] = weight_byte(i, j);
+            for (size_t j = 0; j < kScale; ++j) scales[i * kScale + j] = scale_byte(i, j);
+            b.reads[i].key = static_cast<uint64_t>(i);
+            b.reads[i].dst = codes.data() + i * kCode;
+            b.reads[i].scales = scales.data() + i * kScale;
+            if (i % 10 == 3) b.ok[i] = 0u;  // failed read: must NOT enter LRU
+            if (i % 10 == 7) b.ok[i] = 2u;  // sorted dup: must NOT enter LRU
+        }
+        const size_t expected = kRows - (kRows / 10) * 2;
+        const size_t added = ins.enqueue_batch(b, kCode, kScale, /*notify_now=*/false);
+        CHECK(added == expected, "enqueue_batch enqueued only ok==1 rows");
+        // Immediately poison source buffers BEFORE notify() or flush()!
+        std::memset(codes.data(), 0xA5, codes.size());
+        std::memset(scales.data(), 0x5A, scales.size());
+        ins.notify();
+        ins.flush();
+
+        CHECK(ins.enqueued() == expected && ins.inserted() == expected && ins.dropped() == 0u,
+              "single-producer flush counters exact");
+        std::vector<uint8_t> out_c(kCode), out_s(kScale);
+        for (size_t i = 0; i < kRows; ++i) {
+            const bool hit = lru.lookup_split(static_cast<uint64_t>(i), out_c.data(), kCode, out_s.data(), kScale);
+            if (i % 10 == 3 || i % 10 == 7) {
+                CHECK(!hit, "non-ok==1 row skipped by async inserter");
+            } else {
+                CHECK(hit, "ok==1 row resident after flush");
+                for (size_t j = 0; j < kCode; ++j)
+                    CHECK(out_c[j] == weight_byte(i, j), "poisoned source did not corrupt cached code bytes");
+                for (size_t j = 0; j < kScale; ++j)
+                    CHECK(out_s[j] == scale_byte(i, j), "poisoned source did not corrupt cached scale bytes");
+            }
+        }
+        ins.stop(true);
+        lru.close();
+    }
+
+    // 3. Multi-producer concurrent enqueue_batch with immediate source poisoning + zero drops.
+    {
+        // Use a large cache (4096 sets = 32768 ways) so all 1600 distinct rows fit with zero evictions.
+        const uint64_t big_budget = 4096ULL * (sizeof(EngramLruCache::SetMeta) + 8ULL * kEntry);
+        EngramLruCache lru;
+        CHECK(lru.init(big_budget, kEntry), "mp lru init");
+        EngramAsyncInserter ins;
+        CHECK(ins.start(&lru, kEntry, 4096u), "mp async inserter start");
+
+        constexpr int kProducers = 8;
+        constexpr size_t kPerProd = 200;
+        std::vector<std::thread> threads;
+        std::atomic<uint64_t> total_added{0};
+        for (int p = 0; p < kProducers; ++p) {
+            threads.emplace_back([&, p]() {
+                std::vector<uint8_t> lc(16 * kCode), ls(16 * kScale);
+                EgBatch b;
+                for (size_t base = 0; base < kPerProd; base += 16) {
+                    const size_t cnt = (std::min)(size_t{16}, kPerProd - base);
+                    b.clear();
+                    b.reads.resize(cnt);
+                    b.ok.assign(cnt, 1u);
+                    for (size_t i = 0; i < cnt; ++i) {
+                        const uint64_t key = static_cast<uint64_t>(p) * 10000ULL + static_cast<uint64_t>(base + i);
+                        for (size_t j = 0; j < kCode; ++j) lc[i * kCode + j] = weight_byte(key, j);
+                        for (size_t j = 0; j < kScale; ++j) ls[i * kScale + j] = scale_byte(key, j);
+                        b.reads[i].key = key;
+                        b.reads[i].dst = lc.data() + i * kCode;
+                        b.reads[i].scales = ls.data() + i * kScale;
+                    }
+                    total_added.fetch_add(ins.enqueue_batch(b, kCode, kScale, true), std::memory_order_relaxed);
+                    // Immediately poison before next iteration reuses lc/ls!
+                    std::memset(lc.data(), 0xA5, lc.size());
+                    std::memset(ls.data(), 0x5A, ls.size());
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        ins.flush();
+
+        const uint64_t total_rows = static_cast<uint64_t>(kProducers) * kPerProd;
+        CHECK(total_added.load() == total_rows, "mp all rows enqueued");
+        CHECK(ins.inserted() == total_rows && ins.dropped() == 0u, "mp zero drops and all inserted");
+
+        std::vector<uint8_t> out_c(kCode), out_s(kScale);
+        int bad = 0;
+        for (int p = 0; p < kProducers; ++p) {
+            for (size_t i = 0; i < kPerProd; ++i) {
+                const uint64_t key = static_cast<uint64_t>(p) * 10000ULL + static_cast<uint64_t>(i);
+                if (!lru.lookup_split(key, out_c.data(), kCode, out_s.data(), kScale)) {
+                    ++bad;
+                    continue;
+                }
+                for (size_t j = 0; j < kCode; ++j) {
+                    if (out_c[j] != weight_byte(key, j)) {
+                        ++bad;
+                        break;
+                    }
+                }
+                for (size_t j = 0; j < kScale; ++j) {
+                    if (out_s[j] != scale_byte(key, j)) {
+                        ++bad;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(bad == 0, "mp poisoned-source rows are 100% bit-exact in LRU");
+        ins.stop(false);
+        lru.close();
+    }
+
+    // 4. Bounded drop-on-full non-blocking stress under high contention (tiny ring cap=16, 8 producers).
+    {
+        EngramLruCache lru;
+        CHECK(lru.init(lru_budget, kEntry), "drop stress lru init");
+        EngramAsyncInserter ins;
+        CHECK(ins.start(&lru, kEntry, 16u), "drop stress start with tiny cap=16");
+
+        constexpr int kProducers = 8;
+        constexpr size_t kPerProd = 800;
+        std::vector<std::thread> threads;
+        for (int p = 0; p < kProducers; ++p) {
+            threads.emplace_back([&, p]() {
+                std::vector<uint8_t> lc(kCode), ls(kScale);
+                for (size_t i = 0; i < kPerProd; ++i) {
+                    const uint64_t key = static_cast<uint64_t>(p) * 10000ULL + static_cast<uint64_t>(i);
+                    for (size_t j = 0; j < kCode; ++j) lc[j] = weight_byte(key, j);
+                    for (size_t j = 0; j < kScale; ++j) ls[j] = scale_byte(key, j);
+                    (void) ins.enqueue(key, lc.data(), kCode, ls.data(), kScale, true);
+                    std::memset(lc.data(), 0xA5, lc.size());
+                    std::memset(ls.data(), 0x5A, ls.size());
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        ins.flush();
+
+        const uint64_t total_rows = static_cast<uint64_t>(kProducers) * kPerProd;
+        CHECK(ins.enqueued() + ins.dropped() == total_rows, "drop-on-full accounting exact (enqueued+dropped==total)");
+        CHECK(ins.inserted() == ins.enqueued(), "every non-dropped row drained into LRU");
+        CHECK(ins.pending() == 0u, "zero pending after flush");
+
+        // Verify every row present in LRU is 100% bit-exact (zero torn payloads).
+        std::vector<uint8_t> out_c(kCode), out_s(kScale);
+        uint64_t verified = 0;
+        int bad = 0;
+        for (int p = 0; p < kProducers; ++p) {
+            for (size_t i = 0; i < kPerProd; ++i) {
+                const uint64_t key = static_cast<uint64_t>(p) * 10000ULL + static_cast<uint64_t>(i);
+                if (lru.lookup_split(key, out_c.data(), kCode, out_s.data(), kScale)) {
+                    ++verified;
+                    for (size_t j = 0; j < kCode; ++j) {
+                        if (out_c[j] != weight_byte(key, j)) {
+                            ++bad;
+                            break;
+                        }
+                    }
+                    for (size_t j = 0; j < kScale; ++j) {
+                        if (out_s[j] != scale_byte(key, j)) {
+                            ++bad;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(verified > 0u && bad == 0, "drop-on-full stress leaves zero corrupted entries");
+        std::printf("ds4_engram_io_test: async drop stress enqueued=%llu dropped=%llu verified=%llu\n",
+                    static_cast<unsigned long long>(ins.enqueued()), static_cast<unsigned long long>(ins.dropped()),
+                    static_cast<unsigned long long>(verified));
+        ins.stop(false);
+        lru.close();
+    }
+
+    // 5. Rapid start/stop cycles and destructor teardown safety BEFORE lru.close().
+    {
+        EngramLruCache lru;
+        CHECK(lru.init(lru_budget, kEntry), "lifecycle lru init");
+        std::vector<uint8_t> lc(kCode, 0x33), ls(kScale, 0x44);
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            EngramAsyncInserter ins;
+            CHECK(ins.start(&lru, kEntry, 64u), "lifecycle start");
+            for (int i = 0; i < 32; ++i) {
+                (void) ins.enqueue(static_cast<uint64_t>(cycle * 100 + i), lc.data(), kCode, ls.data(), kScale, true);
+            }
+            if (cycle % 2 == 0) {
+                ins.stop(false);  // immediate discard-stop
+            } else if (cycle % 4 == 1) {
+                ins.flush();
+                ins.stop(true);
+            }
+            // else rely on ~EngramAsyncInserter() stopping & joining safely before next cycle / lru.close()
+        }
+        lru.close();
+    }
+}
+
+void test_end_to_end_reader_dedup_async_lru() {
+    bool has_odirect = false;
+    const std::string dir = find_odirect_dir(has_odirect);
+    const std::string fpath = make_temp_path(dir, "e2e_dedup_async.bin");
+
+    constexpr uint64_t kRows = 256;
+    constexpr uint64_t kWeightOff = 664ULL;
+    constexpr size_t kCode = 256;
+    constexpr size_t kScale = 8;
+    constexpr size_t kEntry = kCode + kScale;
+    constexpr uint64_t kScaleOff = kWeightOff + kRows * kCode;
+    constexpr uint64_t kFileTotal = kScaleOff + kRows * kScale + 113ULL;
+
+    std::vector<uint8_t> raw(static_cast<size_t>(kFileTotal), 0x77);
+    for (uint64_t r = 0; r < kRows; ++r) {
+        for (size_t j = 0; j < kCode; ++j) raw[static_cast<size_t>(kWeightOff + r * kCode + j)] = weight_byte(r, j);
+        for (size_t j = 0; j < kScale; ++j) raw[static_cast<size_t>(kScaleOff + r * kScale + j)] = scale_byte(r, j);
+    }
+    {
+        std::ofstream f(fpath, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+
+    // Run identical eg_issue + EgReader + eg_finish + poison + flush flow under both pread and io_uring (when avail).
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool want_uring = (mode == 1);
+        EgReader rd;
+        std::string perr;
+        if (want_uring) {
+#if defined(__linux__)
+            CHECK(rd.pin_scale_range(fpath, 0, kScaleOff, kRows * kScale, kScale, true, perr),
+                  "e2e uring pin_scale_range");
+            const size_t act = rd.enable_linux_odirect({fpath}, {1}, {kWeightOff}, {kCode});
+            int uerr = 0;
+            if (act == 0 || !rd.enable_linux_uring(&uerr)) {
+                std::printf("ds4_engram_io_test: e2e mode=io_uring skipped (unavailable, errno=%d)\n", uerr);
+                continue;
+            }
+#else
+            continue;
+#endif
+        }
+        rd.start({fpath}, 4);
+
+        EngramLruCache lru;
+        const uint64_t budget = 256ULL * (sizeof(EngramLruCache::SetMeta) + 8ULL * kEntry);
+        CHECK(lru.init(budget, kEntry), "e2e lru init");
+        EngramAsyncInserter ins;
+        CHECK(ins.start(&lru, kEntry, 1024u), "e2e async inserter start");
+
+        // N=8 window with 16 cols = 128 logical lookups containing intentional duplicates.
+        constexpr size_t kLookups = 128;
+        std::vector<uint64_t> row_ids(kLookups);
+        for (size_t i = 0; i < kLookups; ++i) row_ids[i] = (i * 13ULL) % 48ULL;
+
+        std::vector<uint8_t> dst_c(kLookups * kCode, 0), dst_s(kLookups * kScale, 0);
+        EgBatch b;
+        b.clear();
+        b.dedup.reset(kLookups);
+        std::unordered_map<uint64_t, int> ref_first;
+        std::vector<std::pair<int, size_t>> ref_dups;
+
+        for (size_t i = 0; i < kLookups; ++i) {
+            const uint64_t r = row_ids[i];
+            const uint64_t key = r * 8ULL;
+            uint8_t* cd = dst_c.data() + i * kCode;
+            uint8_t* sd = dst_s.data() + i * kScale;
+            const int prev = b.dedup.find_or_insert(key, static_cast<int>(b.reads.size()));
+            const auto it = ref_first.find(key);
+            if (it != ref_first.end()) {
+                CHECK(prev == it->second, "e2e dedup matches std::unordered_map canonical index");
+                ref_dups.push_back({it->second, i});
+            } else {
+                CHECK(prev == -1, "e2e dedup first occurrence returns -1");
+                ref_first.emplace(key, static_cast<int>(b.reads.size()));
+            }
+            if (prev >= 0) {
+                b.dups.push_back({prev, {cd, sd}});
+                continue;
+            }
+            EgRead q;
+            q.file = 0;
+            q.off = kWeightOff + r * kCode;
+            q.n = kCode;
+            q.file2 = 0;
+            q.off2 = kScaleOff + r * kScale;
+            q.n2 = kScale;
+            q.dst = cd;
+            q.scales = sd;
+            q.key = key;
+            b.reads.push_back(q);
+        }
+        CHECK(b.dups.size() == ref_dups.size(), "e2e dup count matches reference");
+
+        rd.submit(b);
+        rd.wait(b);
+        if (want_uring) CHECK(b.uring, "e2e io_uring mode actually used io_uring");
+        else CHECK(!b.uring, "e2e pread mode used pread worker pool");
+
+        for (const auto& d : b.dups) {
+            const EgRead& canon = b.reads[static_cast<size_t>(d.first)];
+            CHECK(b.ok[static_cast<size_t>(d.first)] == 1u, "e2e canonical read ok");
+            std::memcpy(d.second.first, canon.dst, kCode);
+            std::memcpy(d.second.second, canon.scales, kScale);
+        }
+        const size_t queued = ins.enqueue_batch(b, kCode, kScale, /*notify_now=*/false);
+        CHECK(queued == b.reads.size(), "e2e queued all canonical reads");
+        b.post.store(2, std::memory_order_release);
+        ins.notify();
+
+        // Check pass-1 bytes BEFORE poisoning staging buffer, then poison staging buffer immediately.
+        for (size_t i = 0; i < kLookups; ++i) {
+            const uint64_t r = row_ids[i];
+            for (size_t j = 0; j < kCode; ++j) CHECK(dst_c[i * kCode + j] == weight_byte(r, j), "e2e pass1 code");
+            for (size_t j = 0; j < kScale; ++j) CHECK(dst_s[i * kScale + j] == scale_byte(r, j), "e2e pass1 scale");
+        }
+        std::memset(dst_c.data(), 0xA5, dst_c.size());
+        std::memset(dst_s.data(), 0x5A, dst_s.size());
+
+        // Drain async inserter and verify pass-2 hits 100% in LRU with exact bytes.
+        ins.flush();
+        for (size_t i = 0; i < kLookups; ++i) {
+            const uint64_t r = row_ids[i];
+            std::vector<uint8_t> wc(kCode), ws(kScale);
+            CHECK(lru.lookup_split(r * 8ULL, wc.data(), kCode, ws.data(), kScale), "e2e pass2 LRU hit");
+            for (size_t j = 0; j < kCode; ++j) CHECK(wc[j] == weight_byte(r, j), "e2e pass2 code exact");
+            for (size_t j = 0; j < kScale; ++j) CHECK(ws[j] == scale_byte(r, j), "e2e pass2 scale exact");
+        }
+
+        ins.stop(false);
+        rd.stop();
+        lru.close();
+        std::printf("ds4_engram_io_test: e2e mode=%s canonical=%zu dups=%zu PASS\n",
+                    want_uring ? "io_uring" : "pread", b.reads.size(), b.dups.size());
+    }
+
+    std::remove(fpath.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -835,6 +1332,9 @@ int main() {
     test_exact_8way_lru_and_64stripe_stress();
     test_odirect_parity_pinned_scales_and_fallback();
     test_linux_uring_odirect_overlapping_and_fallbacks();
+    test_eg_dedup_table();
+    test_engram_async_inserter();
+    test_end_to_end_reader_dedup_async_lru();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_engram_io_test: %d failure(s)\n", g_fail);
         return 1;
