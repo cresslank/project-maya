@@ -1,15 +1,21 @@
-// src/ds4/ds4_engram_io.hpp - DeepSeek's Engram (n-gram memory) rows read off the decode's critical path.
-//
-// A token's Engram rows depend only on the token ids, so they are asked for as soon as the window's tokens are known
-// and collected only right before the layer that adds them (layer 1's hide behind the embedding and layer 0, layer
-// 14's behind layers 0-13).  The reads run on the reader's own threads, each with its own handles to the model's files
-// (on Windows the ReadFile calls on one synchronous handle run one at a time), FIFO: the first Engram layer's rows
-// first.  A bounded row cache (clock eviction) keeps rows already fetched: a row that recurs (the same n-gram again,
-// in the prompt or later) is a copy, not a read.  The rows are the file's bytes either way, so the output is the same.
+// src/ds4/ds4_engram_io.hpp - DeepSeek's Engram (n-gram memory) host I/O:
+//   - Bounded 64-stripe 8-way set-associative exact LRU cache (DS4_ENGRAM_LRU_MB, 64-bit safe up to 48+ GiB,
+//     default 0 = zero bytes allocated)
+//   - Opt-in Linux O_DIRECT unbuffered reader (DS4_ENGRAM_ODIRECT=1, guarded behind #if defined(__linux__),
+//     4096-byte aligned bounce buffers, automatic buffered/mmap fallback on refusal)
+//   - Opt-in anonymous-RAM pinned F8_E8M0 scale buffer (DS4_ENGRAM_PIN_SCALES=1, sequential O_DIRECT chunked load
+//     with zero page-cache pollution and zero NVMe IOPS on scale reads)
+//   - Bounded Engram worker thread parser (DS4_EG_THREADS, clamped [1, 64])
+//   - Async Engram reader thread pool (EgReader) and legacy clock cache (EgRowCache)
 #pragma once
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/resource.h>
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "ds4_engram_pin.hpp"
@@ -17,16 +23,16 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
+#include <cctype>
 #include <cerrno>
-#include <cstdio>
-#include <limits>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,14 +48,1070 @@ inline int64_t now_ns() {
         .count();
 }
 
+static constexpr uint64_t kEngramDirectAlign = 4096ULL;
+
+#if defined(__linux__)
+namespace detail {
+
+struct AlignedBounce {
+    void* ptr = nullptr;
+    size_t cap = 0;
+    AlignedBounce() = default;
+    AlignedBounce(const AlignedBounce&) = delete;
+    AlignedBounce& operator=(const AlignedBounce&) = delete;
+    ~AlignedBounce() {
+        if (ptr != nullptr) std::free(ptr);
+    }
+    uint8_t* ensure(size_t bytes) {
+        if (bytes > cap) {
+            const size_t aligned = (bytes + static_cast<size_t>(kEngramDirectAlign) - 1u) &
+                                   ~(static_cast<size_t>(kEngramDirectAlign) - 1u);
+            if (aligned < bytes) return nullptr;
+            void* nb = nullptr;
+            if (::posix_memalign(&nb, static_cast<size_t>(kEngramDirectAlign), aligned) != 0 || nb == nullptr) {
+                return nullptr;
+            }
+            if (ptr != nullptr) std::free(ptr);
+            ptr = nb;
+            cap = aligned;
+        }
+        return static_cast<uint8_t*>(ptr);
+    }
+};
+
+inline bool pread_direct_raw(int fd, uint64_t off, size_t n, uint8_t* out, int* err_out = nullptr) {
+    static_assert(sizeof(off_t) >= 8, "Linux O_DIRECT Engram reader requires 64-bit off_t");
+    if (fd < 0 || n == 0 || out == nullptr) {
+        if (err_out != nullptr) *err_out = EINVAL;
+        return false;
+    }
+    const uint64_t n64 = static_cast<uint64_t>(n);
+    if (off > UINT64_MAX - n64 || off + n64 > UINT64_MAX - (kEngramDirectAlign - 1ULL)) {
+        if (err_out != nullptr) *err_out = EOVERFLOW;
+        return false;
+    }
+    const uint64_t lo = off & ~(kEngramDirectAlign - 1ULL);
+    const uint64_t delta = off - lo;
+    const uint64_t hi = (off + n64 + kEngramDirectAlign - 1ULL) & ~(kEngramDirectAlign - 1ULL);
+    const uint64_t span64 = hi - lo;
+    const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (lo > max_off || span64 > max_off - lo || span64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        if (err_out != nullptr) *err_out = EOVERFLOW;
+        return false;
+    }
+    const size_t span = static_cast<size_t>(span64);
+    thread_local AlignedBounce bounce;
+    uint8_t* buf = bounce.ensure(span);
+    if (buf == nullptr) {
+        if (err_out != nullptr) *err_out = ENOMEM;
+        return false;
+    }
+
+    size_t got_total = 0;
+    while (got_total < span) {
+        const ssize_t r =
+            ::pread(fd, buf + got_total, span - got_total, static_cast<off_t>(lo + static_cast<uint64_t>(got_total)));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            if (err_out != nullptr) *err_out = errno;
+            return false;
+        }
+        if (r == 0) break;  // EOF on short final block
+        got_total += static_cast<size_t>(r);
+        if ((static_cast<size_t>(r) & static_cast<size_t>(kEngramDirectAlign - 1ULL)) != 0u) break;
+    }
+    if (got_total < static_cast<size_t>(delta) + n) {
+        if (err_out != nullptr) *err_out = EIO;
+        return false;
+    }
+    std::memcpy(out, buf + static_cast<size_t>(delta), n);
+    return true;
+}
+
+inline bool pread_direct_bytes(int fd, uint64_t off, size_t n, uint8_t* out, std::atomic<bool>& active_flag,
+                               std::atomic<bool>& logged_flag, std::atomic<bool>* refused_flag, const char* label) {
+    int err = 0;
+    if (pread_direct_raw(fd, off, n, out, &err)) return true;
+    active_flag.store(false, std::memory_order_release);
+    if (refused_flag != nullptr) refused_flag->store(true, std::memory_order_release);
+    if (!logged_flag.exchange(true, std::memory_order_acq_rel)) {
+        std::fprintf(stderr,
+                     "ds4: an unbuffered (O_DIRECT) read of %s was refused (errno %d: %s) - "
+                     "falling back to buffered/mmap reads\n",
+                     label != nullptr ? label : "Engram file", err, std::strerror(err));
+    }
+    return false;
+}
+
+inline int open_odirect_probed(const std::string& path, uint64_t probe_off, size_t probe_len, int* err_out = nullptr) {
+    if (path.empty()) {
+        if (err_out != nullptr) *err_out = EINVAL;
+        return -1;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0) {
+        if (err_out != nullptr) *err_out = errno;
+        return -1;
+    }
+    const size_t n = (std::max)(static_cast<size_t>(1u), (std::min)(probe_len, static_cast<size_t>(4096u)));
+    std::vector<uint8_t> probe(n);
+    int perr = 0;
+    if (!pread_direct_raw(fd, probe_off, n, probe.data(), &perr)) {
+        ::close(fd);
+        if (err_out != nullptr) *err_out = perr;
+        return -1;
+    }
+    return fd;
+}
+
+}  // namespace detail
+#endif
+
+/// Anonymous-RAM buffer holding one complete Engram scale tensor (e.g., F8_E8M0: ~3.072 GB per Engram layer).
+/// Loaded sequentially via chunked O_DIRECT (falling back to chunked pread + POSIX_FADV_DONTNEED) so OS page cache
+/// is never polluted, verified for exact total byte count, and best-effort mlocked when RLIMIT_MEMLOCK allows.
+class PinnedScaleBuffer {
+public:
+    static constexpr uint64_t kLoadChunk = 16ULL << 20;  // 16 MiB sequential transfer chunks
+
+    PinnedScaleBuffer() = default;
+    PinnedScaleBuffer(const PinnedScaleBuffer&) = delete;
+    PinnedScaleBuffer& operator=(const PinnedScaleBuffer&) = delete;
+    PinnedScaleBuffer(PinnedScaleBuffer&& other) noexcept { move_from(other); }
+    PinnedScaleBuffer& operator=(PinnedScaleBuffer&& other) noexcept {
+        if (this != &other) {
+            close();
+            move_from(other);
+        }
+        return *this;
+    }
+    ~PinnedScaleBuffer() { close(); }
+
+    bool load(const std::string& path, int file, uint64_t off, uint64_t bytes, size_t row_bytes, bool prefer_odirect,
+              std::string& err) {
+        close();
+        if (path.empty() || bytes == 0 || row_bytes == 0) {
+            err = "Engram pin scales: invalid path, byte length, or row width";
+            return false;
+        }
+        if ((bytes % static_cast<uint64_t>(row_bytes)) != 0ULL || off > UINT64_MAX - bytes) {
+            err = "Engram pin scales: scale tensor size is not a whole multiple of row width";
+            return false;
+        }
+        const os::fd_t ro_fd = os::open_ro(path);
+        if (ro_fd == os::kBadFd) {
+            err = "Engram pin scales: cannot open " + path;
+            return false;
+        }
+        const uint64_t fsz = os::file_size(ro_fd);
+        if (off > fsz || bytes > fsz - off) {
+            os::close_fd(ro_fd);
+            err = "Engram pin scales: tensor range exceeds file size for " + path;
+            return false;
+        }
+        if (bytes > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) - kEngramDirectAlign) {
+            os::close_fd(ro_fd);
+            err = "Engram pin scales: tensor size exceeds address space";
+            return false;
+        }
+        const size_t alloc_bytes =
+            static_cast<size_t>((bytes + kEngramDirectAlign - 1ULL) & ~(kEngramDirectAlign - 1ULL));
+        void* mem = os::anon_alloc(alloc_bytes, -1, 1, alloc_bytes >= (2ULL << 20));
+        if (mem == nullptr) {
+            os::close_fd(ro_fd);
+            err = "Engram pin scales: anonymous RAM allocation failed (" + std::to_string(alloc_bytes) + " bytes)";
+            return false;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(mem);
+
+        bool ok = false;
+        bool used_direct = false;
+        uint64_t total_copied = 0;
+
+#if defined(__linux__)
+        if (prefer_odirect) {
+            const int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+            if (dfd >= 0) {
+                detail::AlignedBounce bounce;
+                const size_t max_span =
+                    static_cast<size_t>(kLoadChunk + 2ULL * kEngramDirectAlign);
+                uint8_t* bbuf = bounce.ensure(max_span);
+                if (bbuf != nullptr) {
+                    bool direct_ok = true;
+                    uint64_t pos = 0;
+                    while (pos < bytes) {
+                        const uint64_t cur_off = off + pos;
+                        const uint64_t want = (std::min)(kLoadChunk, bytes - pos);
+                        const uint64_t a0 = cur_off & ~(kEngramDirectAlign - 1ULL);
+                        const uint64_t delta = cur_off - a0;
+                        const uint64_t a1 =
+                            (cur_off + want + kEngramDirectAlign - 1ULL) & ~(kEngramDirectAlign - 1ULL);
+                        const size_t span = static_cast<size_t>(a1 - a0);
+                        size_t got_total = 0;
+                        while (got_total < span) {
+                            const ssize_t r = ::pread(dfd, bbuf + got_total, span - got_total,
+                                                      static_cast<off_t>(a0 + static_cast<uint64_t>(got_total)));
+                            if (r < 0 && errno == EINTR) continue;
+                            if (r < 0) {
+                                direct_ok = false;
+                                break;
+                            }
+                            if (r == 0) break;
+                            got_total += static_cast<size_t>(r);
+                            if ((static_cast<size_t>(r) & static_cast<size_t>(kEngramDirectAlign - 1ULL)) != 0u) break;
+                        }
+                        if (!direct_ok || got_total < static_cast<size_t>(delta + want)) {
+                            direct_ok = false;
+                            break;
+                        }
+                        std::memcpy(dst + static_cast<size_t>(pos), bbuf + static_cast<size_t>(delta),
+                                    static_cast<size_t>(want));
+                        pos += want;
+                    }
+                    if (direct_ok && pos == bytes) {
+                        ok = true;
+                        used_direct = true;
+                        total_copied = pos;
+                    }
+                }
+                ::close(dfd);
+            }
+        }
+#else
+        (void) prefer_odirect;
+#endif
+
+        if (!ok) {
+            total_copied = 0;
+            uint64_t pos = 0;
+            while (pos < bytes) {
+                const uint64_t want = (std::min)(kLoadChunk, bytes - pos);
+                if (!os::pread_full(ro_fd, dst + static_cast<size_t>(pos), want, off + pos)) {
+                    os::close_fd(ro_fd);
+                    os::anon_free(mem, alloc_bytes);
+                    err = "Engram pin scales: sequential read failed for " + path;
+                    return false;
+                }
+#if defined(__linux__)
+                (void) os::release_copied_cache(ro_fd, nullptr, off + pos, want);
+#endif
+                pos += want;
+            }
+            total_copied = pos;
+            ok = (total_copied == bytes);
+        }
+
+        os::close_fd(ro_fd);
+
+        if (!ok || total_copied != bytes) {
+            os::anon_free(mem, alloc_bytes);
+            err = "Engram pin scales: byte count mismatch while reading " + path;
+            return false;
+        }
+
+        bool locked = false;
+#if defined(__linux__)
+        struct rlimit rl {};
+        if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 &&
+            (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= static_cast<rlim_t>(alloc_bytes))) {
+            if (::mlock(mem, alloc_bytes) == 0) locked = true;
+        }
+#endif
+
+        data_ = dst;
+        alloc_bytes_ = alloc_bytes;
+        bytes_ = bytes;
+        file_off_ = off;
+        row_bytes_ = row_bytes;
+        total_rows_ = bytes / static_cast<uint64_t>(row_bytes);
+        file_ = file;
+        mlocked_ = locked;
+        loaded_direct_ = used_direct;
+        return true;
+    }
+
+    void close() {
+        if (data_ != nullptr) {
+#if defined(__linux__)
+            if (mlocked_) (void) ::munlock(data_, alloc_bytes_);
+#endif
+            os::anon_free(data_, alloc_bytes_);
+        }
+        data_ = nullptr;
+        alloc_bytes_ = 0;
+        bytes_ = 0;
+        file_off_ = 0;
+        row_bytes_ = 0;
+        total_rows_ = 0;
+        file_ = -1;
+        mlocked_ = false;
+        loaded_direct_ = false;
+    }
+
+    bool valid() const { return data_ != nullptr && bytes_ > 0; }
+    const uint8_t* data() const { return data_; }
+    uint64_t bytes() const { return bytes_; }
+    size_t alloc_bytes() const { return alloc_bytes_; }
+    int file() const { return file_; }
+    uint64_t file_off() const { return file_off_; }
+    size_t row_bytes() const { return row_bytes_; }
+    uint64_t total_rows() const { return total_rows_; }
+    bool mlocked() const { return mlocked_; }
+    bool loaded_direct() const { return loaded_direct_; }
+
+    bool covers(int file, uint64_t off, uint64_t n) const {
+        return data_ != nullptr && file == file_ && off >= file_off_ && n <= bytes_ && off - file_off_ <= bytes_ - n;
+    }
+
+    bool copy_range(int file, uint64_t off, uint64_t n, uint8_t* dst) const {
+        if (!covers(file, off, n) || dst == nullptr) return false;
+        std::memcpy(dst, data_ + static_cast<size_t>(off - file_off_), static_cast<size_t>(n));
+        return true;
+    }
+
+    bool copy_row(uint64_t row, uint8_t* dst) const {
+        if (data_ == nullptr || dst == nullptr || row >= total_rows_) return false;
+        const uint64_t byte_off = row * static_cast<uint64_t>(row_bytes_);
+        std::memcpy(dst, data_ + static_cast<size_t>(byte_off), row_bytes_);
+        return true;
+    }
+
+private:
+    void move_from(PinnedScaleBuffer& o) noexcept {
+        data_ = o.data_;
+        alloc_bytes_ = o.alloc_bytes_;
+        bytes_ = o.bytes_;
+        file_off_ = o.file_off_;
+        row_bytes_ = o.row_bytes_;
+        total_rows_ = o.total_rows_;
+        file_ = o.file_;
+        mlocked_ = o.mlocked_;
+        loaded_direct_ = o.loaded_direct_;
+        o.data_ = nullptr;
+        o.alloc_bytes_ = 0;
+        o.bytes_ = 0;
+        o.file_off_ = 0;
+        o.row_bytes_ = 0;
+        o.total_rows_ = 0;
+        o.file_ = -1;
+        o.mlocked_ = false;
+        o.loaded_direct_ = false;
+    }
+
+    uint8_t* data_ = nullptr;
+    size_t alloc_bytes_ = 0;
+    uint64_t bytes_ = 0;
+    uint64_t file_off_ = 0;
+    size_t row_bytes_ = 0;
+    uint64_t total_rows_ = 0;
+    int file_ = -1;
+    bool mlocked_ = false;
+    bool loaded_direct_ = false;
+};
+
+struct EngramLruSizing {
+    uint64_t budget_bytes = 0;
+    uint64_t entry_bytes = 0;
+    uint64_t bytes_per_set = 0;
+    uint64_t n_sets = 0;
+    uint64_t capacity_rows = 0;
+    uint64_t meta_bytes = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t total_bytes = 0;
+    bool overflow = false;
+};
+
+/// Strictly bounded 64-stripe, 8-way set-associative exact LRU cache for Engram rows.
+/// Uses pure 64-bit arithmetic and anonymous OS mappings (os::anon_alloc) so 48+ GiB caches allocate
+/// cleanly with zero 32-bit overflow, zero heap-node overhead, zero startup zero-fill stall, and zero
+/// bytes allocated when budget_bytes == 0.
+class EngramLruCache {
+public:
+    static constexpr size_t kWays = 8;
+    static constexpr size_t kStripes = 64;
+    static constexpr uint64_t kMaxLruMb = 262144ULL;  // 256 GiB ceiling (supports 49152 MiB / 48 GiB and beyond)
+
+    struct SetMeta {
+        uint64_t key[kWays];
+        uint8_t order[kWays];  // order[0] = MRU way, order[kWays - 1] = LRU (or empty) way
+        uint8_t valid;         // bitmask of valid ways (bit w = way w occupied)
+        uint8_t pad[7];
+    };
+    static_assert(sizeof(SetMeta) == 80, "EngramLruCache::SetMeta size");
+
+    struct Stats {
+        uint64_t lookups = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t evictions = 0;
+        uint64_t entries = 0;
+    };
+
+    EngramLruCache() = default;
+    EngramLruCache(const EngramLruCache&) = delete;
+    EngramLruCache& operator=(const EngramLruCache&) = delete;
+    ~EngramLruCache() { close(); }
+
+    static EngramLruSizing compute_sizing(uint64_t budget_bytes, uint64_t entry_bytes, uint64_t max_rows = 0) {
+        EngramLruSizing out{};
+        out.budget_bytes = budget_bytes;
+        out.entry_bytes = entry_bytes;
+        if (budget_bytes == 0 || entry_bytes == 0) return out;
+
+        constexpr uint64_t ways64 = static_cast<uint64_t>(kWays);
+        constexpr uint64_t meta_sz = static_cast<uint64_t>(sizeof(SetMeta));
+        if (entry_bytes > (UINT64_MAX - meta_sz) / ways64) {
+            out.overflow = true;
+            return out;
+        }
+        const uint64_t payload_per_set = ways64 * entry_bytes;
+        const uint64_t bytes_per_set = meta_sz + payload_per_set;
+        out.bytes_per_set = bytes_per_set;
+
+        uint64_t sets = budget_bytes / bytes_per_set;
+        if (max_rows > 0) {
+            const uint64_t max_sets =
+                max_rows <= UINT64_MAX - (ways64 - 1ULL) ? (max_rows + ways64 - 1ULL) / ways64 : (max_rows / ways64) + 1ULL;
+            sets = (std::min)(sets, max_sets);
+        }
+        if (sets == 0) return out;
+
+        const uint64_t size_max64 = static_cast<uint64_t>((std::numeric_limits<size_t>::max)());
+        if (sets > size_max64 / meta_sz || sets > size_max64 / payload_per_set || sets > UINT64_MAX / ways64) {
+            out.overflow = true;
+            return out;
+        }
+        out.n_sets = sets;
+        out.capacity_rows = sets * ways64;
+        out.meta_bytes = sets * meta_sz;
+        out.payload_bytes = sets * payload_per_set;
+        out.total_bytes = out.meta_bytes + out.payload_bytes;
+        return out;
+    }
+
+    static inline uint64_t slot_byte_offset(uint64_t set_idx, size_t way, uint64_t entry_bytes) {
+        return (set_idx * static_cast<uint64_t>(kWays) + static_cast<uint64_t>(way)) * entry_bytes;
+    }
+
+    static inline uint64_t mix64(uint64_t x) {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ULL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    bool init(uint64_t budget_bytes, size_t entry_bytes, uint64_t max_rows = 0) {
+        close();
+        if (budget_bytes == 0 || entry_bytes == 0) return true;  // disabled: zero bytes allocated
+        const EngramLruSizing s = compute_sizing(budget_bytes, static_cast<uint64_t>(entry_bytes), max_rows);
+        if (s.overflow) return false;
+        if (s.n_sets == 0) return true;
+
+        void* meta_mem = os::anon_alloc(static_cast<size_t>(s.meta_bytes), -1, 1, s.meta_bytes >= (2ULL << 20));
+        if (meta_mem == nullptr) return false;
+        void* pay_mem = os::anon_alloc(static_cast<size_t>(s.payload_bytes), -1, 1, s.payload_bytes >= (2ULL << 20));
+        if (pay_mem == nullptr) {
+            os::anon_free(meta_mem, static_cast<size_t>(s.meta_bytes));
+            return false;
+        }
+
+        sets_ = static_cast<SetMeta*>(meta_mem);
+        payload_ = static_cast<uint8_t*>(pay_mem);
+        meta_bytes_ = static_cast<size_t>(s.meta_bytes);
+        payload_bytes_ = static_cast<size_t>(s.payload_bytes);
+        n_sets_ = s.n_sets;
+        entry_bytes_ = entry_bytes;
+        budget_bytes_ = s.total_bytes;
+
+        for (size_t i = 0; i < kStripes; ++i) {
+            std::lock_guard<std::mutex> lk(stripes_[i].mu);
+            stripes_[i].lookups = 0;
+            stripes_[i].hits = 0;
+            stripes_[i].evictions = 0;
+            stripes_[i].entries = 0;
+        }
+        return true;
+    }
+
+    void close() {
+        if (payload_ != nullptr) {
+            os::anon_free(payload_, payload_bytes_);
+            payload_ = nullptr;
+        }
+        if (sets_ != nullptr) {
+            os::anon_free(sets_, meta_bytes_);
+            sets_ = nullptr;
+        }
+        meta_bytes_ = 0;
+        payload_bytes_ = 0;
+        n_sets_ = 0;
+        entry_bytes_ = 0;
+        budget_bytes_ = 0;
+    }
+
+    bool enabled() const { return n_sets_ > 0 && sets_ != nullptr && payload_ != nullptr; }
+    uint64_t n_sets() const { return n_sets_; }
+    uint64_t capacity() const { return n_sets_ * static_cast<uint64_t>(kWays); }
+    uint64_t budget_bytes() const { return budget_bytes_; }
+    size_t entry_bytes() const { return entry_bytes_; }
+
+    uint64_t size() const {
+        if (!enabled()) return 0;
+        uint64_t total = 0;
+        for (size_t i = 0; i < kStripes; ++i) {
+            std::lock_guard<std::mutex> lk(stripes_[i].mu);
+            total += stripes_[i].entries;
+        }
+        return total;
+    }
+
+    bool lookup(uint64_t key, uint8_t* dst) {
+        return lookup_split(key, dst, entry_bytes_, nullptr, 0u);
+    }
+
+    bool lookup_split(uint64_t key, uint8_t* codes_dst, size_t code_bytes, uint8_t* scales_dst, size_t scale_bytes) {
+        if (!enabled() || code_bytes > entry_bytes_ || scale_bytes > entry_bytes_ - code_bytes) return false;
+        const uint64_t set_idx = mix64(key) % n_sets_;
+        Stripe& st = stripes_[static_cast<size_t>(set_idx & (static_cast<uint64_t>(kStripes) - 1ULL))];
+        std::lock_guard<std::mutex> lk(st.mu);
+        ++st.lookups;
+        SetMeta& m = sets_[static_cast<size_t>(set_idx)];
+        if (m.valid == 0u) return false;
+        for (size_t w = 0; w < kWays; ++w) {
+            if (((m.valid & static_cast<uint8_t>(1u << w)) != 0u) && m.key[w] == key) {
+                ++st.hits;
+                touch_lru(m, static_cast<uint8_t>(w));
+                const uint8_t* src = slot_ptr(set_idx, w);
+                if (codes_dst != nullptr && code_bytes > 0) std::memcpy(codes_dst, src, code_bytes);
+                if (scales_dst != nullptr && scale_bytes > 0) std::memcpy(scales_dst, src + code_bytes, scale_bytes);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(uint64_t key, const uint8_t* src) {
+        insert_split(key, src, entry_bytes_, nullptr, 0u);
+    }
+
+    void insert_split(uint64_t key, const uint8_t* codes_src, size_t code_bytes, const uint8_t* scales_src,
+                      size_t scale_bytes) {
+        if (!enabled() || code_bytes > entry_bytes_ || scale_bytes > entry_bytes_ - code_bytes) return;
+        const uint64_t set_idx = mix64(key) % n_sets_;
+        Stripe& st = stripes_[static_cast<size_t>(set_idx & (static_cast<uint64_t>(kStripes) - 1ULL))];
+        std::lock_guard<std::mutex> lk(st.mu);
+        SetMeta& m = sets_[static_cast<size_t>(set_idx)];
+        if (m.valid == 0u) {
+            for (size_t w = 0; w < kWays; ++w) m.order[w] = static_cast<uint8_t>(w);
+        } else {
+            for (size_t w = 0; w < kWays; ++w) {
+                if (((m.valid & static_cast<uint8_t>(1u << w)) != 0u) && m.key[w] == key) {
+                    touch_lru(m, static_cast<uint8_t>(w));
+                    return;
+                }
+            }
+        }
+        const uint8_t victim = m.order[kWays - 1];
+        const uint8_t vbit = static_cast<uint8_t>(1u << victim);
+        if ((m.valid & vbit) != 0u) {
+            ++st.evictions;
+        } else {
+            m.valid = static_cast<uint8_t>(m.valid | vbit);
+            ++st.entries;
+        }
+        for (size_t i = kWays - 1; i > 0; --i) m.order[i] = m.order[i - 1];
+        m.order[0] = victim;
+        m.key[victim] = key;
+
+        uint8_t* slot = slot_ptr(set_idx, victim);
+        if (codes_src != nullptr && code_bytes > 0) std::memcpy(slot, codes_src, code_bytes);
+        if (scales_src != nullptr && scale_bytes > 0) std::memcpy(slot + code_bytes, scales_src, scale_bytes);
+    }
+
+    Stats stats() const {
+        Stats out{};
+        for (size_t i = 0; i < kStripes; ++i) {
+            std::lock_guard<std::mutex> lk(stripes_[i].mu);
+            out.lookups += stripes_[i].lookups;
+            out.hits += stripes_[i].hits;
+            out.evictions += stripes_[i].evictions;
+            out.entries += stripes_[i].entries;
+        }
+        out.misses = out.lookups >= out.hits ? (out.lookups - out.hits) : 0ULL;
+        return out;
+    }
+
+private:
+    struct alignas(64) Stripe {
+        mutable std::mutex mu;
+        uint64_t lookups = 0;
+        uint64_t hits = 0;
+        uint64_t evictions = 0;
+        uint64_t entries = 0;
+    };
+
+    static inline void touch_lru(SetMeta& m, uint8_t way) {
+        size_t pos = 0;
+        while (pos < kWays && m.order[pos] != way) ++pos;
+        if (pos == 0 || pos >= kWays) return;
+        for (size_t i = pos; i > 0; --i) m.order[i] = m.order[i - 1];
+        m.order[0] = way;
+    }
+
+    uint8_t* slot_ptr(uint64_t set_idx, size_t way) {
+        return payload_ + static_cast<size_t>(slot_byte_offset(set_idx, way, static_cast<uint64_t>(entry_bytes_)));
+    }
+
+    SetMeta* sets_ = nullptr;
+    uint8_t* payload_ = nullptr;
+    size_t meta_bytes_ = 0;
+    size_t payload_bytes_ = 0;
+    uint64_t n_sets_ = 0;
+    size_t entry_bytes_ = 0;
+    uint64_t budget_bytes_ = 0;
+    Stripe stripes_[kStripes];
+};
+
+/// Single-table Engram I/O facade ported from hy4::EngramIo for maya-ds4:
+/// combines 64-stripe 8-way exact LRU, Linux O_DIRECT unbuffered reads with automatic fallback,
+/// optional anonymous-RAM pinned F8_E8M0 scale buffer, and DS4 Engram env knob parsers.
+class EngramIo {
+public:
+    static constexpr size_t kWays = EngramLruCache::kWays;
+    static constexpr size_t kStripes = EngramLruCache::kStripes;
+    static constexpr uint64_t kDirectAlign = kEngramDirectAlign;
+    static constexpr uint64_t kMaxLruMb = EngramLruCache::kMaxLruMb;
+    static constexpr int kMinEgThreads = 1;
+    static constexpr int kMaxEgThreads = 64;
+
+    struct Config {
+        const uint8_t* mmap_table = nullptr;
+        uint64_t table_bytes = 0;
+        uint64_t total_rows = 0;
+        size_t row_bytes = 0;
+        std::string table_path;
+        uint64_t table_base_off = 0;
+
+        const uint8_t* mmap_scale = nullptr;
+        uint64_t scale_bytes = 0;
+        size_t scale_row_bytes = 0;
+        std::string scale_path;
+        uint64_t scale_base_off = 0;
+
+        bool request_direct = false;
+        bool request_direct_scales = true;
+        bool pin_scales = false;
+        uint64_t lru_budget_bytes = 0;
+    };
+
+    struct Stats {
+        uint64_t lookups = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t direct_reads = 0;
+        uint64_t mmap_reads = 0;
+        uint64_t pread_reads = 0;
+        uint64_t pinned_scale_hits = 0;
+        uint64_t evictions = 0;
+        uint64_t entries = 0;
+    };
+
+    EngramIo() = default;
+    EngramIo(const EngramIo&) = delete;
+    EngramIo& operator=(const EngramIo&) = delete;
+    ~EngramIo() { close(); }
+
+    static uint64_t parse_lru_mb(const char* env, uint64_t default_mb = 0ULL) {
+        if (env == nullptr || *env == '\0') return (std::min)(default_mb, kMaxLruMb);
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end == env) return (std::min)(default_mb, kMaxLruMb);
+        while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (*end != '\0') return (std::min)(default_mb, kMaxLruMb);
+        if (v <= 0) return 0ULL;
+        if (errno == ERANGE) return kMaxLruMb;
+        return (std::min)(static_cast<uint64_t>(v), kMaxLruMb);
+    }
+
+    static bool parse_bool_env(const char* env, bool default_val = false) {
+        if (env == nullptr || *env == '\0') return default_val;
+        if (env[0] == '0' && env[1] == '\0') return false;
+        if (env[0] == '1' && env[1] == '\0') return true;
+        std::string s(env);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+        if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
+        return std::atoi(env) != 0;
+    }
+
+    static int parse_eg_threads(const char* env, int default_threads) {
+        const int def = (std::max)(kMinEgThreads, (std::min)(kMaxEgThreads, default_threads));
+        if (env == nullptr || *env == '\0') return def;
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end == env) return def;
+        while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (*end != '\0') return def;
+        if (errno == ERANGE) return v < 0 ? kMinEgThreads : kMaxEgThreads;
+        if (v < static_cast<long long>(kMinEgThreads)) return kMinEgThreads;
+        if (v > static_cast<long long>(kMaxEgThreads)) return kMaxEgThreads;
+        return static_cast<int>(v);
+    }
+
+    static EngramLruSizing compute_lru_sizing(uint64_t budget_bytes, uint64_t entry_bytes, uint64_t max_rows = 0) {
+        return EngramLruCache::compute_sizing(budget_bytes, entry_bytes, max_rows);
+    }
+
+    bool init(const Config& cfg, std::string* err_out = nullptr) {
+        close();
+        if (cfg.row_bytes == 0 || cfg.total_rows == 0) return false;
+        if (cfg.mmap_table == nullptr && cfg.table_path.empty()) return false;
+        if (cfg.total_rows > UINT64_MAX / static_cast<uint64_t>(cfg.row_bytes)) return false;
+        const uint64_t need_table = cfg.total_rows * static_cast<uint64_t>(cfg.row_bytes);
+        if (cfg.table_bytes > 0 && cfg.table_bytes < need_table) return false;
+
+        mmap_table_ = cfg.mmap_table;
+        table_bytes_ = cfg.table_bytes > 0 ? cfg.table_bytes : need_table;
+        total_rows_ = cfg.total_rows;
+        row_bytes_ = cfg.row_bytes;
+        table_base_off_ = cfg.table_base_off;
+        table_path_ = cfg.table_path;
+
+        mmap_scale_ = cfg.mmap_scale;
+        scale_row_bytes_ = cfg.scale_row_bytes;
+        scale_base_off_ = cfg.scale_base_off;
+        scale_path_ = cfg.scale_path;
+        has_scales_ = false;
+        if (scale_row_bytes_ > 0 && cfg.total_rows <= UINT64_MAX / static_cast<uint64_t>(scale_row_bytes_)) {
+            const uint64_t need_scale = cfg.total_rows * static_cast<uint64_t>(scale_row_bytes_);
+            const bool have_scale_src = (mmap_scale_ != nullptr) || !scale_path_.empty();
+            if (have_scale_src && (cfg.scale_bytes == 0 || cfg.scale_bytes >= need_scale)) {
+                scale_bytes_ = cfg.scale_bytes > 0 ? cfg.scale_bytes : need_scale;
+                has_scales_ = true;
+            }
+        }
+        entry_bytes_ = row_bytes_ + (has_scales_ ? scale_row_bytes_ : 0u);
+
+        no_lru_lookups_.store(0, std::memory_order_relaxed);
+        direct_reads_.store(0, std::memory_order_relaxed);
+        mmap_reads_.store(0, std::memory_order_relaxed);
+        pread_reads_.store(0, std::memory_order_relaxed);
+        pinned_scale_hits_.store(0, std::memory_order_relaxed);
+        odirect_refused_.store(false, std::memory_order_relaxed);
+
+        if (cfg.lru_budget_bytes > 0) {
+            if (!lru_.init(cfg.lru_budget_bytes, entry_bytes_, total_rows_)) {
+                if (err_out != nullptr) *err_out = "Engram LRU allocation failed";
+                close();
+                return false;
+            }
+        }
+
+        if (cfg.pin_scales && has_scales_ && !scale_path_.empty()) {
+            std::string perr;
+            if (!pinned_scales_.load(scale_path_, 0, scale_base_off_, scale_bytes_, scale_row_bytes_,
+                                     /*prefer_odirect=*/true, perr)) {
+                if (err_out != nullptr) *err_out = perr;
+                close();
+                return false;
+            }
+        }
+
+        if (mmap_table_ == nullptr && !table_path_.empty()) {
+            fallback_fd_ = os::open_ro(table_path_);
+            if (fallback_fd_ == os::kBadFd) {
+                if (err_out != nullptr) *err_out = "cannot open Engram table " + table_path_;
+                close();
+                return false;
+            }
+        }
+        if (has_scales_ && !pinned_scales_.valid() && mmap_scale_ == nullptr && !scale_path_.empty()) {
+            scale_fallback_fd_ = os::open_ro(scale_path_);
+            if (scale_fallback_fd_ == os::kBadFd) {
+                if (err_out != nullptr) *err_out = "cannot open Engram scale file " + scale_path_;
+                close();
+                return false;
+            }
+        }
+
+        init_direct(cfg);
+        initialized_ = true;
+        return true;
+    }
+
+    void close() {
+        close_direct();
+        if (fallback_fd_ != os::kBadFd) {
+            os::close_fd(fallback_fd_);
+            fallback_fd_ = os::kBadFd;
+        }
+        if (scale_fallback_fd_ != os::kBadFd) {
+            os::close_fd(scale_fallback_fd_);
+            scale_fallback_fd_ = os::kBadFd;
+        }
+        pinned_scales_.close();
+        lru_.close();
+        mmap_table_ = nullptr;
+        mmap_scale_ = nullptr;
+        table_path_.clear();
+        scale_path_.clear();
+        table_bytes_ = 0;
+        scale_bytes_ = 0;
+        total_rows_ = 0;
+        row_bytes_ = 0;
+        scale_row_bytes_ = 0;
+        entry_bytes_ = 0;
+        table_base_off_ = 0;
+        scale_base_off_ = 0;
+        has_scales_ = false;
+        initialized_ = false;
+    }
+
+    bool initialized() const { return initialized_; }
+    bool lru_enabled() const { return lru_.enabled(); }
+    bool direct_active() const { return direct_active_.load(std::memory_order_acquire); }
+    bool scale_direct_active() const { return scale_direct_active_.load(std::memory_order_acquire); }
+    bool odirect_refused() const { return odirect_refused_.load(std::memory_order_acquire); }
+    bool scales_pinned() const { return pinned_scales_.valid(); }
+    uint64_t pinned_scale_bytes() const { return pinned_scales_.bytes(); }
+    uint64_t capacity() const { return lru_.capacity(); }
+    uint64_t size() const { return lru_.size(); }
+    uint64_t budget_bytes() const { return lru_.budget_bytes(); }
+    size_t row_bytes() const { return row_bytes_; }
+    size_t scale_row_bytes() const { return scale_row_bytes_; }
+    bool has_scales() const { return has_scales_; }
+
+    bool lookup_cached(uint64_t row, uint8_t* dst, uint8_t* scale_out) {
+        if (!lru_.enabled() || row >= total_rows_) return false;
+        return lru_.lookup_split(row, dst, row_bytes_, has_scales_ ? scale_out : nullptr,
+                                 (has_scales_ && scale_out != nullptr) ? scale_row_bytes_ : 0u);
+    }
+
+    void willneed(uint64_t row) const {
+#if defined(__linux__)
+        if (direct_active_.load(std::memory_order_relaxed) || mmap_table_ == nullptr || row >= total_rows_) return;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(mmap_table_ + row * static_cast<uint64_t>(row_bytes_));
+        const uintptr_t b = a & ~static_cast<uintptr_t>(4095);
+        (void) ::madvise(reinterpret_cast<void*>(b), (a - b) + row_bytes_, MADV_WILLNEED);
+        if (has_scales_ && !pinned_scales_.valid() && mmap_scale_ != nullptr &&
+            !scale_direct_active_.load(std::memory_order_relaxed)) {
+            const uintptr_t sa =
+                reinterpret_cast<uintptr_t>(mmap_scale_ + row * static_cast<uint64_t>(scale_row_bytes_));
+            const uintptr_t sb = sa & ~static_cast<uintptr_t>(4095);
+            (void) ::madvise(reinterpret_cast<void*>(sb), (sa - sb) + scale_row_bytes_, MADV_WILLNEED);
+        }
+#else
+        (void) row;
+#endif
+    }
+
+    bool read_miss(uint64_t row, uint8_t* dst, uint8_t* scale_out) {
+        if (row >= total_rows_ || dst == nullptr) return false;
+        if (!lru_.enabled()) no_lru_lookups_.fetch_add(1, std::memory_order_relaxed);
+
+        const uint64_t row_off = row * static_cast<uint64_t>(row_bytes_);
+        bool used_direct = false;
+#if defined(__linux__)
+        if (direct_active_.load(std::memory_order_acquire)) {
+            const uint64_t off = table_base_off_ + row_off;
+            if (detail::pread_direct_bytes(direct_fd_, off, row_bytes_, dst, direct_active_, direct_fallback_logged_,
+                                           &odirect_refused_, table_path_.c_str())) {
+                used_direct = true;
+            }
+        }
+#endif
+        if (used_direct) {
+            direct_reads_.fetch_add(1, std::memory_order_relaxed);
+        } else if (mmap_table_ != nullptr) {
+            std::memcpy(dst, mmap_table_ + static_cast<size_t>(row_off), row_bytes_);
+            mmap_reads_.fetch_add(1, std::memory_order_relaxed);
+        } else if (fallback_fd_ != os::kBadFd) {
+            if (!os::pread_full(fallback_fd_, dst, row_bytes_, table_base_off_ + row_off)) return false;
+            pread_reads_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            return false;
+        }
+
+        uint8_t sstack[64];
+        std::vector<uint8_t> sheap;
+        uint8_t* sbuf = nullptr;
+        if (has_scales_) {
+            if (scale_row_bytes_ <= sizeof(sstack)) {
+                sbuf = sstack;
+            } else {
+                sheap.resize(scale_row_bytes_);
+                sbuf = sheap.data();
+            }
+            bool got_scale = false;
+            if (pinned_scales_.valid()) {
+                got_scale = pinned_scales_.copy_row(row, sbuf);
+                if (got_scale) pinned_scale_hits_.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint64_t soff_rel = row * static_cast<uint64_t>(scale_row_bytes_);
+#if defined(__linux__)
+            if (!got_scale && scale_direct_active_.load(std::memory_order_acquire)) {
+                if (detail::pread_direct_bytes(scale_direct_fd_, scale_base_off_ + soff_rel, scale_row_bytes_, sbuf,
+                                               scale_direct_active_, scale_fallback_logged_, &odirect_refused_,
+                                               scale_path_.c_str())) {
+                    got_scale = true;
+                }
+            }
+#endif
+            if (!got_scale && mmap_scale_ != nullptr) {
+                std::memcpy(sbuf, mmap_scale_ + static_cast<size_t>(soff_rel), scale_row_bytes_);
+                got_scale = true;
+            }
+            if (!got_scale && scale_fallback_fd_ != os::kBadFd) {
+                got_scale = os::pread_full(scale_fallback_fd_, sbuf, scale_row_bytes_, scale_base_off_ + soff_rel);
+            }
+            if (!got_scale) return false;
+            if (scale_out != nullptr) std::memcpy(scale_out, sbuf, scale_row_bytes_);
+        }
+
+        if (lru_.enabled()) {
+            lru_.insert_split(row, dst, row_bytes_, sbuf, has_scales_ ? scale_row_bytes_ : 0u);
+        }
+        return true;
+    }
+
+    // Convenience single-row fetch: returns true on LRU hit, false on miss.
+    bool fetch(uint64_t row, uint8_t* dst, uint8_t* scale_out) {
+        if (lookup_cached(row, dst, scale_out)) return true;
+        (void) read_miss(row, dst, scale_out);
+        return false;
+    }
+
+    Stats stats() const {
+        Stats out{};
+        const EngramLruCache::Stats ls = lru_.stats();
+        out.lookups = ls.lookups + no_lru_lookups_.load(std::memory_order_relaxed);
+        out.hits = ls.hits;
+        out.misses = out.lookups >= out.hits ? (out.lookups - out.hits) : 0ULL;
+        out.evictions = ls.evictions;
+        out.entries = ls.entries;
+        out.direct_reads = direct_reads_.load(std::memory_order_relaxed);
+        out.mmap_reads = mmap_reads_.load(std::memory_order_relaxed);
+        out.pread_reads = pread_reads_.load(std::memory_order_relaxed);
+        out.pinned_scale_hits = pinned_scale_hits_.load(std::memory_order_relaxed);
+        return out;
+    }
+
+private:
+    void init_direct(const Config& cfg) {
+        direct_active_.store(false, std::memory_order_relaxed);
+        scale_direct_active_.store(false, std::memory_order_relaxed);
+#if defined(__linux__)
+        direct_fallback_logged_.store(false, std::memory_order_relaxed);
+        scale_fallback_logged_.store(false, std::memory_order_relaxed);
+        if (cfg.request_direct && !table_path_.empty()) {
+            int err = 0;
+            const int fd = detail::open_odirect_probed(table_path_, table_base_off_, row_bytes_, &err);
+            if (fd >= 0) {
+                direct_fd_ = fd;
+                direct_active_.store(true, std::memory_order_release);
+            } else {
+                odirect_refused_.store(true, std::memory_order_release);
+                if (!direct_fallback_logged_.exchange(true, std::memory_order_acq_rel)) {
+                    std::fprintf(stderr,
+                                 "ds4: an unbuffered (O_DIRECT) read of %s was refused (errno %d: %s) - "
+                                 "falling back to buffered/mmap reads\n",
+                                 table_path_.c_str(), err, std::strerror(err));
+                }
+            }
+        }
+        if (direct_active_.load(std::memory_order_acquire) && cfg.request_direct_scales && has_scales_ &&
+            !pinned_scales_.valid() && !scale_path_.empty()) {
+            int err = 0;
+            const int sfd = detail::open_odirect_probed(scale_path_, scale_base_off_, scale_row_bytes_, &err);
+            if (sfd >= 0) {
+                scale_direct_fd_ = sfd;
+                scale_direct_active_.store(true, std::memory_order_release);
+            } else {
+                odirect_refused_.store(true, std::memory_order_release);
+                if (!scale_fallback_logged_.exchange(true, std::memory_order_acq_rel)) {
+                    std::fprintf(stderr,
+                                 "ds4: an unbuffered (O_DIRECT) read of %s was refused (errno %d: %s) - "
+                                 "falling back to buffered/mmap reads\n",
+                                 scale_path_.c_str(), err, std::strerror(err));
+                }
+            }
+        }
+        if (has_scales_ && !pinned_scales_.valid() && mmap_scale_ != nullptr &&
+            !scale_direct_active_.load(std::memory_order_acquire)) {
+            const uintptr_t a = reinterpret_cast<uintptr_t>(mmap_scale_);
+            const uintptr_t b = a & ~static_cast<uintptr_t>(4095);
+            (void) ::madvise(reinterpret_cast<void*>(b), static_cast<size_t>(scale_bytes_) + (a - b), MADV_RANDOM);
+        }
+#else
+        (void) cfg;
+#endif
+    }
+
+    void close_direct() {
+        direct_active_.store(false, std::memory_order_release);
+        scale_direct_active_.store(false, std::memory_order_release);
+#if defined(__linux__)
+        if (direct_fd_ >= 0) {
+            ::close(direct_fd_);
+            direct_fd_ = -1;
+        }
+        if (scale_direct_fd_ >= 0) {
+            ::close(scale_direct_fd_);
+            scale_direct_fd_ = -1;
+        }
+#endif
+    }
+
+#if defined(__linux__)
+    int direct_fd_ = -1;
+    int scale_direct_fd_ = -1;
+    std::atomic<bool> direct_fallback_logged_{false};
+    std::atomic<bool> scale_fallback_logged_{false};
+#endif
+
+    os::fd_t fallback_fd_ = os::kBadFd;
+    os::fd_t scale_fallback_fd_ = os::kBadFd;
+    const uint8_t* mmap_table_ = nullptr;
+    uint64_t table_bytes_ = 0;
+    uint64_t total_rows_ = 0;
+    size_t row_bytes_ = 0;
+    uint64_t table_base_off_ = 0;
+    std::string table_path_;
+
+    const uint8_t* mmap_scale_ = nullptr;
+    uint64_t scale_bytes_ = 0;
+    size_t scale_row_bytes_ = 0;
+    uint64_t scale_base_off_ = 0;
+    std::string scale_path_;
+    bool has_scales_ = false;
+    size_t entry_bytes_ = 0;
+    bool initialized_ = false;
+
+    std::atomic<bool> direct_active_{false};
+    std::atomic<bool> scale_direct_active_{false};
+    std::atomic<bool> odirect_refused_{false};
+    std::atomic<uint64_t> no_lru_lookups_{0};
+    std::atomic<uint64_t> direct_reads_{0};
+    std::atomic<uint64_t> mmap_reads_{0};
+    std::atomic<uint64_t> pread_reads_{0};
+    std::atomic<uint64_t> pinned_scale_hits_{0};
+
+    PinnedScaleBuffer pinned_scales_;
+    EngramLruCache lru_;
+};
+
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
-/// Not thread-safe (the caller locks).
+/// Not thread-safe (the caller locks). Kept as the legacy default when DS4_ENGRAM_LRU_MB is 0 / unset.
 class EgRowCache {
 public:
     void init(size_t cap, size_t bytes) {
         cap_ = cap;
         bytes_ = bytes;
-        map_.reserve(std::min<size_t>(cap, 1u << 20));
+        if (cap > 0) map_.reserve((std::min)(cap, static_cast<size_t>(1u << 20)));
     }
     size_t capacity() const { return cap_; }
     size_t size() const { return keys_.size(); }
@@ -145,6 +1207,8 @@ class EgReader {
 public:
     ~EgReader() {
         stop();
+        close_linux_odirect();
+        clear_pinned_scales();
 #if !defined(_WIN32)
         for (auto& r : ram_) { ::munlock(r.base, r.mapped); os::unmap(r.base, r.mapped); }
 #endif
@@ -241,12 +1305,124 @@ public:
         return true;
 #endif
     }
+
+    // Preload and pin an Engram scale tensor into anonymous RAM without polluting OS page cache.
+    bool pin_scale_range(const std::string& path, int file, uint64_t off, uint64_t bytes, size_t row_bytes,
+                         bool prefer_odirect, std::string& err) {
+        if (file < 0) {
+            err = "Engram pin scales: invalid file index";
+            return false;
+        }
+        PinnedScaleBuffer sb;
+        if (!sb.load(path, file, off, bytes, row_bytes, prefer_odirect, err)) return false;
+        pinned_scales_.push_back(std::move(sb));
+        return true;
+    }
+
+    void clear_pinned_scales() { pinned_scales_.clear(); }
+    size_t pinned_scale_count() const { return pinned_scales_.size(); }
+    uint64_t pinned_scale_bytes() const {
+        uint64_t total = 0;
+        for (const auto& ps : pinned_scales_) total += ps.bytes();
+        return total;
+    }
+    bool pinned_scales_all_direct() const {
+        if (pinned_scales_.empty()) return false;
+        for (const auto& ps : pinned_scales_)
+            if (!ps.loaded_direct()) return false;
+        return true;
+    }
+    bool pinned_scales_all_mlocked() const {
+        if (pinned_scales_.empty()) return false;
+        for (const auto& ps : pinned_scales_)
+            if (!ps.mlocked()) return false;
+        return true;
+    }
+
+    // Opt-in Linux O_DIRECT file opening & startup probe for Engram files.
+    // Returns the number of files with active O_DIRECT descriptors.
+    size_t enable_linux_odirect(const std::vector<std::string>& paths, const std::vector<char>& want_direct,
+                                const std::vector<uint64_t>& probe_offs, const std::vector<size_t>& probe_lens) {
+        close_linux_odirect();
+        linux_odirect_refused_.store(false, std::memory_order_relaxed);
+#if defined(__linux__)
+        const size_t nf = paths.size();
+        if (nf == 0) return 0;
+        linux_dfds_.assign(nf, -1);
+        linux_paths_ = paths;
+        linux_direct_active_.reset(new std::atomic<bool>[nf]);
+        linux_fallback_logged_.reset(new std::atomic<bool>[nf]);
+        n_linux_files_ = nf;
+        size_t active_cnt = 0;
+        for (size_t i = 0; i < nf; ++i) {
+            linux_direct_active_[i].store(false, std::memory_order_relaxed);
+            linux_fallback_logged_[i].store(false, std::memory_order_relaxed);
+            if (i >= want_direct.size() || !want_direct[i]) continue;
+            const uint64_t poff = i < probe_offs.size() ? probe_offs[i] : 0ULL;
+            const size_t plen = (i < probe_lens.size() && probe_lens[i] > 0) ? probe_lens[i] : 256u;
+            int err = 0;
+            const int fd = detail::open_odirect_probed(paths[i], poff, plen, &err);
+            if (fd >= 0) {
+                linux_dfds_[i] = fd;
+                linux_direct_active_[i].store(true, std::memory_order_release);
+                ++active_cnt;
+            } else {
+                linux_odirect_refused_.store(true, std::memory_order_release);
+                linux_fallback_logged_[i].store(true, std::memory_order_release);
+                std::fprintf(stderr,
+                             "ds4: an unbuffered (O_DIRECT) read of %s was refused (errno %d: %s) - "
+                             "falling back to buffered/mmap reads\n",
+                             paths[i].c_str(), err, std::strerror(err));
+            }
+        }
+        return active_cnt;
+#else
+        (void) paths;
+        (void) want_direct;
+        (void) probe_offs;
+        (void) probe_lens;
+        return 0;
+#endif
+    }
+
+    bool file_direct_active(size_t file) const {
+#if defined(__linux__)
+        return file < n_linux_files_ && linux_direct_active_ &&
+               linux_direct_active_[file].load(std::memory_order_acquire);
+#else
+        (void) file;
+        return false;
+#endif
+    }
+
+    size_t direct_active_files() const {
+#if defined(__linux__)
+        size_t cnt = 0;
+        for (size_t i = 0; i < n_linux_files_; ++i) {
+            if (linux_direct_active_ && linux_direct_active_[i].load(std::memory_order_acquire)) ++cnt;
+        }
+        return cnt;
+#else
+        return 0;
+#endif
+    }
+
+    bool odirect_refused() const { return linux_odirect_refused_.load(std::memory_order_acquire); }
+    uint64_t direct_reads() const { return direct_reads_.load(std::memory_order_relaxed); }
+    uint64_t buffered_reads() const { return buffered_reads_.load(std::memory_order_relaxed); }
+    uint64_t pinned_scale_hits() const { return pinned_scale_hits_.load(std::memory_order_relaxed); }
+
     void require_ram() { ram_only_ = true; }
     /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = false;
+        }
         paths_ = paths;
         direct_ = std::move(direct);
-        for (int i = 0; i < threads; ++i) th_.emplace_back([this] { loop(); });
+        const int nth = (std::max)(1, threads);
+        for (int i = 0; i < nth; ++i) th_.emplace_back([this] { loop(); });
     }
     void stop() {
         {
@@ -256,6 +1432,7 @@ public:
         cv_.notify_all();
         for (auto& t : th_) t.join();
         th_.clear();
+        close_linux_odirect();
         if (check_n_.load() > 0)
             std::fprintf(stderr, "ds4 Engram check (DS4_EG_CHECK): %lld rows read unbuffered, %lld differed from a buffered read\n",
                          (long long) check_n_.load(), (long long) check_bad_.load());
@@ -291,14 +1468,16 @@ public:
             for (int i = 0; i < jobs; ++i) cv_.notify_one();
     }
     void submit_zones(EgBatch& b, size_t zone) {
-        constexpr uint64_t align = 512, max_zone = 64ull << 20;
+        const uint64_t align = direct_active_files() > 0 ? kEngramDirectAlign : 512ULL;
+        constexpr uint64_t max_zone = 64ull << 20;
         zone = std::min<size_t>(zone, (size_t) max_zone);
         if (ram_only_ || zone == 0 || b.reads.size() < 4096) {
             submit(b);
             return;
         }
         for (const EgRead& r : b.reads) {
-            if (r.mx8 || r.n2 != 0 || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
+            const bool scale_ok = (r.n2 == 0) || has_pinned_scale(r.file2, r.off2, r.n2);
+            if (r.mx8 || !scale_ok || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
                 submit(b);
                 return;
             }
@@ -401,7 +1580,8 @@ public:
                     const int first = unique.back();
                     const EgRead& canonical = b.reads[(size_t) first];
                     if (canonical.key == r.key && canonical.file == r.file && canonical.off == r.off &&
-                        canonical.n == r.n) {
+                        canonical.n == r.n && canonical.file2 == r.file2 && canonical.off2 == r.off2 &&
+                        canonical.n2 == r.n2) {
                         b.dups.push_back({first, {r.dst, r.scales}});
                         b.ok[(size_t) ri] = 2;
                         continue;
@@ -467,12 +1647,76 @@ private:
     struct RamRange { int file; uint64_t off, n; uint8_t* base; size_t mapped, delta; };
     std::vector<RamRange> ram_;
     bool ram_only_ = false;
+    std::vector<PinnedScaleBuffer> pinned_scales_;
+
+#if defined(__linux__)
+    std::vector<int> linux_dfds_;
+    std::vector<std::string> linux_paths_;
+    std::unique_ptr<std::atomic<bool>[]> linux_direct_active_;
+    std::unique_ptr<std::atomic<bool>[]> linux_fallback_logged_;
+    size_t n_linux_files_ = 0;
+#endif
+    std::atomic<bool> linux_odirect_refused_{false};
+    std::atomic<uint64_t> direct_reads_{0};
+    std::atomic<uint64_t> buffered_reads_{0};
+    std::atomic<uint64_t> pinned_scale_hits_{0};
+
+    void close_linux_odirect() {
+#if defined(__linux__)
+        for (size_t i = 0; i < n_linux_files_; ++i) {
+            if (linux_direct_active_) linux_direct_active_[i].store(false, std::memory_order_release);
+            if (i < linux_dfds_.size() && linux_dfds_[i] >= 0) {
+                ::close(linux_dfds_[i]);
+                linux_dfds_[i] = -1;
+            }
+        }
+        linux_dfds_.clear();
+        linux_paths_.clear();
+        linux_direct_active_.reset();
+        linux_fallback_logged_.reset();
+        n_linux_files_ = 0;
+#endif
+    }
+
+    bool has_pinned_scale(int file, uint64_t off, uint64_t n) const {
+        for (const auto& ps : pinned_scales_)
+            if (ps.covers(file, off, n)) return true;
+        return false;
+    }
+
+    bool copy_pinned_scale(int file, uint64_t off, uint64_t n, uint8_t* dst) {
+        for (const auto& ps : pinned_scales_) {
+            if (ps.copy_range(file, off, n, dst)) {
+                pinned_scale_hits_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool copy_ram(int file, uint64_t off, uint64_t n, void* dst) const {
         for (const auto& r : ram_) if (r.file == file && off >= r.off && n <= r.n && off - r.off <= r.n - n) {
             std::memcpy(dst, r.base + r.delta + (size_t) (off - r.off), (size_t) n); return true;
         }
         return false;
     }
+
+#if defined(__linux__)
+    bool read_linux_direct(int file, uint64_t off, size_t n, uint8_t* dst) {
+        if (file < 0 || static_cast<size_t>(file) >= n_linux_files_ || !linux_direct_active_) return false;
+        const size_t fi = static_cast<size_t>(file);
+        if (!linux_direct_active_[fi].load(std::memory_order_acquire)) return false;
+        const int dfd = linux_dfds_[fi];
+        if (dfd < 0) return false;
+        if (!detail::pread_direct_bytes(dfd, off, n, dst, linux_direct_active_[fi], linux_fallback_logged_[fi],
+                                        &linux_odirect_refused_, linux_paths_[fi].c_str())) {
+            return false;
+        }
+        direct_reads_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+#endif
+
     void loop() {
         std::vector<os::fd_t> fds(paths_.size(), os::kBadFd);   // this thread's own handles, opened on first use
         std::vector<os::fd_t> ufds(paths_.size(), os::kBadFd);  // (and its unbuffered ones)
@@ -523,28 +1767,6 @@ private:
             }
             return true;
         }
-        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
-            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
-            os::fd_t& u = ufds[(size_t) r.file];
-            if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
-            if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
-                const uint8_t* src = al + r.off % os::kDirectAlign;
-                static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;   // (each row read buffered too)
-                if (check) {
-                    std::vector<uint8_t> ref(r.n);
-                    os::fd_t& f2 = fds[(size_t) r.file];
-                    if (f2 == os::kBadFd) f2 = os::open_ro(paths_[(size_t) r.file]);
-                    const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off);
-                    if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
-                    ++check_n_;
-                }
-                for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
-                    r.scales[k] = src[(size_t) k * 33];
-                    std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
-                }
-                return true;
-            }   // (else buffered, below)
-        }
         auto fd = [&](int file) {
             if (file < 0 || file >= (int) fds.size()) return os::kBadFd;
             if (fds[(size_t) file] == os::kBadFd) {
@@ -564,16 +1786,86 @@ private:
             }
             return fds[(size_t) file];
         };
+        static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;   // (each unbuffered row read buffered too)
+
+#if defined(__linux__)
+        if (r.file >= 0 && file_direct_active(static_cast<size_t>(r.file))) {
+            if (r.mx8) {
+                buf.resize(r.n);
+                if (read_linux_direct(r.file, r.off, r.n, buf.data())) {
+                    if (check) {
+                        std::vector<uint8_t> ref(r.n);
+                        const os::fd_t f2 = fd(r.file);
+                        const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off);
+                        if (!ok || std::memcmp(ref.data(), buf.data(), r.n) != 0) ++check_bad_;
+                        ++check_n_;
+                    }
+                    for (uint32_t k = 0; k < r.n / 33; ++k) {
+                        r.scales[k] = buf[(size_t) k * 33];
+                        std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 33 + 1, 32);
+                    }
+                    return true;
+                }
+            } else {
+                if (read_linux_direct(r.file, r.off, r.n, r.dst)) {
+                    if (check) {
+                        std::vector<uint8_t> ref(r.n);
+                        const os::fd_t f2 = fd(r.file);
+                        const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off);
+                        if (!ok || std::memcmp(ref.data(), r.dst, r.n) != 0) ++check_bad_;
+                        ++check_n_;
+                    }
+                    if (r.n2 == 0) return true;
+                    if (copy_pinned_scale(r.file2, r.off2, r.n2, r.scales)) return true;
+                    if (read_linux_direct(r.file2, r.off2, r.n2, r.scales)) return true;
+                    const os::fd_t f2 = fd(r.file2);
+                    if (f2 == os::kBadFd || !os::pread_full(f2, r.scales, r.n2, r.off2)) return false;
+                    buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+            }
+        }
+#endif
+
+        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
+            os::fd_t& u = ufds[(size_t) r.file];
+            if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
+            if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
+                const uint8_t* src = al + r.off % os::kDirectAlign;
+                direct_reads_.fetch_add(1, std::memory_order_relaxed);
+                if (check) {
+                    std::vector<uint8_t> ref(r.n);
+                    const os::fd_t f2 = fd(r.file);
+                    const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off);
+                    if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
+                    ++check_n_;
+                }
+                for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
+                    r.scales[k] = src[(size_t) k * 33];
+                    std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
+                }
+                return true;
+            }   // (else buffered, below)
+        }
         const os::fd_t f = fd(r.file);
         if (f == os::kBadFd) return false;
         if (!r.mx8) {
             if (!os::pread_full(f, r.dst, r.n, r.off)) return false;
+            buffered_reads_.fetch_add(1, std::memory_order_relaxed);
             if (r.n2 == 0) return true;
+            if (copy_pinned_scale(r.file2, r.off2, r.n2, r.scales)) return true;
+#if defined(__linux__)
+            if (read_linux_direct(r.file2, r.off2, r.n2, r.scales)) return true;
+#endif
             const os::fd_t f2 = fd(r.file2);
-            return f2 != os::kBadFd && os::pread_full(f2, r.scales, r.n2, r.off2);
+            if (f2 == os::kBadFd || !os::pread_full(f2, r.scales, r.n2, r.off2)) return false;
+            buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
         buf.resize(r.n);
         if (!os::pread_full(f, buf.data(), r.n, r.off)) return false;
+        buffered_reads_.fetch_add(1, std::memory_order_relaxed);
         for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
             r.scales[k] = buf[(size_t) k * 33];
             std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 33 + 1, 32);
@@ -607,7 +1899,24 @@ public:
             for (int i : job.rows) b.ok[(size_t) i] = 0; //  file that is not among the opened ones)
             return;
         }
-        if (direct) {
+        auto publish_rows = [&](const uint8_t* base) {
+            for (int i : job.rows) {
+                const EgRead& r = b.reads[(size_t) i];
+                std::memcpy(r.dst, base + (r.off - job.off), r.n);
+                const bool sc_ok = (r.n2 == 0) || copy_pinned_scale(r.file2, r.off2, r.n2, r.scales);
+                b.ok[(size_t) i] = sc_ok ? 1 : 0;
+            }
+        };
+#if defined(__linux__)
+        if (file_direct_active(static_cast<size_t>(file))) {
+            buf.resize(job.need);
+            if (read_linux_direct(file, job.off, job.need, buf.data())) {
+                publish_rows(buf.data());
+                ok = true;
+            }
+        }
+#endif
+        if (!ok && direct) {
             os::fd_t& u = ufds[(size_t) file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) file]);
             if (u != os::kBadFd) {
@@ -615,11 +1924,8 @@ public:
                 uint8_t* dst = buf.data() + (os::kDirectAlign - (uintptr_t) buf.data() % os::kDirectAlign) % os::kDirectAlign;
                 ok = os::pread_unbuffered_aligned(u, dst, job.need, job.off, 512);
                 if (ok) {
-                    for (int i : job.rows) {
-                        const EgRead& r = b.reads[(size_t) i];
-                        std::memcpy(r.dst, dst + (r.off - job.off), r.n);
-                        b.ok[(size_t) i] = 1;
-                    }
+                    direct_reads_.fetch_add(1, std::memory_order_relaxed);
+                    publish_rows(dst);
                 }
             }
         }
@@ -630,11 +1936,8 @@ public:
                 buf.resize(job.need);
                 ok = os::pread_full(f, buf.data(), job.need, job.off);
                 if (ok) {
-                    for (int i : job.rows) {
-                        const EgRead& r = b.reads[(size_t) i];
-                        std::memcpy(r.dst, buf.data() + (r.off - job.off), r.n);
-                        b.ok[(size_t) i] = 1;
-                    }
+                    buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+                    publish_rows(buf.data());
                 }
             }
         }

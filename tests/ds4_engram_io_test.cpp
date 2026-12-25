@@ -1,0 +1,708 @@
+// tests/ds4_engram_io_test.cpp - unit tests for maya::ds4::EngramIo, EngramLruCache, PinnedScaleBuffer,
+// Linux O_DIRECT reader + fallback, and DS4_EG_THREADS parsing/clamping (CPU-only, no GPU or model required).
+#include "../src/ds4/ds4_engram_io.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+using maya::ds4::EgBatch;
+using maya::ds4::EgRead;
+using maya::ds4::EgReader;
+using maya::ds4::EngramIo;
+using maya::ds4::EngramLruCache;
+using maya::ds4::EngramLruSizing;
+using maya::ds4::PinnedScaleBuffer;
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);                     \
+            ++g_fail;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+uint8_t weight_byte(uint64_t row, size_t j) {
+    return static_cast<uint8_t>((row * 131ULL + static_cast<uint64_t>(j) * 17ULL + 29ULL) & 0xffULL);
+}
+
+uint8_t scale_byte(uint64_t row, size_t j) {
+    return static_cast<uint8_t>(((row * 73ULL) ^ (row >> 7) ^ (static_cast<uint64_t>(j) * 41ULL + 11ULL)) & 0xffULL);
+}
+
+std::string make_temp_path(const std::string& dir, const char* suffix) {
+#if defined(_WIN32)
+    return dir + "\\ds4_engram_io_test_" + suffix;
+#else
+    return dir + "/ds4_engram_io_test_" + std::to_string(static_cast<long long>(::getpid())) + "_" + suffix;
+#endif
+}
+
+// Finds a writable directory that supports real Linux O_DIRECT when available (falls back to /tmp otherwise).
+std::string find_odirect_dir(bool& supports_odirect) {
+    supports_odirect = false;
+#if defined(__linux__)
+    std::vector<std::string> candidates;
+    if (const char* env_dir = std::getenv("DS4_TEST_ODIRECT_DIR"); env_dir != nullptr && *env_dir != '\0') {
+        candidates.emplace_back(env_dir);
+    }
+    candidates.emplace_back("/var/tmp");
+    candidates.emplace_back("/srv/gen5/tmp");
+    candidates.emplace_back(".");
+    candidates.emplace_back("/tmp");
+
+    for (const std::string& dir : candidates) {
+        const std::string probe = make_temp_path(dir, "odirect_probe.bin");
+        {
+            std::ofstream f(probe, std::ios::binary | std::ios::trunc);
+            if (!f) continue;
+            std::vector<uint8_t> zeros(8192, 0x5A);
+            f.write(reinterpret_cast<const char*>(zeros.data()), static_cast<std::streamsize>(zeros.size()));
+            if (!f.good()) {
+                std::remove(probe.c_str());
+                continue;
+            }
+        }
+        int err = 0;
+        const int fd = maya::ds4::detail::open_odirect_probed(probe, 0ULL, 256u, &err);
+        std::remove(probe.c_str());
+        if (fd >= 0) {
+            ::close(fd);
+            supports_odirect = true;
+            return dir;
+        }
+    }
+    return "/tmp";
+#elif defined(_WIN32)
+    const char* tmp = std::getenv("TEMP");
+    return (tmp != nullptr && *tmp != '\0') ? std::string(tmp) : std::string(".");
+#else
+    return "/tmp";
+#endif
+}
+
+void test_env_parsers_and_eg_threads() {
+    // DS4_ENGRAM_LRU_MB: default 0 (disabled), 49152 (48 GiB) and beyond supported, clamped at kMaxLruMb
+    CHECK(EngramIo::parse_lru_mb(nullptr, 0) == 0ULL, "lru default 0 on null");
+    CHECK(EngramIo::parse_lru_mb("", 0) == 0ULL, "lru default 0 on empty");
+    CHECK(EngramIo::parse_lru_mb("0", 64) == 0ULL, "lru 0 disables");
+    CHECK(EngramIo::parse_lru_mb("-5", 64) == 0ULL, "lru negative disables");
+    CHECK(EngramIo::parse_lru_mb("49152", 0) == 49152ULL, "lru supports 49152 MiB (48 GiB)");
+    CHECK(EngramIo::parse_lru_mb("65536", 0) == 65536ULL, "lru supports 65536 MiB (64 GiB)");
+    CHECK(EngramIo::parse_lru_mb(" 49152 ", 0) == 49152ULL, "lru trims surrounding whitespace");
+    CHECK(EngramIo::parse_lru_mb("999999999", 0) == EngramIo::kMaxLruMb, "lru clamped at kMaxLruMb");
+    CHECK(EngramIo::parse_lru_mb("abc", 0) == 0ULL, "lru invalid string keeps default");
+    CHECK(EngramIo::parse_lru_mb("49152mb", 0) == 0ULL, "lru trailing garbage keeps default");
+
+    // Boolean parsers (DS4_ENGRAM_ODIRECT, DS4_ENGRAM_PIN_SCALES)
+    CHECK(EngramIo::parse_bool_env(nullptr, false) == false, "bool default false");
+    CHECK(EngramIo::parse_bool_env(nullptr, true) == true, "bool default true");
+    CHECK(EngramIo::parse_bool_env("", false) == false, "bool empty keeps default");
+    CHECK(EngramIo::parse_bool_env("0", true) == false, "bool 0");
+    CHECK(EngramIo::parse_bool_env("off", true) == false, "bool off");
+    CHECK(EngramIo::parse_bool_env("FALSE", true) == false, "bool FALSE");
+    CHECK(EngramIo::parse_bool_env("no", true) == false, "bool no");
+    CHECK(EngramIo::parse_bool_env("1", false) == true, "bool 1");
+    CHECK(EngramIo::parse_bool_env("on", false) == true, "bool on");
+    CHECK(EngramIo::parse_bool_env("true", false) == true, "bool true");
+    CHECK(EngramIo::parse_bool_env("YES", false) == true, "bool YES");
+
+    // DS4_EG_THREADS parsing & [1, 64] clamping
+    CHECK(EngramIo::parse_eg_threads(nullptr, 64) == 64, "eg_threads null keeps default 64");
+    CHECK(EngramIo::parse_eg_threads("", 32) == 32, "eg_threads empty keeps default 32");
+    CHECK(EngramIo::parse_eg_threads(nullptr, 128) == 64, "eg_threads clamps default high");
+    CHECK(EngramIo::parse_eg_threads(nullptr, 0) == 1, "eg_threads clamps default low");
+    CHECK(EngramIo::parse_eg_threads("1", 64) == 1, "eg_threads min 1");
+    CHECK(EngramIo::parse_eg_threads("12", 64) == 12, "eg_threads 12");
+    CHECK(EngramIo::parse_eg_threads("16", 64) == 16, "eg_threads 16");
+    CHECK(EngramIo::parse_eg_threads("64", 16) == 64, "eg_threads max 64");
+    CHECK(EngramIo::parse_eg_threads(" 16 ", 64) == 16, "eg_threads whitespace");
+    CHECK(EngramIo::parse_eg_threads("0", 64) == 1, "eg_threads 0 clamps to 1");
+    CHECK(EngramIo::parse_eg_threads("-8", 64) == 1, "eg_threads negative clamps to 1");
+    CHECK(EngramIo::parse_eg_threads("65", 16) == 64, "eg_threads 65 clamps to 64");
+    CHECK(EngramIo::parse_eg_threads("999999", 16) == 64, "eg_threads large clamps to 64");
+    CHECK(EngramIo::parse_eg_threads("abc", 32) == 32, "eg_threads invalid keeps default");
+    CHECK(EngramIo::parse_eg_threads("16x", 32) == 32, "eg_threads trailing garbage keeps default");
+}
+
+void test_64bit_lru_sizing_48gb_and_beyond() {
+    // kdesk lossless MXFP4 Engram geometry:
+    //   layer 1:  384,006,168 rows x (256 B F8_E4M3 + 8 B F8_E8M0) = 264 B/row
+    //   layer 14: 384,016,682 rows x (256 B F8_E4M3 + 8 B F8_E8M0) = 264 B/row
+    //   total rows = 768,022,850
+    constexpr uint64_t kRowBytes = 264ULL;
+    constexpr uint64_t kTotalRows = 384006168ULL + 384016682ULL;
+    constexpr uint64_t kBudget48G = 49152ULL << 20;  // 51,539,607,552 bytes (> 12x UINT32_MAX)
+
+    const EngramLruSizing s48 = EngramIo::compute_lru_sizing(kBudget48G, kRowBytes, kTotalRows);
+    CHECK(!s48.overflow, "48 GiB sizing does not overflow");
+    CHECK(s48.bytes_per_set == sizeof(EngramLruCache::SetMeta) + 8ULL * kRowBytes, "exact bytes_per_set");
+    CHECK(s48.n_sets == kBudget48G / s48.bytes_per_set, "exact 64-bit set count at 48 GiB");
+    CHECK(s48.n_sets > 20000000ULL, "48 GiB has >20M sets");
+    CHECK(s48.capacity_rows == s48.n_sets * 8ULL, "exact 8-way row capacity");
+    CHECK(s48.capacity_rows > 180000000ULL, "48 GiB caches >180M rows");
+    CHECK(s48.payload_bytes > (1ULL << 32) * 11ULL, "48 GiB payload exceeds 44 GiB without 32-bit truncation");
+    CHECK(s48.total_bytes == s48.meta_bytes + s48.payload_bytes, "total bytes = meta + payload");
+    CHECK(s48.total_bytes <= kBudget48G, "48 GiB strictly respects budget");
+    CHECK(kBudget48G - s48.total_bytes < s48.bytes_per_set, "within one set of budget");
+
+    // Verify last slot's 64-bit byte offset matches payload_bytes - entry_bytes exactly.
+    const uint64_t last_off = EngramLruCache::slot_byte_offset(s48.n_sets - 1ULL, 7u, kRowBytes);
+    CHECK(last_off > (1ULL << 32) * 11ULL, "last slot offset exceeds 32-bit range");
+    CHECK(last_off + kRowBytes == s48.payload_bytes, "last slot offset + entry_bytes == payload_bytes");
+
+    // Verify 64 GiB and 128 GiB sizing too (beyond 48 GiB).
+    const EngramLruSizing s64 = EngramIo::compute_lru_sizing(65536ULL << 20, kRowBytes, kTotalRows);
+    CHECK(!s64.overflow && s64.total_bytes <= (65536ULL << 20) && s64.n_sets > s48.n_sets, "64 GiB sizing valid");
+    const EngramLruSizing s128 = EngramIo::compute_lru_sizing(131072ULL << 20, kRowBytes, kTotalRows);
+    CHECK(!s128.overflow && s128.total_bytes <= (131072ULL << 20) && s128.n_sets > s64.n_sets, "128 GiB sizing valid");
+
+    // Budget larger than table caps at ceil(max_rows / 8) sets.
+    const EngramLruSizing capped = EngramIo::compute_lru_sizing(kBudget48G, kRowBytes, 100ULL);
+    CHECK(!capped.overflow && capped.n_sets == 13ULL && capped.capacity_rows == 104ULL, "max_rows caps set count");
+
+    // Budget 0 allocates zero sets and zero bytes.
+    const EngramLruSizing zero = EngramIo::compute_lru_sizing(0ULL, kRowBytes, kTotalRows);
+    CHECK(!zero.overflow && zero.n_sets == 0ULL && zero.total_bytes == 0ULL, "budget 0 -> 0 bytes");
+
+    // Overflow guard on absurd entry_bytes.
+    const EngramLruSizing ovf = EngramIo::compute_lru_sizing(kBudget48G, UINT64_MAX / 4ULL, 0ULL);
+    CHECK(ovf.overflow, "detects entry_bytes multiplication overflow");
+}
+
+void test_zero_ram_lru_disabled() {
+    constexpr uint64_t kRows = 256;
+    constexpr size_t kRowBytes = 256;
+    constexpr size_t kScaleBytes = 8;
+    std::vector<uint8_t> table(kRows * kRowBytes);
+    std::vector<uint8_t> scales(kRows * kScaleBytes);
+    for (uint64_t r = 0; r < kRows; ++r) {
+        for (size_t j = 0; j < kRowBytes; ++j) table[r * kRowBytes + j] = weight_byte(r, j);
+        for (size_t j = 0; j < kScaleBytes; ++j) scales[r * kScaleBytes + j] = scale_byte(r, j);
+    }
+
+    EngramIo io;
+    EngramIo::Config cfg;
+    cfg.mmap_table = table.data();
+    cfg.table_bytes = table.size();
+    cfg.total_rows = kRows;
+    cfg.row_bytes = kRowBytes;
+    cfg.mmap_scale = scales.data();
+    cfg.scale_bytes = scales.size();
+    cfg.scale_row_bytes = kScaleBytes;
+    cfg.request_direct = false;
+    cfg.pin_scales = false;
+    cfg.lru_budget_bytes = 0ULL;
+
+    CHECK(io.init(cfg), "init with lru_budget_bytes=0");
+    CHECK(!io.lru_enabled(), "lru disabled when budget=0");
+    CHECK(io.capacity() == 0ULL, "zero capacity when budget=0");
+    CHECK(io.budget_bytes() == 0ULL, "zero bytes allocated when budget=0");
+
+    std::vector<uint8_t> dst(kRowBytes);
+    uint8_t sc[kScaleBytes];
+    for (uint64_t r = 0; r < kRows; ++r) {
+        CHECK(!io.fetch(r, dst.data(), sc), "always miss when lru=0");
+        CHECK(std::memcmp(dst.data(), table.data() + r * kRowBytes, kRowBytes) == 0, "exact weight bytes");
+        CHECK(std::memcmp(sc, scales.data() + r * kScaleBytes, kScaleBytes) == 0, "exact F8_E8M0 scale bytes");
+    }
+    const auto st = io.stats();
+    CHECK(st.lookups == kRows, "lookups count");
+    CHECK(st.hits == 0ULL, "zero hits");
+    CHECK(st.misses == kRows, "misses count");
+    CHECK(st.mmap_reads == kRows, "mmap reads count");
+}
+
+void test_exact_8way_lru_and_64stripe_stress() {
+    // Part 1: exact 8-way LRU eviction proof on a 1-set cache (including boundary keys 0 and UINT64_MAX).
+    constexpr size_t kCode = 256;
+    constexpr size_t kScale = 8;
+    constexpr size_t kEntry = kCode + kScale;
+    const uint64_t one_set_budget = sizeof(EngramLruCache::SetMeta) + 8ULL * kEntry;
+
+    EngramLruCache cache;
+    CHECK(cache.init(one_set_budget, kEntry), "init 1-set exact LRU");
+    CHECK(cache.enabled() && cache.n_sets() == 1ULL && cache.capacity() == 8ULL, "exact 1-set 8-way geometry");
+    CHECK(cache.budget_bytes() == one_set_budget, "exact budget accounting");
+
+    const uint64_t keys[9] = {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 6ULL, UINT64_MAX, 8ULL};
+    std::vector<uint8_t> w(kCode), out_w(kCode);
+    uint8_t s[kScale], out_s[kScale];
+
+    // Insert 8 keys: keys[0] is LRU, keys[7] (UINT64_MAX) is MRU.
+    for (int i = 0; i < 8; ++i) {
+        for (size_t j = 0; j < kCode; ++j) w[j] = weight_byte(keys[i], j);
+        for (size_t j = 0; j < kScale; ++j) s[j] = scale_byte(keys[i], j);
+        CHECK(!cache.lookup_split(keys[i], out_w.data(), kCode, out_s, kScale), "cold miss before insert");
+        cache.insert_split(keys[i], w.data(), kCode, s, kScale);
+    }
+    CHECK(cache.size() == 8ULL, "8 entries resident");
+
+    // Touch keys[0] (0ULL) and keys[7] (UINT64_MAX) -> keys[1] is now exact LRU!
+    CHECK(cache.lookup_split(keys[0], out_w.data(), kCode, out_s, kScale), "hit key 0");
+    for (size_t j = 0; j < kCode; ++j) CHECK(out_w[j] == weight_byte(keys[0], j), "key 0 weight exact");
+    for (size_t j = 0; j < kScale; ++j) CHECK(out_s[j] == scale_byte(keys[0], j), "key 0 scale exact");
+    CHECK(cache.lookup_split(keys[7], out_w.data(), kCode, out_s, kScale), "hit key UINT64_MAX");
+
+    // Insert keys[8] -> must evict keys[1], keeping keys[0] and keys[2..8].
+    for (size_t j = 0; j < kCode; ++j) w[j] = weight_byte(keys[8], j);
+    for (size_t j = 0; j < kScale; ++j) s[j] = scale_byte(keys[8], j);
+    cache.insert_split(keys[8], w.data(), kCode, s, kScale);
+
+    CHECK(!cache.lookup_split(keys[1], out_w.data(), kCode, out_s, kScale), "key 1 evicted as exact LRU");
+    CHECK(cache.lookup_split(keys[0], out_w.data(), kCode, out_s, kScale), "key 0 survived eviction");
+    CHECK(cache.lookup_split(keys[7], out_w.data(), kCode, out_s, kScale), "key UINT64_MAX survived eviction");
+    CHECK(cache.lookup_split(keys[8], out_w.data(), kCode, out_s, kScale), "key 8 resident");
+    const auto st1 = cache.stats();
+    CHECK(st1.evictions == 1ULL && st1.entries == 8ULL, "exact 1 eviction, 8 resident");
+    cache.close();
+
+    // Part 2: 64-stripe multithreaded stress test across 1024 sets (8192 slots) with 16 threads and heavy evictions.
+    const uint64_t stress_budget = 1024ULL * (sizeof(EngramLruCache::SetMeta) + 8ULL * kEntry);
+    CHECK(cache.init(stress_budget, kEntry), "init 1024-set 64-stripe LRU");
+    CHECK(cache.n_sets() == 1024ULL && cache.capacity() == 8192ULL, "1024 sets x 8 ways");
+
+    constexpr int kThreads = 16;
+    constexpr uint64_t kIters = 12000;
+    constexpr uint64_t kKeySpace = 20000;  // 2.4x capacity -> continuous evictions across all 64 stripes
+    std::atomic<uint64_t> bad{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            std::vector<uint8_t> lw(kCode), rw(kCode);
+            uint8_t ls[kScale], rs[kScale];
+            uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(t + 1) * 0xbf58476d1ce4e5b9ULL);
+            for (uint64_t i = 0; i < kIters; ++i) {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                // Skewed access distribution (hot 10% + cold tail) to exercise both hits and evictions.
+                const uint64_t k = (i % 3 == 0) ? (rng % 2048ULL) : (rng % kKeySpace);
+                if (cache.lookup_split(k, rw.data(), kCode, rs, kScale)) {
+                    for (size_t j = 0; j < kCode; ++j) {
+                        if (rw[j] != weight_byte(k, j)) {
+                            bad.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    for (size_t j = 0; j < kScale; ++j) {
+                        if (rs[j] != scale_byte(k, j)) {
+                            bad.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                } else {
+                    for (size_t j = 0; j < kCode; ++j) lw[j] = weight_byte(k, j);
+                    for (size_t j = 0; j < kScale; ++j) ls[j] = scale_byte(k, j);
+                    cache.insert_split(k, lw.data(), kCode, ls, kScale);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(bad.load() == 0ULL, "64-stripe multithreaded LRU hits are 100% bit-exact");
+    const auto st2 = cache.stats();
+    CHECK(st2.lookups == static_cast<uint64_t>(kThreads) * kIters, "exact concurrent lookup count");
+    CHECK(st2.lookups == st2.hits + st2.misses, "lookups == hits + misses");
+    CHECK(st2.hits > 0ULL && st2.evictions > 0ULL, "concurrent hits and evictions occurred");
+    CHECK(st2.entries <= cache.capacity(), "entries never exceed capacity");
+    cache.close();
+}
+
+void test_odirect_parity_pinned_scales_and_fallback() {
+    bool has_odirect = false;
+    const std::string dir = find_odirect_dir(has_odirect);
+    std::printf("ds4_engram_io_test: test dir=%s (real O_DIRECT=%s)\n", dir.c_str(), has_odirect ? "yes" : "no");
+
+    // 1. Test EngramIo with unaligned safetensors-like offsets (664, 672), unaligned row sizes (96, 210, 256),
+    //    cross-4KiB boundaries, EOF tail rows, zero-mmap O_DIRECT mode, AND pinned vs unpinned F8_E8M0 scales.
+    for (size_t row_bytes : {size_t{96}, size_t{210}, size_t{256}}) {
+        constexpr uint64_t kRows = 777;
+        const uint64_t kWeightOff = (row_bytes == 256) ? 664ULL : 549ULL;  // intentionally unaligned
+        const size_t kScaleBytes = 8u;                                      // F8_E8M0 for hd=256
+        const uint64_t kScaleOff = kWeightOff + kRows * static_cast<uint64_t>(row_bytes);
+        const uint64_t kFileSize = kScaleOff + kRows * static_cast<uint64_t>(kScaleBytes);  // unaligned EOF!
+
+        std::vector<uint8_t> file_buf(static_cast<size_t>(kFileSize), 0xA5);
+        for (uint64_t r = 0; r < kRows; ++r) {
+            uint8_t* wp = file_buf.data() + static_cast<size_t>(kWeightOff + r * row_bytes);
+            for (size_t j = 0; j < row_bytes; ++j) wp[j] = weight_byte(r, j);
+            uint8_t* sp = file_buf.data() + static_cast<size_t>(kScaleOff + r * kScaleBytes);
+            for (size_t j = 0; j < kScaleBytes; ++j) sp[j] = scale_byte(r, j);
+        }
+
+        const std::string tag = "combo_" + std::to_string(row_bytes) + ".bin";
+        const std::string fpath = make_temp_path(dir, tag.c_str());
+        {
+            std::ofstream f(fpath, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(file_buf.data()), static_cast<std::streamsize>(file_buf.size()));
+            CHECK(f.good(), "wrote synthetic safetensors-like Engram file");
+        }
+
+        // Compare unpinned O_DIRECT (no mmap!) vs pinned-scales O_DIRECT (no mmap!) vs raw reference bytes.
+        for (bool pin_scales : {false, true}) {
+            EngramIo io;
+            EngramIo::Config cfg;
+            cfg.mmap_table = nullptr;  // verify O_DIRECT works with ZERO mmap of weight file!
+            cfg.table_bytes = kRows * static_cast<uint64_t>(row_bytes);
+            cfg.total_rows = kRows;
+            cfg.row_bytes = row_bytes;
+            cfg.table_path = fpath;
+            cfg.table_base_off = kWeightOff;
+            cfg.mmap_scale = nullptr;
+            cfg.scale_bytes = kRows * static_cast<uint64_t>(kScaleBytes);
+            cfg.scale_row_bytes = kScaleBytes;
+            cfg.scale_path = fpath;
+            cfg.scale_base_off = kScaleOff;
+            cfg.request_direct = true;
+            cfg.request_direct_scales = true;
+            cfg.pin_scales = pin_scales;
+            cfg.lru_budget_bytes = 64ULL * 1024ULL;  // small bounded LRU to exercise misses + evictions
+
+            std::string err;
+            CHECK(io.init(cfg, &err), err.empty() ? "init EngramIo failed" : err.c_str());
+            if (has_odirect) {
+                CHECK(io.direct_active(), "real Linux O_DIRECT active on disk FS");
+                CHECK(!io.odirect_refused(), "no O_DIRECT refusal on disk FS");
+                if (pin_scales) {
+                    CHECK(io.scales_pinned(), "scales pinned in anon RAM");
+                    CHECK(io.pinned_scale_bytes() == kRows * kScaleBytes, "exact pinned scale bytes");
+                    CHECK(!io.scale_direct_active(), "no scale O_DIRECT fd opened when scales are pinned");
+                }
+            }
+
+            std::atomic<int> bad{0};
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 8; ++t) {
+                threads.emplace_back([&, t]() {
+                    std::vector<uint8_t> dst(row_bytes);
+                    uint8_t sc[kScaleBytes];
+                    for (int iter = 0; iter < 3; ++iter) {
+                        for (uint64_t i = 0; i < kRows; ++i) {
+                            const uint64_t r = (i * 19ULL + static_cast<uint64_t>(t) * 11ULL) % kRows;
+                            io.fetch(r, dst.data(), sc);
+                            const uint8_t* wref = file_buf.data() + static_cast<size_t>(kWeightOff + r * row_bytes);
+                            const uint8_t* sref = file_buf.data() + static_cast<size_t>(kScaleOff + r * kScaleBytes);
+                            if (std::memcmp(dst.data(), wref, row_bytes) != 0 ||
+                                std::memcmp(sc, sref, kScaleBytes) != 0) {
+                                bad.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+
+            CHECK(bad.load() == 0, "EngramIo O_DIRECT + LRU + pinned/unpinned scale parity is 100% bit-exact");
+            const auto st = io.stats();
+            CHECK(st.lookups == 8ULL * 3ULL * kRows, "total lookups match");
+            CHECK(st.hits > 0ULL, "LRU served hits");
+            if (has_odirect) {
+                CHECK(st.direct_reads > 0ULL, "O_DIRECT actually issued unbuffered reads");
+                CHECK(st.mmap_reads == 0ULL && st.pread_reads == 0ULL, "zero fallback reads when O_DIRECT active");
+            }
+            if (pin_scales) {
+                CHECK(st.pinned_scale_hits == st.misses, "every miss read scales from pinned RAM (0 disk scale IOPS)");
+            }
+            io.close();
+        }
+        std::remove(fpath.c_str());
+    }
+
+    // 2. Test multi-chunk (>16 MiB) PinnedScaleBuffer loader at unaligned offset (664) to exercise chunk seams,
+    //    plus EgReader integration proving exact parity and HALF disk IOPS (1 read/row instead of 2).
+    {
+        constexpr size_t kWeightBytes = 256;
+        constexpr size_t kScaleBytes = 8;
+        constexpr uint64_t kRows = 2200000ULL;  // 2.2M rows -> 17.6 MB of scales (> 16 MiB kLoadChunk!)
+        constexpr uint64_t kScaleOff = 664ULL;
+        const uint64_t kScaleTotal = kRows * kScaleBytes;
+        const uint64_t kSmallWeightOff = 664ULL + kScaleTotal + 37ULL;  // unaligned after scales
+        constexpr uint64_t kWeightRows = 512ULL;
+        const uint64_t kFileTotal = kSmallWeightOff + kWeightRows * kWeightBytes;
+
+        const std::string spath = make_temp_path(dir, "multichunk_scales.bin");
+        {
+            std::ofstream f(spath, std::ios::binary | std::ios::trunc);
+            std::vector<uint8_t> hdr(static_cast<size_t>(kScaleOff), 0xCC);
+            f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+
+            // Stream 17.6 MB of deterministic scale rows without holding redundant huge buffers.
+            std::vector<uint8_t> chunk(1u << 20);
+            uint64_t row = 0;
+            while (row < kRows) {
+                const uint64_t batch = (std::min)(kRows - row, static_cast<uint64_t>(chunk.size() / kScaleBytes));
+                for (uint64_t i = 0; i < batch; ++i) {
+                    for (size_t j = 0; j < kScaleBytes; ++j)
+                        chunk[static_cast<size_t>(i) * kScaleBytes + j] = scale_byte(row + i, j);
+                }
+                f.write(reinterpret_cast<const char*>(chunk.data()),
+                        static_cast<std::streamsize>(batch * kScaleBytes));
+                row += batch;
+            }
+            std::vector<uint8_t> gap(37u, 0xEE);
+            f.write(reinterpret_cast<const char*>(gap.data()), static_cast<std::streamsize>(gap.size()));
+
+            std::vector<uint8_t> wbuf(static_cast<size_t>(kWeightRows * kWeightBytes));
+            for (uint64_t r = 0; r < kWeightRows; ++r)
+                for (size_t j = 0; j < kWeightBytes; ++j)
+                    wbuf[static_cast<size_t>(r) * kWeightBytes + j] = weight_byte(r, j);
+            f.write(reinterpret_cast<const char*>(wbuf.data()), static_cast<std::streamsize>(wbuf.size()));
+            CHECK(f.good(), "wrote >16 MiB multi-chunk scale test file");
+        }
+
+        // Error checks on PinnedScaleBuffer::load
+        {
+            PinnedScaleBuffer bad_buf;
+            std::string berr;
+            const uint64_t over_eof = ((kFileTotal - kScaleOff + kScaleBytes) / kScaleBytes) * kScaleBytes;
+            CHECK(!bad_buf.load(spath, 0, kScaleOff, over_eof, kScaleBytes, true, berr),
+                  "rejects scale range exceeding available file bytes");
+            CHECK(!bad_buf.load(spath, 0, kScaleOff, 13ULL, kScaleBytes, true, berr),
+                  "rejects non-multiple of row_bytes");
+            CHECK(!bad_buf.load(spath, 0, kFileTotal, 8ULL, kScaleBytes, true, berr),
+                  "rejects offset at EOF");
+        }
+
+        // Verify multi-chunk PinnedScaleBuffer parity across start, 16 MiB seam, and final row.
+        PinnedScaleBuffer ps;
+        std::string perr;
+        CHECK(ps.load(spath, 0, kScaleOff, kScaleTotal, kScaleBytes, true, perr),
+              perr.empty() ? "load >16 MiB PinnedScaleBuffer failed" : perr.c_str());
+        CHECK(ps.bytes() == kScaleTotal && ps.total_rows() == kRows, "exact pinned scale byte & row count");
+        if (has_odirect) CHECK(ps.loaded_direct(), "scale tensor loaded via chunked O_DIRECT");
+
+        const uint64_t seam_row = PinnedScaleBuffer::kLoadChunk / kScaleBytes;
+        const uint64_t probe_rows[] = {0ULL, 1ULL, 511ULL, seam_row - 2ULL, seam_row - 1ULL, seam_row,
+                                       seam_row + 1ULL, kRows - 2ULL, kRows - 1ULL};
+        uint8_t got[kScaleBytes];
+        for (uint64_t r : probe_rows) {
+            CHECK(ps.copy_row(r, got), "copy_row succeeds");
+            for (size_t j = 0; j < kScaleBytes; ++j) CHECK(got[j] == scale_byte(r, j), "pinned scale byte matches");
+        }
+        ps.close();
+
+        // Verify EgReader with Linux O_DIRECT + pinned scales vs unpinned scales (exact parity + 50% disk IOPS!).
+        EgReader rd_pinned, rd_unpinned;
+        CHECK(rd_pinned.pin_scale_range(spath, 0, kScaleOff, kScaleTotal, kScaleBytes, true, perr),
+              "EgReader::pin_scale_range succeeds");
+        CHECK(rd_pinned.pinned_scale_count() == 1u && rd_pinned.pinned_scale_bytes() == kScaleTotal,
+              "EgReader pinned scale accounting");
+
+        const std::vector<std::string> paths = {spath};
+        const std::vector<char> want_direct = {1};
+        const std::vector<uint64_t> probe_offs = {kSmallWeightOff};
+        const std::vector<size_t> probe_lens = {kWeightBytes};
+        const size_t act_pin = rd_pinned.enable_linux_odirect(paths, want_direct, probe_offs, probe_lens);
+        const size_t act_unpin = rd_unpinned.enable_linux_odirect(paths, want_direct, probe_offs, probe_lens);
+        if (has_odirect) {
+            CHECK(act_pin == 1u && act_unpin == 1u, "EgReader Linux O_DIRECT active on both readers");
+        }
+        rd_pinned.start(paths, 4);
+        rd_unpinned.start(paths, 4);
+
+        std::vector<uint8_t> dst_pin(static_cast<size_t>(kWeightRows * kWeightBytes), 0);
+        std::vector<uint8_t> sc_pin(static_cast<size_t>(kWeightRows * kScaleBytes), 0);
+        std::vector<uint8_t> dst_unpin(static_cast<size_t>(kWeightRows * kWeightBytes), 0);
+        std::vector<uint8_t> sc_unpin(static_cast<size_t>(kWeightRows * kScaleBytes), 0);
+
+        EgBatch b_pin, b_unpin;
+        for (uint64_t r = 0; r < kWeightRows; ++r) {
+            // Pick scale rows spread across start, 16 MiB seam, and tail.
+            const uint64_t srow = (r * 4289ULL) % kRows;
+            EgRead q;
+            q.file = 0;
+            q.off = kSmallWeightOff + r * kWeightBytes;
+            q.n = static_cast<uint32_t>(kWeightBytes);
+            q.file2 = 0;
+            q.off2 = kScaleOff + srow * kScaleBytes;
+            q.n2 = static_cast<uint32_t>(kScaleBytes);
+            q.key = r * 8ULL;
+
+            q.dst = dst_pin.data() + static_cast<size_t>(r * kWeightBytes);
+            q.scales = sc_pin.data() + static_cast<size_t>(r * kScaleBytes);
+            b_pin.reads.push_back(q);
+
+            q.dst = dst_unpin.data() + static_cast<size_t>(r * kWeightBytes);
+            q.scales = sc_unpin.data() + static_cast<size_t>(r * kScaleBytes);
+            b_unpin.reads.push_back(q);
+        }
+
+        rd_pinned.submit(b_pin);
+        rd_unpinned.submit(b_unpin);
+        rd_pinned.wait(b_pin);
+        rd_unpinned.wait(b_unpin);
+
+        for (size_t i = 0; i < kWeightRows; ++i) {
+            CHECK(b_pin.ok[i] == 1 && b_unpin.ok[i] == 1, "all EgReader batch reads succeeded");
+        }
+        CHECK(dst_pin == dst_unpin, "pinned vs unpinned weight bytes are 100% bit-identical");
+        CHECK(sc_pin == sc_unpin, "pinned vs unpinned scale bytes are 100% bit-identical");
+        for (uint64_t r = 0; r < kWeightRows; ++r) {
+            const uint64_t srow = (r * 4289ULL) % kRows;
+            for (size_t j = 0; j < kWeightBytes; ++j)
+                CHECK(dst_pin[static_cast<size_t>(r * kWeightBytes + j)] == weight_byte(r, j), "weight matches truth");
+            for (size_t j = 0; j < kScaleBytes; ++j)
+                CHECK(sc_pin[static_cast<size_t>(r * kScaleBytes + j)] == scale_byte(srow, j), "scale matches truth");
+        }
+
+        // Verify IOPS reduction: pinned reader did 0 disk reads for scales (1 disk read/row vs 2 disk reads/row!).
+        CHECK(rd_pinned.pinned_scale_hits() == kWeightRows, "all scale lookups served from pinned RAM");
+        CHECK(rd_unpinned.pinned_scale_hits() == 0ULL, "unpinned reader had 0 pinned scale hits");
+        const uint64_t disk_pin = rd_pinned.direct_reads() + rd_pinned.buffered_reads();
+        const uint64_t disk_unpin = rd_unpinned.direct_reads() + rd_unpinned.buffered_reads();
+        CHECK(disk_pin == kWeightRows, "pinned reader issued exactly 1 disk read per row (weights only)");
+        CHECK(disk_unpin == 2ULL * kWeightRows, "unpinned reader issued 2 disk reads per row (weights + scales)");
+        if (has_odirect) {
+            CHECK(rd_pinned.direct_reads() == kWeightRows && rd_pinned.buffered_reads() == 0ULL,
+                  "pinned O_DIRECT reader used 100% O_DIRECT with 0 buffered fallback");
+            CHECK(rd_unpinned.direct_reads() == 2ULL * kWeightRows && rd_unpinned.buffered_reads() == 0ULL,
+                  "unpinned O_DIRECT reader used 100% O_DIRECT with 0 buffered fallback");
+        }
+
+        // Also test submit_zones with pinned scales + O_DIRECT (>= 4096 rows to engage zone planner!).
+        {
+            constexpr size_t kZoneRows = 4200;
+            std::vector<uint8_t> zdst(kZoneRows * kWeightBytes, 0);
+            std::vector<uint8_t> zsc(kZoneRows * kScaleBytes, 0);
+            EgBatch zb;
+            for (size_t i = 0; i < kZoneRows; ++i) {
+                const uint64_t r = (i * 37ULL) % kWeightRows;
+                const uint64_t srow = (r * 4289ULL) % kRows;
+                EgRead q;
+                q.file = 0;
+                q.off = kSmallWeightOff + r * kWeightBytes;
+                q.n = static_cast<uint32_t>(kWeightBytes);
+                q.file2 = 0;
+                q.off2 = kScaleOff + srow * kScaleBytes;
+                q.n2 = static_cast<uint32_t>(kScaleBytes);
+                q.key = r * 8ULL;  // intentionally contains duplicates to exercise dedup too!
+                q.dst = zdst.data() + i * kWeightBytes;
+                q.scales = zsc.data() + i * kScaleBytes;
+                zb.reads.push_back(q);
+            }
+            rd_pinned.submit_zones(zb, 64u << 10);
+            rd_pinned.wait(zb);
+            for (const auto& d : zb.dups) {
+                const EgRead& canon = zb.reads[static_cast<size_t>(d.first)];
+                CHECK(zb.ok[static_cast<size_t>(d.first)] == 1, "zone canonical read ok");
+                std::memcpy(d.second.first, canon.dst, kWeightBytes);
+                std::memcpy(d.second.second, canon.scales, kScaleBytes);
+            }
+            for (size_t i = 0; i < kZoneRows; ++i) {
+                const uint64_t r = (i * 37ULL) % kWeightRows;
+                const uint64_t srow = (r * 4289ULL) % kRows;
+                CHECK(zb.ok[i] == 1 || zb.ok[i] == 2, "zone read ok or dedup");
+                for (size_t j = 0; j < kWeightBytes; ++j)
+                    CHECK(zdst[i * kWeightBytes + j] == weight_byte(r, j), "zone weight exact");
+                for (size_t j = 0; j < kScaleBytes; ++j)
+                    CHECK(zsc[i * kScaleBytes + j] == scale_byte(srow, j), "zone pinned scale exact");
+            }
+        }
+
+        rd_pinned.stop();
+        rd_unpinned.stop();
+        std::remove(spath.c_str());
+    }
+
+    // 3. Test O_DIRECT fallback cleanly when O_DIRECT is refused (e.g. tmpfs /tmp on Linux or unopenable path).
+    {
+        constexpr uint64_t kRows = 64;
+        constexpr size_t kRowBytes = 256;
+        constexpr size_t kScaleBytes = 8;
+        std::vector<uint8_t> table(kRows * kRowBytes);
+        std::vector<uint8_t> scales(kRows * kScaleBytes);
+        for (uint64_t r = 0; r < kRows; ++r) {
+            for (size_t j = 0; j < kRowBytes; ++j) table[r * kRowBytes + j] = weight_byte(r, j);
+            for (size_t j = 0; j < kScaleBytes; ++j) scales[r * kScaleBytes + j] = scale_byte(r, j);
+        }
+
+        // Case A: nonexistent table_path with valid mmap_table -> O_DIRECT refused at init, falls back to mmap!
+        EngramIo io;
+        EngramIo::Config cfg;
+        cfg.mmap_table = table.data();
+        cfg.table_bytes = table.size();
+        cfg.total_rows = kRows;
+        cfg.row_bytes = kRowBytes;
+        cfg.table_path = "/nonexistent_maya_engram_odirect_fallback_test.bin";
+        cfg.mmap_scale = scales.data();
+        cfg.scale_bytes = scales.size();
+        cfg.scale_row_bytes = kScaleBytes;
+        cfg.request_direct = true;
+        cfg.lru_budget_bytes = 0ULL;
+
+        CHECK(io.init(cfg), "init succeeds with O_DIRECT fallback to mmap");
+        CHECK(!io.direct_active(), "O_DIRECT inactive after refusal");
+#if defined(__linux__)
+        CHECK(io.odirect_refused(), "odirect_refused flagged on Linux refusal");
+#endif
+        std::vector<uint8_t> dst(kRowBytes);
+        uint8_t sc[kScaleBytes];
+        for (uint64_t r = 0; r < kRows; ++r) {
+            io.fetch(r, dst.data(), sc);
+            CHECK(std::memcmp(dst.data(), table.data() + r * kRowBytes, kRowBytes) == 0, "mmap fallback weight exact");
+            CHECK(std::memcmp(sc, scales.data() + r * kScaleBytes, kScaleBytes) == 0, "mmap fallback scale exact");
+        }
+        CHECK(io.stats().mmap_reads == kRows && io.stats().direct_reads == 0ULL, "all reads used mmap fallback");
+        io.close();
+
+#if defined(__linux__)
+        // Case B: file on /tmp (tmpfs on kdesk -> EINVAL for O_DIRECT) falls back cleanly to buffered pread!
+        const std::string tpath = make_temp_path("/tmp", "tmpfs_fallback.bin");
+        {
+            std::ofstream f(tpath, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(table.data()), static_cast<std::streamsize>(table.size()));
+        }
+        EgReader rd;
+        (void) rd.enable_linux_odirect({tpath}, {1}, {0ULL}, {kRowBytes});
+        rd.start({tpath}, 2);
+        std::vector<uint8_t> out(kRows * kRowBytes, 0);
+        EgBatch b;
+        for (uint64_t r = 0; r < kRows; ++r) {
+            EgRead q;
+            q.file = 0;
+            q.off = r * kRowBytes;
+            q.n = static_cast<uint32_t>(kRowBytes);
+            q.dst = out.data() + r * kRowBytes;
+            b.reads.push_back(q);
+        }
+        rd.submit(b);
+        rd.wait(b);
+        for (size_t i = 0; i < kRows; ++i) CHECK(b.ok[i] == 1, "tmpfs fallback EgReader read succeeded");
+        CHECK(out == table, "tmpfs fallback EgReader bytes 100% bit-exact");
+        rd.stop();
+        std::remove(tpath.c_str());
+#endif
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_env_parsers_and_eg_threads();
+    test_64bit_lru_sizing_48gb_and_beyond();
+    test_zero_ram_lru_disabled();
+    test_exact_8way_lru_and_64stripe_stress();
+    test_odirect_parity_pinned_scales_and_fallback();
+    if (g_fail != 0) {
+        std::fprintf(stderr, "ds4_engram_io_test: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    std::printf("ds4_engram_io_test: PASS\n");
+    return 0;
+}
