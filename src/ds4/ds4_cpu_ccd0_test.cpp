@@ -7,8 +7,12 @@
 //      decay-driven replacement, and duplicate-expert batch consistency.
 //   4. Pool::run_tiered tier isolation (warm strictly on tier 0, cold strictly on tier 1 unless spill_to_0).
 //   5. Bit-exact numerical parity between baseline exl3_experts (DS4_CPU_CCD0_WARM=0) and
-//      exl3_experts_ccd0 (DS4_CPU_CCD0_WARM=1) across steps & flow, split & uncut, k2 = 4/5/6,
+//      exl3_experts_ccd0 (DS4_CPU_CCD0_WARM=1/4/5) across steps & flow, split & uncut, k2 = 4/5/6,
 //      warm-only, cold-only (isolated & spilled), mixed warm+cold, and duplicate experts in one call.
+//   6. MXFP4 CCD0 SLOTS=4 lifecycle, ordered batch classification, tier isolation across WARM=1/4/5
+//      and modes 2/3, and deterministic bit-exact parity for WARM=0 vs WARM=1/4/5 across ne=1..32,
+//      T=1..kWin, flow on/off, ord null/non-null, band_q true/false, act_copy, lpt, wave, lim,
+//      xq_extra, ExpertStore src overrides, and single-tier fallback.
 #include "ds4_cpu_ccd0.hpp"
 
 #include <algorithm>
@@ -22,7 +26,9 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -550,14 +556,563 @@ static void test_exl3_bit_exact_parity() {
     expect(cases > 0 && diffs == 0, "all EXL3 CCD0 parity cases bit-exact");
 }
 
+namespace {
+
+struct SynthMxModel {
+    int E = 0, FF = 0, kExp = 0;
+    size_t gr = 0, dr = 0, w_gu = 0, w_d = 0, w_exp = 0;
+    std::vector<uint8_t> weights;
+
+    SynthMxModel(int e_dim, int ff_dim, int n_exp, uint32_t seed) : E(e_dim), FF(ff_dim), kExp(n_exp) {
+        gr = (size_t) (E / 32) * 17;
+        dr = (size_t) (FF / 32) * 17;
+        w_gu = (size_t) FF * gr;
+        w_d = (size_t) E * dr;
+        w_exp = 2 * w_gu + w_d;
+        weights.resize((size_t) kExp * w_exp);
+        uint32_t s = seed;
+        auto next_u8 = [&]() -> uint8_t {
+            s = s * 1664525u + 1013904223u;
+            return (uint8_t) (s >> 24);
+        };
+        for (size_t i = 0; i < weights.size(); ++i) weights[i] = next_u8();
+        // Set E8M0 scales in a well-conditioned finite range [118, 125] (2^-10 .. 2^-3) to avoid overflow/NaN.
+        for (size_t b = 0; b < weights.size() / 17; ++b) {
+            weights[b * 17] = (uint8_t) (118 + (next_u8() % 8));
+        }
+    }
+
+    const uint8_t* mat(int e, int r) const {
+        const uint8_t* base = weights.data() + (size_t) e * w_exp;
+        if (r == 0) return base;
+        if (r == 1) return base + w_gu;
+        return base + 2 * w_gu;
+    }
+};
+
+struct MxScratch {
+    int E = 0, FF = 0, kWin = 0, S = 0;
+    size_t xa = 0, ha = 0;
+    std::vector<uint8_t> xq, hq, xq_extra;
+    std::vector<float> xhd, yd;
+
+    MxScratch(int e_dim, int ff_dim, int k_win, int slots) : E(e_dim), FF(ff_dim), kWin(k_win), S(slots) {
+        xa = gguf::mx_act_bytes(E);
+        ha = gguf::mx_act_bytes(FF);
+        xq.resize((size_t) kWin * xa);
+        hq.resize((size_t) S * ha);
+        xq_extra.resize((size_t) S * xa);
+        xhd.resize((size_t) S * FF);
+        yd.resize((size_t) S * E);
+    }
+
+    void poison() {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        std::fill(xq.begin(), xq.end(), (uint8_t) 0xA5);
+        std::fill(hq.begin(), hq.end(), (uint8_t) 0x5A);
+        std::fill(xq_extra.begin(), xq_extra.end(), (uint8_t) 0xC3);
+        std::fill(xhd.begin(), xhd.end(), nan);
+        std::fill(yd.begin(), yd.end(), nan);
+    }
+
+    MxLane lane(float lim, bool band_q, bool act_copy, bool lpt_on, bool wave_on) {
+        MxLane c;
+        c.E = E;
+        c.FF = FF;
+        c.slots = S;
+        c.k_win = kWin;
+        c.lim = lim;
+        c.band_q = band_q;
+        c.act_copy = act_copy;
+        c.lpt_on = lpt_on;
+        c.wave_on = wave_on;
+        c.xq = xq.data();
+        c.hq = hq.data();
+        c.xq_extra = xq_extra.data();
+        c.xhd = xhd.data();
+        c.yd = yd.data();
+        return c;
+    }
+};
+
+}  // namespace
+
+static void test_warm_tracker_slots4_mxfp4() {
+    // MXFP4 expert ~18.8 MB -> SLOTS=4 (~75.2 MB < 96 MiB CCD0 L3 V-Cache on 9950X3D).
+    Ccd0Config cfg;
+    cfg.enabled = true;
+    cfg.mode = Ccd0Mode::WarmPlusShard;
+    cfg.slots = 4;
+    cfg.decay_every = 16;
+    cfg.admit_min = 2.0f;
+    cfg.promote_margin = 1.0f;
+    cfg.seed_profile = true;
+    Ccd0WarmTracker tr(cfg);
+
+    // Profile seeding deduplicates and caps strictly at 4 slots.
+    const std::vector<std::pair<int, int>> seeds = {
+        {0, 12}, {1, 34}, {0, 12}, {2, 56}, {3, 78}, {4, 90}, {5, 11}};
+    const int seeded = tr.seed_warm(seeds);
+    expect(seeded == 4 && tr.stats().warm_count == 4, "SLOTS=4 seed_warm deduplicates and caps at 4");
+    expect(tr.is_warm(0, 12) && tr.is_warm(1, 34) && tr.is_warm(2, 56) && tr.is_warm(3, 78) && !tr.is_warm(4, 90),
+           "SLOTS=4 seeded residents exact");
+
+    // Ordered batch classification preserves caller `ord` inside both warm_out and cold_out and handles duplicates.
+    LaneEnt ents[6];
+    ents[0].e = 99; ents[0].n = 1; ents[0].slot0 = 0;  // cold
+    ents[1].e = 12; ents[1].n = 2; ents[1].slot0 = 1;  // warm (layer 0)
+    ents[2].e = 77; ents[2].n = 1; ents[2].slot0 = 3;  // cold (duplicate below)
+    ents[3].e = 12; ents[3].n = 3; ents[3].slot0 = 4;  // warm duplicate (layer 0)
+    ents[4].e = 77; ents[4].n = 2; ents[4].slot0 = 7;  // cold duplicate
+    ents[5].e = 88; ents[5].n = 1; ents[5].slot0 = 9;  // cold
+    const int ord[6] = {5, 3, 4, 0, 1, 2};             // custom lookahead order
+    std::vector<LaneEnt> w, co;
+    tr.classify_and_record_batch(0, ents, 6, w, co, ord);
+    expect(w.size() == 2 && w[0].slot0 == 4 && w[1].slot0 == 1, "ordered classify preserves ord inside warm_out");
+    expect(co.size() == 4 && co[0].slot0 == 9 && co[1].slot0 == 7 && co[2].slot0 == 0 && co[3].slot0 == 3,
+           "ordered classify preserves ord inside cold_out");
+    expect(tr.stats().warm_hits == 2 && tr.stats().cold_misses == 4, "SLOTS=4 warm_hits/cold_misses tracked");
+
+    // 1-hit cold scans never evict any of the 4 warm experts.
+    for (int e = 200; e < 210; ++e) {
+        tr.record(6, e, false);
+        expect(!tr.is_warm(6, e), "SLOTS=4 1-hit scan stays cold");
+    }
+    expect(tr.stats().warm_count == 4, "SLOTS=4 capacity cap holds after cold scans");
+
+    // Pump 4 new hot MXFP4 experts across multiple decay intervals -> old idle 4 evicted, new 4 promoted.
+    for (int round = 0; round < 16; ++round) {
+        for (int e = 100; e < 104; ++e) tr.record(10, e, tr.is_warm(10, e));
+    }
+    expect(tr.stats().decays > 0, "SLOTS=4 decay executed");
+    expect(tr.stats().evictions >= 4 && tr.stats().warm_count == 4, "SLOTS=4 evicted idle set while holding cap 4");
+    for (int e = 100; e < 104; ++e) expect(tr.is_warm(10, e), "SLOTS=4 new hot MXFP4 expert promoted");
+    expect(!tr.is_warm(0, 12) && !tr.is_warm(1, 34) && !tr.is_warm(2, 56) && !tr.is_warm(3, 78),
+           "SLOTS=4 old idle experts demoted");
+}
+
+static void test_mx_tier_isolation() {
+    constexpr int E = 512, FF = 256, kWin = 16, S = 64, kExp = 12;
+    SynthMxModel model(E, FF, kExp, 0xC0FFEE11u);
+    std::mt19937 rs(77);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> x((size_t) kWin * E);
+    for (float& v : x) v = nd(rs);
+
+    Pool pool(7, {}, 200, {0, 0, 0, 1, 1, 1, 1});   // 4 tier-0 (caller + 3), 4 tier-1
+    pool.set_caller_tier(0);
+    const std::thread::id caller_id = std::this_thread::get_id();
+
+    // Probe tier thread IDs directly from pool.run_tiered until every tier-0 and tier-1 thread has registered.
+    std::mutex mu;
+    std::set<std::thread::id> tier0_ids, tier1_ids;
+    for (int attempt = 0;
+         attempt < 200 &&
+         (tier0_ids.size() < (size_t) pool.tier_size(0) || tier1_ids.size() < (size_t) pool.tier_size(1));
+         ++attempt) {
+        std::function<void(int)> f0 = [&](int) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                tier0_ids.insert(std::this_thread::get_id());
+            }
+            std::this_thread::yield();
+        };
+        std::function<void(int)> f1 = [&](int) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                tier1_ids.insert(std::this_thread::get_id());
+            }
+            std::this_thread::yield();
+        };
+        pool.run_tiered(64, f0, 64, f1, false);
+    }
+    expect(tier0_ids.size() == (size_t) pool.tier_size(0) && tier1_ids.size() == (size_t) pool.tier_size(1),
+           "discovered all tier-0 and tier-1 thread IDs");
+    expect(tier0_ids.count(caller_id) == 1 && tier1_ids.count(caller_id) == 0, "caller is in tier 0 only");
+
+    MxScratch sc(E, FF, kWin, S);
+    auto make_tracker = [&](Ccd0Mode mode, int cold_spill, bool warm_0_3) {
+        Ccd0Config cfg;
+        cfg.enabled = true;
+        cfg.mode = mode;
+        cfg.slots = 4;
+        cfg.cold_spill = cold_spill;
+        Ccd0WarmTracker tr(cfg);
+        if (warm_0_3) tr.seed_warm({{0, 0}, {0, 1}, {0, 2}, {0, 3}});
+        return tr;
+    };
+
+    auto run_and_check = [&](const std::vector<LaneEnt>& ents, Ccd0WarmTracker& tr, bool flow,
+                             std::map<int, std::set<int>>& expert_tiers_out, bool& caller_touched_cold_out) {
+        expert_tiers_out.clear();
+        caller_touched_cold_out = false;
+        sc.poison();
+        MxLane lane = sc.lane(10.0f, true, true, true, false);
+        auto part = [&](const LaneEnt& en, int r) -> const uint8_t* {
+            const std::thread::id tid = std::this_thread::get_id();
+            const int tier = tier0_ids.count(tid) ? 0 : (tier1_ids.count(tid) ? 1 : -1);
+            std::lock_guard<std::mutex> lk(mu);
+            expert_tiers_out[en.e].insert(tier);
+            if (en.e >= 4 && tid == caller_id) caller_touched_cold_out = true;
+            return model.mat(en.e, r);
+        };
+        mx_experts_ccd0(lane, x.data(), (size_t) E, ents.data(), (int) ents.size(), part, pool, nullptr, flow, tr, 0);
+    };
+
+    // Mixed batch: warm experts 0, 1 + cold experts 6, 7, 8, 9
+    std::vector<LaneEnt> mixed(6);
+    const int mixed_ids[6] = {0, 6, 1, 7, 8, 9};
+    for (int i = 0; i < 6; ++i) {
+        mixed[i].e = mixed_ids[i];
+        mixed[i].n = 1 + (i % 3);
+        mixed[i].slot0 = i == 0 ? 0 : mixed[i - 1].slot0 + mixed[i - 1].n;
+        for (int t = 0; t < mixed[i].n; ++t) mixed[i].tok[t] = (i * 2 + t) % kWin;
+    }
+
+    // 1. Mode 1 (Split, cold_spill=0): warm strictly tier 0, cold strictly tier 1.
+    for (bool flow : {false, true}) {
+        Ccd0WarmTracker tr = make_tracker(Ccd0Mode::Split, 0, true);
+        std::map<int, std::set<int>> tiers;
+        bool caller_cold = false;
+        run_and_check(mixed, tr, flow, tiers, caller_cold);
+        expect(!caller_cold, "MX Split: caller never touches cold");
+        expect(tiers[0] == std::set<int>({0}) && tiers[1] == std::set<int>({0}), "MX Split: warm strictly tier 0");
+        for (int ce : {6, 7, 8, 9})
+            expect(tiers[ce] == std::set<int>({1}), "MX Split: cold strictly tier 1");
+        expect(tr.stats().warm_hits == 2 && tr.stats().cold_misses == 4 && tr.stats().cold_spills == 0,
+               "MX Split: exact warm/cold stats");
+    }
+
+    // 2. Mode 1 all-cold with cold_spill=0 vs cold_spill=2.
+    std::vector<LaneEnt> all_cold(4);
+    for (int i = 0; i < 4; ++i) {
+        all_cold[i].e = 6 + i;
+        all_cold[i].n = 2;
+        all_cold[i].slot0 = i * 2;
+        all_cold[i].tok[0] = i;
+        all_cold[i].tok[1] = i + 4;
+    }
+    {
+        Ccd0WarmTracker tr0 = make_tracker(Ccd0Mode::Split, 0, true);
+        std::map<int, std::set<int>> tiers;
+        bool caller_cold = false;
+        run_and_check(all_cold, tr0, true, tiers, caller_cold);
+        expect(!caller_cold && tr0.stats().cold_spills == 0, "MX Split cold_spill=0 isolates CCD0");
+        for (int ce : {6, 7, 8, 9}) expect(tiers[ce] == std::set<int>({1}), "MX Split cold_spill=0 all on tier 1");
+
+        Ccd0WarmTracker tr_sp = make_tracker(Ccd0Mode::Split, 2, true);
+        run_and_check(all_cold, tr_sp, true, tiers, caller_cold);
+        expect(tr_sp.stats().cold_spills == 1, "MX Split cold_spill=2 records spill");
+    }
+
+    // 3. Mode 4 (CcdShard): ne==1 strictly tier 1; ne>=2 disjoint whole experts across both tiers, tracker bypassed.
+    {
+        Ccd0WarmTracker tr = make_tracker(Ccd0Mode::CcdShard, 0, false);
+        std::vector<LaneEnt> one(1);
+        one[0].e = 7; one[0].n = 2; one[0].slot0 = 0; one[0].tok[0] = 0; one[0].tok[1] = 1;
+        std::map<int, std::set<int>> tiers;
+        bool caller_cold = false;
+        run_and_check(one, tr, true, tiers, caller_cold);
+        expect(!caller_cold && tiers[7] == std::set<int>({1}), "MX CcdShard ne=1 strictly tier 1");
+
+        run_and_check(mixed, tr, true, tiers, caller_cold);
+        bool used0 = false, used1 = false, shared_any = false;
+        for (const auto& kv : tiers) {
+            if (kv.second.size() > 1) shared_any = true;
+            if (kv.second.count(0)) used0 = true;
+            if (kv.second.count(1)) used1 = true;
+        }
+        expect(!shared_any && used0 && used1, "MX CcdShard ne=6 disjoint whole experts across CCD0 and CCD1");
+        expect(tr.stats().warm_hits == 0 && tr.stats().cold_misses == 0, "MX CcdShard bypasses tracker");
+    }
+
+    // 4. Mode 5 (WarmPlusShard): mixed splits strictly; all-cold ne=1 strictly tier 1; all-cold ne>=2 shards CCD0+CCD1.
+    {
+        Ccd0WarmTracker tr = make_tracker(Ccd0Mode::WarmPlusShard, 0, true);
+        std::map<int, std::set<int>> tiers;
+        bool caller_cold = false;
+        run_and_check(mixed, tr, true, tiers, caller_cold);
+        expect(!caller_cold, "MX WarmPlusShard mixed: caller off cold");
+        expect(tiers[0] == std::set<int>({0}) && tiers[1] == std::set<int>({0}), "MX WarmPlusShard mixed: warm tier 0");
+        for (int ce : {6, 7, 8, 9}) expect(tiers[ce] == std::set<int>({1}), "MX WarmPlusShard mixed: cold tier 1");
+
+        std::vector<LaneEnt> one_cold(1);
+        one_cold[0].e = 10; one_cold[0].n = 1; one_cold[0].slot0 = 0; one_cold[0].tok[0] = 3;
+        run_and_check(one_cold, tr, true, tiers, caller_cold);
+        expect(!caller_cold && tiers[10] == std::set<int>({1}) && tr.stats().cold_spills == 0,
+               "MX WarmPlusShard all-cold ne=1 strictly tier 1 with no spill");
+
+        run_and_check(all_cold, tr, true, tiers, caller_cold);
+        bool used0 = false, used1 = false, shared_any = false;
+        for (const auto& kv : tiers) {
+            if (kv.second.size() > 1) shared_any = true;
+            if (kv.second.count(0)) used0 = true;
+            if (kv.second.count(1)) used1 = true;
+        }
+        expect(!shared_any && used0 && used1 && tr.stats().cold_spills == 1,
+               "MX WarmPlusShard all-cold ne=4 shards whole experts across CCD0 and CCD1");
+    }
+
+    // 5. Modes 2 & 3 (Ccd0Cores / Ccd0Smt): CCD0-only untiered pool runs MXFP4 cleanly with bit-exact parity.
+    {
+        std::vector<float> ref;
+        auto base_part = [&](const LaneEnt& en, int r) -> const uint8_t* { return model.mat(en.e, r); };
+        sc.poison();
+        MxLane lane = sc.lane(10.0f, true, true, true, false);
+        mx_experts_single_node(lane, x.data(), (size_t) E, mixed.data(), (int) mixed.size(), base_part, pool, nullptr,
+                               false);
+        const int rows = mixed.back().slot0 + mixed.back().n;
+        ref.assign(sc.yd.begin(), sc.yd.begin() + (size_t) rows * E);
+
+        for (int n_workers : {3, 7}) {   // simulates Ccd0Cores (4 thr) and Ccd0Smt (8 thr)
+            Pool ccd0_only_pool(n_workers, {}, 200);
+            sc.poison();
+            mx_experts_single_node(lane, x.data(), (size_t) E, mixed.data(), (int) mixed.size(), base_part,
+                                   ccd0_only_pool, nullptr, true);
+            expect(std::memcmp(ref.data(), sc.yd.data(), ref.size() * sizeof(float)) == 0,
+                   "MX Ccd0Cores/Ccd0Smt untiered pool bit-exact parity");
+        }
+    }
+}
+
+static void test_mx_bit_exact_parity() {
+    constexpr int kWin = 16, S = 256, kExp = 36;
+    Pool pool(7, {}, 200, {0, 0, 0, 1, 1, 1, 1});   // 4 tier-0 (caller + 3), 4 tier-1
+    pool.set_caller_tier(0);
+
+    long cases = 0, diffs = 0;
+
+    // Test both standard 256-aligned geometry (exercises AVX2/VNNI/AVX-512 tiers) and non-256-aligned FF=160
+    // (exercises tail row band r1=160 and non-256 down input tier).
+    const std::pair<int, int> shapes[] = {{512, 256}, {256, 160}};
+    for (int si = 0; si < 2; ++si) {
+        const int E = shapes[si].first;
+        const int FF = shapes[si].second;
+        const size_t ldx = (size_t) E + (si == 0 ? 0u : 64u);   // cover contiguous and strided ldx (e.g. kMaxDim)
+        const int kExtraToks = 6;
+        SynthMxModel model(E, FF, kExp, 0x13579BDFu + (uint32_t) si * 97u);
+
+        std::mt19937 rs(2026 + si);
+        std::normal_distribution<float> nd(0.0f, 0.75f);
+        std::vector<float> x((size_t) (kWin + kExtraToks) * ldx, 0.0f);
+        for (int t = 0; t < kWin + kExtraToks; ++t)
+            for (int d = 0; d < E; ++d) x[(size_t) t * ldx + d] = nd(rs);
+
+        MxScratch sc(E, FF, kWin, S);
+        auto part = [&](const LaneEnt& en, int r) -> const uint8_t* {
+            if (en.src[r] != nullptr) return en.src[r];
+            return model.mat(en.e, r);
+        };
+
+        auto check_parity = [&](const std::vector<LaneEnt>& ents, const int* ord, Ccd0Mode mode, bool flow,
+                                bool band_q, bool act_copy, bool lpt_on, bool wave_on, float lim, int cold_spill,
+                                const char* tag) {
+            int rows = 0;
+            for (const LaneEnt& en : ents) rows = std::max(rows, en.slot0 + en.n);
+
+            // Reference baseline: WARM=0 untiered two-step without ord.
+            MxLane ref_lane = sc.lane(lim, true, true, true, false);
+            sc.poison();
+            mx_experts_single_node(ref_lane, x.data(), ldx, ents.data(), (int) ents.size(), part, pool, nullptr, false);
+            std::vector<float> ref(sc.yd.begin(), sc.yd.begin() + (size_t) rows * E);
+
+            // Candidate: WARM=1/4/5 via mx_experts_ccd0 with SLOTS=4.
+            Ccd0Config cfg;
+            cfg.enabled = true;
+            cfg.mode = mode;
+            cfg.slots = 4;
+            cfg.cold_spill = cold_spill;
+            Ccd0WarmTracker tracker(cfg);
+            if (mode != Ccd0Mode::CcdShard) tracker.seed_warm({{0, 0}, {0, 1}, {0, 2}, {0, 3}});
+
+            MxLane cand_lane = sc.lane(lim, band_q, act_copy, lpt_on, wave_on);
+            sc.poison();
+            mx_experts_ccd0(cand_lane, x.data(), ldx, ents.data(), (int) ents.size(), part, pool, ord, flow, tracker,
+                            0);
+            ++cases;
+            if (std::memcmp(ref.data(), sc.yd.data(), ref.size() * sizeof(float)) != 0) {
+                ++diffs;
+                size_t idx = 0;
+                while (idx < ref.size() && std::memcmp(&ref[idx], &sc.yd[idx], 4) == 0) ++idx;
+                std::fprintf(stderr,
+                             "MX PARITY FAIL [%s] shape=(%d,%d) mode=%d ne=%zu flow=%d band_q=%d ord=%d act_copy=%d "
+                             "lpt=%d wave=%d lim=%.1f idx=%zu: ref=%.9g got=%.9g\n",
+                             tag, E, FF, (int) mode, ents.size(), (int) flow, (int) band_q, (int) (ord != nullptr),
+                             (int) act_copy, (int) lpt_on, (int) wave_on, lim, idx, ref[idx], sc.yd[idx]);
+            }
+        };
+
+        // Sweep 1 (on primary 512x256 shape): EVERY ne in 1..32, covering EVERY T in 1..kWin,
+        // WARM=1/4/5, flow on/off, ord null/non-null, band_q true/false.
+        if (si == 0) {
+            for (int ne = 1; ne <= 32; ++ne) {
+                const int T = 1 + ((ne * 5 - 1) % kWin);   // hits every T in 1..16 across ne=1..32
+                std::vector<LaneEnt> ents((size_t) ne);
+                int slot = 0;
+                for (int i = 0; i < ne; ++i) {
+                    // Mix of warm (0..3), cold (4..35), and occasional duplicate experts across entries.
+                    const int e = (i % 5 == 0) ? (i % 4) : (4 + ((i * 7 + ne) % (kExp - 4)));
+                    const int n = std::min(T, 1 + ((i * 3 + ne) % kc::kExl3CpuMaxN));
+                    ents[(size_t) i].e = e;
+                    ents[(size_t) i].n = n;
+                    ents[(size_t) i].slot0 = slot;
+                    for (int k = 0; k < n; ++k) ents[(size_t) i].tok[k] = (i + k * 3) % T;
+                    slot += n;
+                }
+                // Lookahead-style permutation: odd indices first, then reversed even indices.
+                std::vector<int> perm;
+                perm.reserve((size_t) ne);
+                for (int i = 1; i < ne; i += 2) perm.push_back(i);
+                for (int i = (ne - 1) & ~1; i >= 0; i -= 2) perm.push_back(i);
+
+                for (const Ccd0Mode mode : {Ccd0Mode::Split, Ccd0Mode::CcdShard, Ccd0Mode::WarmPlusShard}) {
+                    for (const bool flow : {false, true}) {
+                        // Full cross-product of ord and band_q on representative ne values + alternating on all 1..32.
+                        const bool full = (ne <= 6 || ne == 12 || ne == 16 || ne == 24 || ne == 32);
+                        for (const bool use_ord : {false, true}) {
+                            if (!full && use_ord != ((ne & 1) != 0)) continue;
+                            for (const bool band_q : {true, false}) {
+                                if (!full && band_q != (((ne >> 1) & 1) == 0)) continue;
+                                check_parity(ents, use_ord ? perm.data() : nullptr, mode, flow, band_q, true, true,
+                                             false, 10.0f, 0, "ne-sweep");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Explicit T=1..kWin single-sweep verifying every window size T directly on mixed + all-cold batches.
+            for (int T = 1; T <= kWin; ++T) {
+                std::vector<LaneEnt> ents(6);
+                int slot = 0;
+                for (int i = 0; i < 6; ++i) {
+                    ents[i].e = (i < 2) ? i : (10 + i);
+                    ents[i].n = std::min(T, 1 + (i % kc::kExl3CpuMaxN));
+                    ents[i].slot0 = slot;
+                    for (int k = 0; k < ents[i].n; ++k) ents[i].tok[k] = (T - 1 - k + i) % T;
+                    slot += ents[i].n;
+                }
+                for (const Ccd0Mode mode : {Ccd0Mode::Split, Ccd0Mode::CcdShard, Ccd0Mode::WarmPlusShard})
+                    check_parity(ents, nullptr, mode, true, true, true, true, false, 10.0f, 0, "T-sweep");
+            }
+        }
+
+        // Sweep 2 (both shapes): all-warm, all-cold, mixed + duplicate, xq_extra (tok >= kWin), ExpertStore en.src[r],
+        // act_copy on/off, lpt_on on/off, wave_on on/off (ne=1,2), lim=0 vs 7.0, cold_spill=2, and single-tier fallback.
+        std::vector<std::vector<LaneEnt>> special;
+        {   // 0. single cold entry (tests ne=1, wave_on)
+            std::vector<LaneEnt> b(1);
+            b[0].e = 9; b[0].n = 1; b[0].slot0 = 0; b[0].tok[0] = 5;
+            special.push_back(b);
+        }
+        {   // 1. two all-cold entries (tests ne=2, wave_on, WarmPlusShard all-cold shard)
+            std::vector<LaneEnt> b(2);
+            b[0].e = 11; b[0].n = 3; b[0].slot0 = 0; b[0].tok[0] = 0; b[0].tok[1] = 4; b[0].tok[2] = 9;
+            b[1].e = 12; b[1].n = 1; b[1].slot0 = 3; b[1].tok[0] = 7;
+            special.push_back(b);
+        }
+        {   // 2. all-warm entries with duplicate warm expert across 2 entries
+            std::vector<LaneEnt> b(4);
+            b[0].e = 0; b[0].n = 4; b[0].slot0 = 0;
+            for (int k = 0; k < 4; ++k) b[0].tok[k] = k;
+            b[1].e = 0; b[1].n = 2; b[1].slot0 = 4; b[1].tok[0] = 4; b[1].tok[1] = 5;
+            b[2].e = 1; b[2].n = 1; b[2].slot0 = 6; b[2].tok[0] = 6;
+            b[3].e = 2; b[3].n = 3; b[3].slot0 = 7; b[3].tok[0] = 7; b[3].tok[1] = 8; b[3].tok[2] = 9;
+            special.push_back(b);
+        }
+        {   // 3. mixed warm+cold + xq_extra tokens (>= kWin) + ExpertStore en.src[r] override
+            std::vector<LaneEnt> b(5);
+            b[0].e = 1; b[0].n = 3; b[0].slot0 = 0;
+            b[0].tok[0] = 0; b[0].tok[1] = kWin; b[0].tok[2] = kWin + 2;
+            b[1].e = 8; b[1].n = 4; b[1].slot0 = 3;
+            b[1].tok[0] = kWin; b[1].tok[1] = kWin + 1; b[1].tok[2] = 15; b[1].tok[3] = kWin + 5;
+            // Override b[1].src with expert 15's weights to verify en.src[r] is honored across CCD tiers.
+            b[1].src[0] = model.mat(15, 0);
+            b[1].src[1] = model.mat(15, 1);
+            b[1].src[2] = model.mat(15, 2);
+            b[2].e = 2; b[2].n = 2; b[2].slot0 = 7; b[2].tok[0] = kWin + 3; b[2].tok[1] = 3;
+            b[3].e = 14; b[3].n = 1; b[3].slot0 = 9; b[3].tok[0] = kWin + 4;
+            b[4].e = 14; b[4].n = 2; b[4].slot0 = 10; b[4].tok[0] = 2; b[4].tok[1] = kWin + 4;
+            special.push_back(b);
+        }
+
+        for (size_t bi = 0; bi < special.size(); ++bi) {
+            const auto& b = special[bi];
+            std::vector<int> rev(b.size());
+            for (size_t i = 0; i < b.size(); ++i) rev[i] = (int) (b.size() - 1 - i);
+            for (const Ccd0Mode mode : {Ccd0Mode::Split, Ccd0Mode::CcdShard, Ccd0Mode::WarmPlusShard}) {
+                for (const bool flow : {false, true}) {
+                    for (const bool band_q : {true, false}) {
+                        const bool act_copy = ((bi + (size_t) flow) & 1u) == 0;
+                        const bool lpt_on = ((bi + (size_t) band_q) & 1u) == 0;
+                        const bool wave_on = (b.size() <= 2);
+                        const float lim = ((bi & 1u) == 0) ? 0.0f : 7.0f;
+                        const int spill = (mode == Ccd0Mode::Split && bi == 1) ? 2 : 0;
+                        check_parity(b, nullptr, mode, flow, band_q, act_copy, lpt_on, wave_on, lim, spill, "special");
+                        if (b.size() > 1)
+                            check_parity(b, rev.data(), mode, flow, band_q, !act_copy, !lpt_on, wave_on, lim, spill,
+                                         "special-ord");
+                    }
+                }
+            }
+        }
+
+        // Single-tier fallback regression check + ne==0 no-op check.
+        {
+            Pool single_tier(3, {}, 200, {0, 0, 0});
+            single_tier.set_caller_tier(0);
+            const auto& b = special[3];
+            const int rev[5] = {4, 3, 2, 1, 0};
+            int rows = 0;
+            for (const LaneEnt& en : b) rows = std::max(rows, en.slot0 + en.n);
+            MxLane ref_lane = sc.lane(7.0f, true, true, true, false);
+            sc.poison();
+            mx_experts_single_node(ref_lane, x.data(), ldx, b.data(), (int) b.size(), part, pool, nullptr, false);
+            std::vector<float> ref(sc.yd.begin(), sc.yd.begin() + (size_t) rows * E);
+
+            for (const Ccd0Mode mode : {Ccd0Mode::Split, Ccd0Mode::CcdShard, Ccd0Mode::WarmPlusShard}) {
+                for (const bool flow : {false, true}) {
+                    for (const bool band_q : {true, false}) {
+                        Ccd0Config cfg;
+                        cfg.enabled = true;
+                        cfg.mode = mode;
+                        cfg.slots = 4;
+                        Ccd0WarmTracker tracker(cfg);
+                        tracker.seed_warm({{0, 1}, {0, 2}});
+                        MxLane cand_lane = sc.lane(7.0f, band_q, true, true, false);
+                        sc.poison();
+                        // ne==0 no-op must not touch outputs or crash.
+                        mx_experts_ccd0(cand_lane, x.data(), ldx, b.data(), 0, part, single_tier, rev, flow, tracker,
+                                        0);
+                        mx_experts_ccd0(cand_lane, x.data(), ldx, b.data(), (int) b.size(), part, single_tier, rev,
+                                        flow, tracker, 0);
+                        ++cases;
+                        if (std::memcmp(ref.data(), sc.yd.data(), ref.size() * sizeof(float)) != 0) {
+                            ++diffs;
+                            std::fprintf(stderr, "MX PARITY FAIL single-tier fallback shape=(%d,%d) mode=%d\n", E, FF,
+                                         (int) mode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("mxfp4 parity: %ld cases, %ld diffs (tier %s)\n", cases, diffs, gguf::mx_tier_name(gguf::mx_tier()));
+    expect(cases > 0 && diffs == 0, "all MXFP4 CCD0 parity cases bit-exact");
+}
+
 int main() {
     test_parse_cache_size();
     test_topology_detection();
     test_config_parsing();
     test_warm_tracker();
+    test_warm_tracker_slots4_mxfp4();
     test_shard_entries();
     test_pool_tier_isolation();
     test_exl3_bit_exact_parity();
+    test_mx_tier_isolation();
+    test_mx_bit_exact_parity();
     std::printf("%s\n", g_fail == 0 ? "ds4_cpu_ccd0_test: ok" : "ds4_cpu_ccd0_test: FAIL");
     return g_fail == 0 ? 0 : 1;
 }
