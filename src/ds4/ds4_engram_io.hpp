@@ -1915,6 +1915,9 @@ public:
                                (std::min)(slots_per_iov_raw, static_cast<size_t>(kUringEntries))));
                 const size_t iov_max_bytes = static_cast<size_t>(slots_per_iov) * kUringSlotBytes;
                 std::vector<struct iovec> iovs;
+                if (candidates.empty()) {
+                    fixed_err = EINVAL;
+                }
                 for (size_t try_bytes : candidates) {
                     iovs.clear();
                     size_t off = 0;
@@ -2444,6 +2447,10 @@ private:
         uring_free_fixed_.clear();
         uring_free_unfixed_.clear();
         uring_meta_.clear();
+        if (uring_fd_ >= 0) {
+            ::close(uring_fd_);
+            uring_fd_ = -1;
+        }
         if (uring_pool_ != nullptr) {
             std::free(uring_pool_);
             uring_pool_ = nullptr;
@@ -2463,10 +2470,6 @@ private:
             ::munmap(uring_sq_ptr_, uring_sq_sz_);
             uring_sq_ptr_ = nullptr;
             uring_sq_sz_ = 0;
-        }
-        if (uring_fd_ >= 0) {
-            ::close(uring_fd_);
-            uring_fd_ = -1;
         }
         uring_sq_head_ = uring_sq_tail_ = uring_sq_mask_ = uring_sq_array_ = nullptr;
         uring_cq_head_ = uring_cq_tail_ = uring_cq_mask_ = nullptr;

@@ -11403,7 +11403,7 @@ struct Model::Impl {
                     (eptr != nullptr && eptr == l.gp_pf_eptr_dev) ? l.gp_pf_eptr_pin : nullptr;
                 auto fat_blob = [&](int idx) -> const uint8_t* {
                     if (sa.eptr != nullptr) {
-                        if (fat_eptr_host == nullptr || idx < 0 || idx >= l.n_exp) return nullptr;
+                        if (fat_eptr_host == nullptr || idx < 0 || idx >= std::min(l.pv_n, l.n_exp)) return nullptr;
                         return reinterpret_cast<const uint8_t*>(fat_eptr_host[idx]);
                     }
                     return sa.wbase != nullptr ? sa.wbase + (size_t) (idx - i0) * stride : nullptr;
@@ -27404,7 +27404,8 @@ struct Model::Impl {
             else CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
             if (want_dice_tree) {
                 const size_t n_tree_ent = (size_t) kDiceTreeSlots * (size_t) kDiceTreeK;
-                if (h_dice_tree_rhat == nullptr) {
+                if (d_dice_tree_tok == nullptr || d_dice_tree_rhat == nullptr ||
+                    h_dice_tree_tok == nullptr || h_dice_tree_rhat == nullptr) {
                     std::string ae;
                     const bool ok_d =
                         spec_hmap
@@ -27412,9 +27413,12 @@ struct Model::Impl {
                                (d_dice_tree_rhat != nullptr || hmap(d_dice_tree_rhat, n_tree_ent, ae)))
                             : ((d_dice_tree_tok != nullptr || dalloc(hd, d_dice_tree_tok, n_tree_ent, ae)) &&
                                (d_dice_tree_rhat != nullptr || dalloc(hd, d_dice_tree_rhat, n_tree_ent, ae)));
-                    const bool ok_h = (h_dice_tree_tok != nullptr || halloc(h_dice_tree_tok, n_tree_ent, ae)) &&
-                                      halloc(h_dice_tree_rhat, n_tree_ent, ae);
-                    if (!ok_d || !ok_h) want_dice_tree = false;
+                    const bool ok_h = ok_d &&
+                                      (h_dice_tree_tok != nullptr || halloc(h_dice_tree_tok, n_tree_ent, ae)) &&
+                                      (h_dice_tree_rhat != nullptr || halloc(h_dice_tree_rhat, n_tree_ent, ae));
+                    if (!ok_h || d_dice_tree_tok == nullptr || d_dice_tree_rhat == nullptr ||
+                        h_dice_tree_tok == nullptr || h_dice_tree_rhat == nullptr)
+                        want_dice_tree = false;
                 }
             }
             if (want_dice_tree) {
@@ -27425,6 +27429,7 @@ struct Model::Impl {
                 h_dice_tree_tok[root_off + 3] = -1;
                 if (spec_hmap) {
                     std::memcpy(d_dice_tree_tok + root_off, h_dice_tree_tok + root_off, 4 * sizeof(int));
+                    std::atomic_thread_fence(std::memory_order_release);
                 } else {
                     CK(cudaMemcpyAsync(d_dice_tree_tok + root_off, h_dice_tree_tok + root_off, 4 * sizeof(int),
                                        cudaMemcpyHostToDevice, hd.st));
@@ -27491,6 +27496,7 @@ struct Model::Impl {
             const size_t n_tree_ent = (size_t) kDiceTreeSlots * (size_t) kDiceTreeK;
             if (spec_hmap) {
                 CK(cudaStreamSynchronize(hd.st));
+                std::atomic_thread_fence(std::memory_order_acquire);
                 std::memcpy(h_idx, d_ints, (size_t) (T + 1) * 4);
                 std::memcpy(h_w, d_confv, (size_t) T * 4);
                 if (want_dice_tree) {
@@ -28781,6 +28787,7 @@ struct Model::Impl {
                             dtree.valid = false;
                             return false;
                         }
+                        std::atomic_thread_fence(std::memory_order_acquire);
                         std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) tspec.T * 4);
                     } else {
                         if (cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) tspec.T * 4, cudaMemcpyDeviceToHost,
@@ -38358,7 +38365,7 @@ struct Model::Impl {
             bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
             int max_nsel = 0;
             for (int t = 0; t < T; ++t) max_nsel = std::max(max_nsel, ar.nsel[t]);
-            const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
+            const bool wmma_ok = !ttree && attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                                  (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                       : T >= (attn_wmma_dec >= 2 ? 1 : 2));
             const int sp_mode = wmma_ok ? kAttnWmma : 0;

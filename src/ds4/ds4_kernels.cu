@@ -8560,6 +8560,9 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                    sink, heads, d, scale, out, Finish());
         return;
     }
+    if (heads_per_block == kAttnWmma && a.tree) {
+        heads_per_block = 0;
+    }
     if (heads_per_block == kAttnWmma) {   // (a prompt chunk: the matrix cores where there are, else as 0)
         static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
         if (attn_wmma_now() && heads % 16 == 0) {
