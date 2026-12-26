@@ -7,6 +7,9 @@
 #include "ds4_iq.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_par_exp.h"   // (DS4_LANE_PARITY: the CPU lane's MXFP4 rows reproduce this SwiGLU bit for bit)
+#if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
+#include "ds4_sm120a.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -3080,6 +3083,33 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     k.xh_vec = x16 != nullptr && ((uintptr_t) x16 & 15) == 0 && (ldx & 7) == 0;
     const dim3 grid((unsigned) ((sa.max_rows + BM - 1) / BM), (unsigned) (sa.n_ff / BN), (unsigned) sa.n_exp);
 #if !defined(MAYA_USE_HIP)
+#if defined(MAYA_DS4_HAS_SM120A)
+    if (tc_ok()) {
+        sm120a::MxSetParams mp{};
+        mp.wbase = k.wbase;
+        mp.stride = k.stride;
+        mp.eptr = k.eptr;
+        for (int r = 0; r < 3; ++r) mp.tr[r] = k.tr[r];
+        mp.bounds = k.bounds;
+        mp.row0 = k.row0;
+        mp.n_exp = sa.n_exp;
+        mp.max_rows = sa.max_rows;
+        mp.n_embd = k.n_embd;
+        mp.n_ff = k.n_ff;
+        mp.limit = k.limit;
+        mp.xf = k.xf;
+        mp.idx = k.idx;
+        mp.ldx = k.ldx;
+        mp.h = k.h;
+        mp.ldo = k.ldo;
+        mp.skip_le = k.skip_le;
+        mp.skip_ge = k.skip_ge;
+        if (sm120a::mx_set_gate_up(mp, s)) {
+            check("set_gate_up");
+            return;
+        }
+    }
+#endif
     if (tc_ok()) pdl_launch(mx_set_tc_kernel<true>, grid, kThreads, 0, s, k);
 #else
     if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);
@@ -3164,6 +3194,31 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     k.xh_vec = ((uintptr_t) h16 & 15) == 0 && (ldh & 7) == 0;
     const dim3 grid((unsigned) ((sa.max_rows + BM - 1) / BM), (unsigned) (sa.n_embd / BN), (unsigned) sa.n_exp);
 #if !defined(MAYA_USE_HIP)
+#if defined(MAYA_DS4_HAS_SM120A)
+    if (tc_ok()) {
+        sm120a::MxSetParams mp{};
+        mp.wbase = k.wbase;
+        mp.stride = k.stride;
+        mp.eptr = k.eptr;
+        for (int r = 0; r < 3; ++r) mp.tr[r] = k.tr[r];
+        mp.bounds = k.bounds;
+        mp.row0 = k.row0;
+        mp.n_exp = sa.n_exp;
+        mp.max_rows = sa.max_rows;
+        mp.n_embd = k.n_embd;
+        mp.n_ff = k.n_ff;
+        mp.xh = k.xh;
+        mp.ldx = k.ldx;
+        mp.y = k.y;
+        mp.ldo = k.ldo;
+        mp.skip_le = k.skip_le;
+        mp.skip_ge = k.skip_ge;
+        if (sm120a::mx_set_down(mp, s)) {
+            check("set_down");
+            return;
+        }
+    }
+#endif
     if (tc_ok()) pdl_launch(mx_set_tc_kernel<false>, grid, kThreads, 0, s, k);
 #else
     if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);

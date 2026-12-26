@@ -20,6 +20,9 @@
 #include "../src/ds4/ds4_par_exp.h"
 #include "../src/ds4/ds4_pcie.cuh"
 #include "../src/ds4/ds4_q6k.cuh"
+#if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
+#include "../src/ds4/ds4_sm120a.cuh"
+#endif
 
 #include "ggml.h"   // (the low-bit types' reference values: ggml's own dequantize_row_*)
 
@@ -4157,6 +4160,684 @@ void test_mx_lane(cudaStream_t s) {
     cudaFree(dx), cudaFree(dpw), cudaFree(dpp), cudaFree(dh), cudaFree(dout), cudaFree(E.dev);
 }
 
+#if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
+namespace sm120 = maya::ds4::sm120a;
+
+void test_mx_set_sm120a(cudaStream_t s) {
+    struct ModeGuard {
+        ~ModeGuard() { sm120::mx_set_mode(-1); }
+    } mode_guard;
+    sm120::mx_set_mode(1);
+    if (!sm120::mx_set_ready()) {
+        std::printf("%-44s skip  (non-sm_120a GPU)\n", "sm120a mx_set");
+        return;
+    }
+
+    auto expect_rmse = [](const char* what, const float* got, const double* want, size_t n, double max_rtol,
+                          double rmse_rtol) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(got[i]) || !std::isfinite(want[i])) {
+                ++g_fail;
+                std::printf("%-44s FAIL  not finite (at %zu: %.6g vs %.6g)\n", what, i, (double) got[i], want[i]);
+                return;
+            }
+        }
+        double worst = 0.0, scale = 1e-30, se = 0.0, ss = 1e-30;
+        for (size_t i = 0; i < n; ++i) {
+            scale = std::max(scale, std::fabs(want[i]));
+            ss += want[i] * want[i];
+        }
+        size_t at = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const double d = (double) got[i] - want[i];
+            se += d * d;
+            const double e = std::fabs(d) / scale;
+            if (e > worst) {
+                worst = e;
+                at = i;
+            }
+        }
+        const double rrmse = std::sqrt(se / ss);
+        const bool ok = (worst <= max_rtol) && (rrmse <= rmse_rtol);
+        if (!ok) ++g_fail;
+        std::printf("%-44s %s  relRMSE %.2e maxRel %.2e (at %zu: %.6g vs %.6g)\n", what, ok ? "ok  " : "FAIL", rrmse,
+                    worst, at, (double) got[at], want[at]);
+    };
+
+    // 1. Direct sm120a mx_set across varying M (including 1, 7, 16, 17, 32, 64, 128 and non-multiples) vs FP64 & FP16 ref
+    {
+        const int D = 512, F = 256;
+        const float lim = 10.0f;
+        Experts E = make_experts(D, F, 1);
+        for (int M : {1, 7, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128, 129}) {
+            std::vector<int> bounds{0, M}, idx(M);
+            for (int r = 0; r < M; ++r) idx[r] = (r * 7 + 3) % M;
+            std::vector<float> x((size_t) M * D);
+            for (float& v : x) v = frand();
+            int *db = dev(bounds), *di = dev(idx);
+            float* dx = dev(x);
+            uint16_t* dh = dev(std::vector<uint16_t>((size_t) M * F, 0xffff));
+            float* dy = dev(std::vector<float>((size_t) M * D, 0.0f));
+            CU(cudaMemsetAsync(dy, 0xff, (size_t) M * D * sizeof(float), s));
+
+            sm120::mx_set_mode(1);
+            sm120::MxSetParams mp{};
+            mp.wbase = E.dev;
+            mp.stride = E.blob;
+            for (int r = 0; r < 3; ++r) mp.tr[r] = E.lay.trellis[r];
+            mp.bounds = db;
+            mp.row0 = 0;
+            mp.n_exp = 1;
+            mp.max_rows = M;
+            mp.n_embd = D;
+            mp.n_ff = F;
+            mp.limit = lim;
+            mp.xf = dx;
+            mp.idx = di;
+            mp.ldx = D;
+            mp.h = dh;
+            mp.ldo = F;
+            if (!sm120::mx_set_gate_up(mp, s)) ++g_fail;
+
+            sm120::MxSetParams mpd = mp;
+            mpd.xh = dh;
+            mpd.ldx = F;
+            mpd.y = dy;
+            mpd.ldo = D;
+            if (!sm120::mx_set_down(mpd, s)) ++g_fail;
+            CU(cudaStreamSynchronize(s));
+
+            const auto h_got16 = host(dh, (size_t) M * F);
+            const auto y_got = host(dy, (size_t) M * D);
+            std::vector<float> h_got((size_t) M * F);
+            for (size_t i = 0; i < h_got.size(); ++i) h_got[i] = __half2float(__ushort_as_half(h_got16[i]));
+
+            std::vector<double> want_h((size_t) M * F), want_y((size_t) M * D);
+            for (int r = 0; r < M; ++r) {
+                const float* xr = x.data() + (size_t) idx[r] * D;
+                for (int c = 0; c < F; ++c) {
+                    const double gv = mx_dot(emat(E, 0, 0), D, c, xr);
+                    const double uv = mx_dot(emat(E, 0, 1), D, c, xr);
+                    want_h[(size_t) r * F + c] = swiglu(gv, uv, lim);
+                }
+                for (int c = 0; c < D; ++c)
+                    want_y[(size_t) r * D + c] = mx_dot(emat(E, 0, 2), F, c, h_got.data() + (size_t) r * F);
+            }
+            char what[96];
+            std::snprintf(what, sizeof(what), "sm120a M=%d gate_up vs FP64", M);
+            expect_rmse(what, h_got.data(), want_h.data(), want_h.size(), 5e-3, 2e-3);
+            std::snprintf(what, sizeof(what), "sm120a M=%d down vs FP64", M);
+            expect_rmse(what, y_got.data(), want_y.data(), want_y.size(), 3e-3, 1.5e-3);
+
+            // Also verify 1-pass mode (=2) stays finite and within expected E4M3 tolerance on M=64
+            if (M == 64) {
+                sm120::mx_set_mode(2);
+                if (!sm120::mx_set_gate_up(mp, s) || !sm120::mx_set_down(mpd, s)) ++g_fail;
+                CU(cudaStreamSynchronize(s));
+                const auto h2_16 = host(dh, (size_t) M * F);
+                const auto y2 = host(dy, (size_t) M * D);
+                std::vector<float> h2((size_t) M * F);
+                for (size_t i = 0; i < h2.size(); ++i) h2[i] = __half2float(__ushort_as_half(h2_16[i]));
+                std::vector<double> want_y2((size_t) M * D);
+                for (int r = 0; r < M; ++r)
+                    for (int c = 0; c < D; ++c)
+                        want_y2[(size_t) r * D + c] = mx_dot(emat(E, 0, 2), F, c, h2.data() + (size_t) r * F);
+                expect_rmse("sm120a mode=2 (1-pass) M=64 gate_up", h2.data(), want_h.data(), want_h.size(), 0.15, 0.06);
+                expect_rmse("sm120a mode=2 (1-pass) M=64 down", y2.data(), want_y2.data(), want_y2.size(), 0.10, 0.05);
+                sm120::mx_set_mode(1);
+            }
+            cudaFree(db), cudaFree(di), cudaFree(dx), cudaFree(dh), cudaFree(dy);
+        }
+        cudaFree(E.dev);
+    }
+
+    // 2. Real DeepSeek-V4.1 MXFP4 dimensions: (D=7168, F=2048) & (D=7168, F=4096) — FP16 ref vs DS4_MX_SET_SM120A=1 + FP64 sample
+    for (const auto& cfg : {std::make_tuple(7168, 2048, 17), std::make_tuple(7168, 2048, 64),
+                            std::make_tuple(7168, 2048, 128), std::make_tuple(7168, 4096, 33),
+                            std::make_tuple(7168, 4096, 65)}) {
+        const int D = std::get<0>(cfg), F = std::get<1>(cfg), M = std::get<2>(cfg);
+        const float lim = 10.0f;
+        Experts E = make_experts(D, F, 1);
+        std::vector<int> bounds{0, M}, idx(M);
+        for (int r = 0; r < M; ++r) idx[r] = (r * 13 + 5) % M;
+        std::vector<float> x((size_t) M * D);
+        for (float& v : x) v = frand(0.5f);
+        int *db = dev(bounds), *di = dev(idx);
+        float* dx = dev(x);
+        uint16_t* dh0 = dev(std::vector<uint16_t>((size_t) M * F, 0));
+        uint16_t* dh1 = dev(std::vector<uint16_t>((size_t) M * F, 0));
+        float* dy0 = dev(std::vector<float>((size_t) M * D, 0.0f));
+        float* dy1 = dev(std::vector<float>((size_t) M * D, 0.0f));
+        x3::SetArgs sa{};
+        sa.wbase = E.dev;
+        sa.stride = E.blob;
+        sa.lay = E.lay;
+        sa.n_exp = 1;
+        sa.bounds = db;
+        sa.row0 = 0;
+        sa.max_rows = M;
+        sa.n_embd = D;
+        sa.n_ff = F;
+        sa.limit = lim;
+
+        // Reference FP16 mx_set_tc_kernel (mode=0)
+        sm120::mx_set_mode(0);
+        gg::set_gate_up(sa, dx, D, di, dh0, F, s);
+        gg::set_down(sa, dh0, F, dy0, D, s);
+        // Native sm_120a (mode=1)
+        sm120::mx_set_mode(1);
+        gg::set_gate_up(sa, dx, D, di, dh1, F, s);
+        gg::set_down(sa, dh1, F, dy1, D, s);
+        CU(cudaStreamSynchronize(s));
+
+        const auto h0_16 = host(dh0, (size_t) M * F);
+        const auto h1_16 = host(dh1, (size_t) M * F);
+        const auto y0 = host(dy0, (size_t) M * D);
+        const auto y1 = host(dy1, (size_t) M * D);
+        std::vector<double> ref_h(h0_16.size()), ref_y(y0.size());
+        std::vector<float> got_h(h1_16.size());
+        for (size_t i = 0; i < h0_16.size(); ++i) {
+            ref_h[i] = (double) __half2float(__ushort_as_half(h0_16[i]));
+            got_h[i] = __half2float(__ushort_as_half(h1_16[i]));
+        }
+        for (size_t i = 0; i < y0.size(); ++i) ref_y[i] = (double) y0[i];
+        char what[96];
+        std::snprintf(what, sizeof(what), "sm120a DS4 (%dx%d M=%d) H vs FP16", D, F, M);
+        expect_rmse(what, got_h.data(), ref_h.data(), ref_h.size(), 5e-3, 2e-3);
+        std::snprintf(what, sizeof(what), "sm120a DS4 (%dx%d M=%d) Y vs FP16", D, F, M);
+        expect_rmse(what, y1.data(), ref_y.data(), ref_y.size(), 5e-3, 2e-3);
+
+        // Also check row 0 & last row against exact FP64
+        for (int r : {0, M - 1}) {
+            std::vector<double> fh(F), fy(D);
+            const float* xr = x.data() + (size_t) idx[r] * D;
+            for (int c = 0; c < F; ++c)
+                fh[c] = swiglu(mx_dot(emat(E, 0, 0), D, c, xr), mx_dot(emat(E, 0, 1), D, c, xr), lim);
+            for (int c = 0; c < D; ++c) fy[c] = mx_dot(emat(E, 0, 2), F, c, got_h.data() + (size_t) r * F);
+            std::snprintf(what, sizeof(what), "sm120a DS4 (%dx%d M=%d r%d) H vs FP64", D, F, M, r);
+            expect_rmse(what, got_h.data() + (size_t) r * F, fh.data(), (size_t) F, 5e-3, 2e-3);
+            std::snprintf(what, sizeof(what), "sm120a DS4 (%dx%d M=%d r%d) Y vs FP64", D, F, M, r);
+            expect_rmse(what, y1.data() + (size_t) r * D, fy.data(), (size_t) D, 3e-3, 1.5e-3);
+        }
+        cudaFree(db), cudaFree(di), cudaFree(dx), cudaFree(dh0), cudaFree(dh1), cudaFree(dy0), cudaFree(dy1), cudaFree(E.dev);
+    }
+
+    // 3. Sub-tile K/N tails (K not mult of 128, N not mult of 64), unaligned ldx/ldo, row0 != 0, skip_le / skip_ge
+    {
+        for (const auto& kn : {std::make_pair(32, 33), std::make_pair(96, 65), std::make_pair(160, 96),
+                               std::make_pair(192, 129)}) {
+            const int K = kn.first, N = kn.second, M = 19;
+            const int ldx = K + 1, ldo = N + 3;   // intentionally unaligned strides
+            const size_t w_sz = gg::mx_bytes(N, K);
+            const size_t tr1 = (w_sz + 255u) & ~size_t(255u);
+            std::vector<uint8_t> hblob(tr1 + w_sz, 0);
+            auto w0 = mx_rand(N, K), w1 = mx_rand(N, K);
+            std::memcpy(hblob.data(), w0.data(), w_sz);
+            std::memcpy(hblob.data() + tr1, w1.data(), w_sz);
+            std::vector<float> hx((size_t) M * ldx, 0.0f);
+            for (int r = 0; r < M; ++r)
+                for (int k = 0; k < K; ++k) hx[(size_t) r * ldx + k] = frand();
+            std::vector<int> bounds{5, 5 + M}, idx(M);
+            for (int r = 0; r < M; ++r) idx[r] = M - 1 - r;
+            uint8_t* dblob = dev(hblob);
+            int *db = dev(bounds), *di = dev(idx);
+            float* dx = dev(hx);
+            uint16_t* dh = dev(std::vector<uint16_t>((size_t) M * ldo, 0x7e00));
+            sm120::mx_set_mode(1);
+            sm120::MxSetParams mp{};
+            mp.wbase = dblob;
+            mp.stride = hblob.size();
+            mp.tr[0] = 0;
+            mp.tr[1] = tr1;
+            mp.tr[2] = 0;
+            mp.bounds = db;
+            mp.row0 = 5;
+            mp.n_exp = 1;
+            mp.max_rows = M;
+            mp.n_embd = K;
+            mp.n_ff = N;
+            mp.limit = 7.0f;
+            mp.xf = dx;
+            mp.idx = di;
+            mp.ldx = ldx;
+            mp.h = dh;
+            mp.ldo = ldo;
+            if (!sm120::mx_set_gate_up(mp, s)) ++g_fail;
+            CU(cudaStreamSynchronize(s));
+            const auto h16 = host(dh, (size_t) M * ldo);
+            std::vector<float> got((size_t) M * N);
+            std::vector<double> want((size_t) M * N);
+            bool pad_ok = true;
+            for (int r = 0; r < M; ++r) {
+                const float* xr = hx.data() + (size_t) idx[r] * ldx;
+                for (int c = 0; c < N; ++c) {
+                    got[(size_t) r * N + c] = __half2float(__ushort_as_half(h16[(size_t) r * ldo + c]));
+                    want[(size_t) r * N + c] = swiglu(mx_dot(w0.data(), K, c, xr), mx_dot(w1.data(), K, c, xr), 7.0);
+                }
+                for (int c = N; c < ldo; ++c)
+                    if (h16[(size_t) r * ldo + c] != 0x7e00) pad_ok = false;
+            }
+            if (!pad_ok) {
+                ++g_fail;
+                std::printf("sm120a tail (K=%d N=%d) FAIL  clobbered padding cols\n", K, N);
+            }
+            char what[96];
+            std::snprintf(what, sizeof(what), "sm120a tail (K=%d N=%d unaligned)", K, N);
+            expect_rmse(what, got.data(), want.data(), want.size(), 5e-3, 2e-3);
+
+            // Also test down with non-multiple N and K (using K as n_ff and N as n_embd)
+            std::vector<uint16_t> h_in((size_t) M * ldx, 0);
+            for (int r = 0; r < M; ++r)
+                for (int k = 0; k < K; ++k) h_in[(size_t) r * ldx + k] = __half_as_ushort(__float2half_rn(hx[(size_t) r * ldx + k]));
+            uint16_t* dhin = dev(h_in);
+            float* dy = dev(std::vector<float>((size_t) M * ldo, -999.0f));
+            sm120::MxSetParams mpd = mp;
+            mpd.n_embd = N;
+            mpd.n_ff = K;
+            mpd.xh = dhin;
+            mpd.ldx = ldx;
+            mpd.y = dy;
+            mpd.ldo = ldo;
+            if (!sm120::mx_set_down(mpd, s)) ++g_fail;
+            CU(cudaStreamSynchronize(s));
+            const auto yout = host(dy, (size_t) M * ldo);
+            std::vector<float> ygot((size_t) M * N);
+            std::vector<double> ywant((size_t) M * N);
+            bool ypad_ok = true;
+            for (int r = 0; r < M; ++r) {
+                std::vector<float> hr(K);
+                for (int k = 0; k < K; ++k) hr[k] = __half2float(__ushort_as_half(h_in[(size_t) r * ldx + k]));
+                for (int c = 0; c < N; ++c) {
+                    ygot[(size_t) r * N + c] = yout[(size_t) r * ldo + c];
+                    ywant[(size_t) r * N + c] = mx_dot(w0.data(), K, c, hr.data());
+                }
+                for (int c = N; c < ldo; ++c)
+                    if (yout[(size_t) r * ldo + c] != -999.0f) ypad_ok = false;
+            }
+            if (!ypad_ok) {
+                ++g_fail;
+                std::printf("sm120a down tail (K=%d N=%d) FAIL  clobbered padding cols\n", K, N);
+            }
+            std::snprintf(what, sizeof(what), "sm120a down tail (K=%d N=%d)", K, N);
+            expect_rmse(what, ygot.data(), ywant.data(), ywant.size(), 3e-3, 1.5e-3);
+            cudaFree(dblob), cudaFree(db), cudaFree(di), cudaFree(dx), cudaFree(dh), cudaFree(dhin), cudaFree(dy);
+        }
+
+        // skip_le / skip_ge boundary verification: poison skipped experts and verify they stay untouched
+        const int D = 256, F = 128;
+        Experts E = make_experts(D, F, 4);
+        const std::vector<int> counts{4, 17, 64, 33};   // skip_le=8 skips e0 (4), skip_ge=64 skips e2 (64)
+        std::vector<int> bounds{10};
+        for (int c : counts) bounds.push_back(bounds.back() + c);
+        const int R = bounds.back() - bounds[0];
+        std::vector<int> idx(R);
+        for (int r = 0; r < R; ++r) idx[r] = r;
+        std::vector<float> hx((size_t) R * D);
+        for (float& v : hx) v = frand();
+        int *db = dev(bounds), *di = dev(idx);
+        float* dx = dev(hx);
+        uint16_t* dh = dev(std::vector<uint16_t>((size_t) R * F, 0x7e00));
+        sm120::mx_set_mode(1);
+        sm120::MxSetParams mp{};
+        mp.wbase = E.dev;
+        mp.stride = E.blob;
+        for (int r = 0; r < 3; ++r) mp.tr[r] = E.lay.trellis[r];
+        mp.bounds = db;
+        mp.row0 = 10;
+        mp.n_exp = 4;
+        mp.max_rows = 64;
+        mp.n_embd = D;
+        mp.n_ff = F;
+        mp.limit = 10.0f;
+        mp.xf = dx;
+        mp.idx = di;
+        mp.ldx = D;
+        mp.h = dh;
+        mp.ldo = F;
+        mp.skip_le = 8;
+        mp.skip_ge = 64;
+        if (!sm120::mx_set_gate_up(mp, s)) ++g_fail;
+        CU(cudaStreamSynchronize(s));
+        const auto hh = host(dh, (size_t) R * F);
+        bool skip_ok = true;
+        for (int e = 0; e < 4; ++e) {
+            const int lo = bounds[e] - 10, hi = bounds[e + 1] - 10;
+            const bool should_skip = (hi - lo <= 8) || (hi - lo >= 64);
+            for (int r = lo; r < hi; ++r)
+                for (int c = 0; c < F; ++c) {
+                    const uint16_t v = hh[(size_t) r * F + c];
+                    if (should_skip && v != 0x7e00) skip_ok = false;
+                    if (!should_skip && (v & 0x7c00) == 0x7c00) skip_ok = false;
+                }
+        }
+        if (!skip_ok) ++g_fail;
+        std::printf("%-44s %s\n", "sm120a skip_le=8 skip_ge=64 row0=10", skip_ok ? "ok  " : "FAIL");
+        cudaFree(db), cudaFree(di), cudaFree(dx), cudaFree(dh), cudaFree(E.dev);
+    }
+
+    // 4. Negative, zero, extreme UE8M0 scales (including 0, 1, 10, 240, 254, sanitized 0xFF), extreme activations, limit=0 & limit=7
+    {
+        const int D = 256, F = 128, M = 16;
+        Experts E = make_experts(D, F, 1);
+        const size_t rb_gu = gg::mx_row_bytes(D);
+        // Set varied extreme scales per row on w1/w3:
+        // rows 0..31: tiny weight scale (e=10 -> 2^-118), rows 32..63: huge weight scale (e=240 -> 2^+112),
+        // rows 64..95: normal negative weights (e=123), rows 96..127: e=0,1,254 & 0xFF (sanitized to 0)
+        std::vector<uint8_t> hblob = E.host;
+        for (int m = 0; m < 2; ++m) {
+            uint8_t* mat = hblob.data() + E.lay.trellis[m];
+            for (int r = 0; r < F; ++r) {
+                for (int kb = 0; kb < D / 32; ++kb) {
+                    uint8_t* pb = mat + (size_t) r * rb_gu + (size_t) kb * 17u;
+                    if (r < 32) pb[0] = 10;           // 2^-118
+                    else if (r < 64) pb[0] = 240;     // 2^+112
+                    else if (r < 96) {
+                        pb[0] = 123;
+                        for (int j = 1; j < 17; ++j) pb[j] |= 0x88u;   // all negative E2M1 codes
+                    } else if (r < 112) {
+                        pb[0] = (kb & 1) ? 1 : 0;     // e=0 and e=1 subnormal e8m0_half
+                    } else if (r < 120) {
+                        pb[0] = 254;                  // max finite UE8M0
+                    } else {
+                        pb[0] = 0xff;                 // hardware NaN byte -> must be sanitized to 0!
+                    }
+                }
+            }
+        }
+        CU(cudaMemcpy(E.dev, hblob.data(), hblob.size(), cudaMemcpyHostToDevice));
+        std::vector<float> hx((size_t) M * D, 0.0f);
+        for (int r = 0; r < M; ++r) {
+            for (int k = 0; k < D; ++k) {
+                if (r == 0) hx[(size_t) r * D + k] = 0.0f;                                   // all zeros
+                else if (r == 1) hx[(size_t) r * D + k] = -std::fabs(frand(2.0f));           // all negative
+                else if (r == 2) hx[(size_t) r * D + k] = frand(1.0f) * 0x1p+110f;           // huge x (pairs with e=10 -> ~2^-8)
+                else if (r == 3) hx[(size_t) r * D + k] = frand(1.0f) * 0x1p-115f;           // tiny x (pairs with e=240 -> ~2^-3)
+                else if (r == 4) hx[(size_t) r * D + k] = frand(1.0f) * 0x1p-120f;           // tiny x (pairs with e=254 -> ~2^+6)
+                else if (r == 5) hx[(size_t) r * D + k] = frand(1.0f) * 3.0e38f;             // near FLT_MAX (sb_hi=254 path!)
+                else if (r == 6) hx[(size_t) r * D + k] = (k < 32) ? 0.0f : frand(5.0f);     // mixed zero block + clamping
+                else hx[(size_t) r * D + k] = frand(1.0f);
+            }
+        }
+        std::vector<int> bounds{0, M}, idx(M);
+        for (int r = 0; r < M; ++r) idx[r] = r;
+        int *db = dev(bounds), *di = dev(idx);
+        float* dx = dev(hx);
+        uint16_t* dh = dev(std::vector<uint16_t>((size_t) M * F, 0xffff));
+        sm120::mx_set_mode(1);
+        for (float lim : {7.0f, 0.0f}) {
+            sm120::MxSetParams mp{};
+            mp.wbase = E.dev;
+            mp.stride = E.blob;
+            for (int r = 0; r < 3; ++r) mp.tr[r] = E.lay.trellis[r];
+            mp.bounds = db;
+            mp.row0 = 0;
+            mp.n_exp = 1;
+            mp.max_rows = M;
+            mp.n_embd = D;
+            mp.n_ff = F;
+            mp.limit = lim;
+            mp.xf = dx;
+            mp.idx = di;
+            mp.ldx = D;
+            mp.h = dh;
+            mp.ldo = F;
+            if (!sm120::mx_set_gate_up(mp, s)) ++g_fail;
+            CU(cudaStreamSynchronize(s));
+            const auto hh = host(dh, (size_t) M * F);
+            int bad_zero = 0, bad_ff = 0, bad_nan = 0;
+            for (int r = 0; r < M; ++r) {
+                const float* xr = hx.data() + (size_t) r * D;
+                for (int c = 0; c < F; ++c) {
+                    const uint16_t bits = hh[(size_t) r * F + c];
+                    const float val = __half2float(__ushort_as_half(bits));
+                    if (r == 0 && val != 0.0f) ++bad_zero;
+                    if (c >= 120 && val != 0.0f) ++bad_ff;   // 0xFF scale sanitized to 0 -> exact 0 even at 3e38!
+                    if (c < 120 && std::isnan(val)) {
+                        // Only accept NaN if true FP64 partial products exceed FP32 finite range (> 1e35)
+                        double max_term = 0.0;
+                        for (int k = 0; k < D; ++k) {
+                            const double a0 = std::fabs(mx_val(hblob.data() + E.lay.trellis[0] + (size_t) c * rb_gu, k) * xr[k]);
+                            const double a1 = std::fabs(mx_val(hblob.data() + E.lay.trellis[1] + (size_t) c * rb_gu, k) * xr[k]);
+                            max_term = std::max(max_term, std::max(a0, a1));
+                        }
+                        if (max_term * D < 1e35) ++bad_nan;
+                    }
+                }
+            }
+            // Check exact FP64 agreement on every cross-extreme well-scaled sub-rectangle:
+            // (r=1 all-neg x c=64..95), (r=2 huge 2^110 x c=0..31 e=10), (r=3 tiny 2^-115 x c=32..63 e=240),
+            // (r=4 tiny 2^-120 x c=112..119 e=254), (r=5 near FLT_MAX 3e38 x c=0..31 e=10), (r=6 zero-blk+clamp x c=64..95).
+            std::vector<float> sub_got;
+            std::vector<double> sub_want;
+            auto add_check = [&](int r, int c0, int c1) {
+                const float* xr = hx.data() + (size_t) r * D;
+                for (int c = c0; c < c1; ++c) {
+                    const double gv = mx_dot(hblob.data() + E.lay.trellis[0], D, c, xr);
+                    const double uv = mx_dot(hblob.data() + E.lay.trellis[1], D, c, xr);
+                    const double sw = swiglu(gv, uv, lim);
+                    if (std::fabs(sw) < 60000.0) {
+                        sub_got.push_back(__half2float(__ushort_as_half(hh[(size_t) r * F + c])));
+                        sub_want.push_back(sw);
+                    }
+                }
+            };
+            add_check(1, 64, 96);
+            add_check(2, 0, 32);
+            add_check(3, 32, 64);
+            add_check(5, 0, 32);
+            add_check(6, 64, 96);
+            if (bad_nan != 0 || bad_zero != 0 || bad_ff != 0) {
+                ++g_fail;
+                std::printf("sm120a extreme scales (lim=%.0f) FAIL  bad_nan=%d bad_zero=%d bad_ff=%d\n", lim, bad_nan,
+                            bad_zero, bad_ff);
+            }
+            char what[96];
+            std::snprintf(what, sizeof(what), "sm120a extreme scales (lim=%.0f)", lim);
+            expect_rmse(what, sub_got.data(), sub_want.data(), sub_want.size(), 5e-3, 2e-3);
+            // Separately verify r=4 (x ~ 2^-120 at UE8M0 floor sb=0 x w e=254): ~0.5% accuracy where FP16 gets 0*Inf=NaN
+            sub_got.clear();
+            sub_want.clear();
+            add_check(4, 112, 120);
+            std::snprintf(what, sizeof(what), "sm120a ue8m0-floor 2^-120x2^126 (lim=%.0f)", lim);
+            expect_rmse(what, sub_got.data(), sub_want.data(), sub_want.size(), 1.5e-2, 1e-2);
+        }
+        cudaFree(db), cudaFree(di), cudaFree(dx), cudaFree(dh), cudaFree(E.dev);
+    }
+
+    // 5. Multi-expert heterogeneous batch with BOTH wbase+stride AND indirect eptr != nullptr (Global Pool v2 pattern)
+    {
+        const int D = 512, F = 256, n_exp = 12;
+        const float lim = 10.0f;
+        const std::vector<int> counts{0, 1, 7, 16, 17, 32, 63, 64, 65, 96, 128, 3};
+        Experts E = make_experts(D, F, n_exp);
+        std::vector<int> bounds{0};
+        for (int c : counts) bounds.push_back(bounds.back() + c);
+        const int R = bounds.back();
+        const int NT = 64;
+        std::vector<int> idx(R);
+        for (int r = 0; r < R; ++r) idx[r] = (r * 19 + 7) % NT;
+        std::vector<float> hx((size_t) NT * D);
+        for (float& v : hx) v = frand(0.6f);
+
+        // Indirect eptr table: permute expert pointers and place nullptr for the 0-row slot!
+        std::vector<int> perm(n_exp);
+        for (int e = 0; e < n_exp; ++e) perm[e] = (e * 5 + 3) % n_exp;
+        std::vector<unsigned long long> eptr_h(n_exp, 0ull);
+        for (int e = 0; e < n_exp; ++e)
+            eptr_h[e] = (counts[e] == 0) ? 0ull : (unsigned long long) (E.dev + (size_t) perm[e] * E.blob);
+
+        int *db = dev(bounds), *di = dev(idx);
+        unsigned long long* deptr = dev(eptr_h);
+        float* dx = dev(hx);
+        uint16_t* dh0 = dev(std::vector<uint16_t>((size_t) R * F, 0));
+        uint16_t* dh1 = dev(std::vector<uint16_t>((size_t) R * F, 0));
+        float* dy0 = dev(std::vector<float>((size_t) R * D, 0.0f));
+        float* dy1 = dev(std::vector<float>((size_t) R * D, 0.0f));
+
+        for (bool use_eptr : {false, true}) {
+            x3::SetArgs sa{};
+            sa.wbase = use_eptr ? nullptr : E.dev;
+            sa.stride = use_eptr ? 0 : E.blob;
+            sa.eptr = use_eptr ? deptr : nullptr;
+            sa.lay = E.lay;
+            sa.n_exp = n_exp;
+            sa.bounds = db;
+            sa.row0 = 0;
+            sa.max_rows = 128;
+            sa.n_embd = D;
+            sa.n_ff = F;
+            sa.limit = lim;
+
+            sm120::mx_set_mode(0);
+            gg::set_gate_up(sa, dx, D, di, dh0, F, s);
+            gg::set_down(sa, dh0, F, dy0, D, s);
+
+            sm120::mx_set_mode(1);
+            gg::set_gate_up(sa, dx, D, di, dh1, F, s);
+            gg::set_down(sa, dh1, F, dy1, D, s);
+            CU(cudaStreamSynchronize(s));
+
+            const auto h0_16 = host(dh0, (size_t) R * F);
+            const auto h1_16 = host(dh1, (size_t) R * F);
+            const auto y0 = host(dy0, (size_t) R * D);
+            const auto y1 = host(dy1, (size_t) R * D);
+            std::vector<float> h1((size_t) R * F), tile_h1, tile_y1;
+            std::vector<double> h0_d((size_t) R * F), y0_d((size_t) R * D), tile_want_h, tile_want_y;
+            for (size_t i = 0; i < h1.size(); ++i) {
+                h0_d[i] = (double) __half2float(__ushort_as_half(h0_16[i]));
+                h1[i] = __half2float(__ushort_as_half(h1_16[i]));
+            }
+            for (size_t i = 0; i < y0.size(); ++i) y0_d[i] = (double) y0[i];
+            const int lmax = gg::iq::light_rows(128);
+            bool light_exact = true;
+            for (int e = 0; e < n_exp; ++e) {
+                const int pe = use_eptr ? perm[e] : e;
+                const int cnt = bounds[e + 1] - bounds[e];
+                if (cnt <= lmax) {
+                    // Experts handled by light kernels must remain bit-exact between mode=0 and mode=1
+                    for (int r = bounds[e]; r < bounds[e + 1]; ++r) {
+                        if (std::memcmp(&h0_16[(size_t) r * F], &h1_16[(size_t) r * F], (size_t) F * 2) != 0 ||
+                            std::memcmp(&y0[(size_t) r * D], &y1[(size_t) r * D], (size_t) D * 4) != 0)
+                            light_exact = false;
+                    }
+                    continue;
+                }
+                for (int r = bounds[e]; r < bounds[e + 1]; ++r) {
+                    const float* xr = hx.data() + (size_t) idx[r] * D;
+                    for (int c = 0; c < F; ++c) {
+                        tile_h1.push_back(h1[(size_t) r * F + c]);
+                        tile_want_h.push_back(
+                            swiglu(mx_dot(emat(E, pe, 0), D, c, xr), mx_dot(emat(E, pe, 1), D, c, xr), lim));
+                    }
+                    for (int c = 0; c < D; ++c) {
+                        tile_y1.push_back(y1[(size_t) r * D + c]);
+                        tile_want_y.push_back(mx_dot(emat(E, pe, 2), F, c, h1.data() + (size_t) r * F));
+                    }
+                }
+            }
+            const char* tag = use_eptr ? "eptr" : "wbase";
+            if (!light_exact) {
+                ++g_fail;
+                std::printf("sm120a multi-exp (%s) light handoff FAIL\n", tag);
+            }
+            char what[96];
+            std::snprintf(what, sizeof(what), "sm120a multi-exp (%s) H vs FP16", tag);
+            expect_rmse(what, h1.data(), h0_d.data(), h0_d.size(), 5e-3, 2e-3);
+            std::snprintf(what, sizeof(what), "sm120a multi-exp (%s) Y vs FP16", tag);
+            expect_rmse(what, y1.data(), y0_d.data(), y0_d.size(), 5e-3, 2e-3);
+            std::snprintf(what, sizeof(what), "sm120a multi-exp (%s) tile H vs FP64", tag);
+            expect_rmse(what, tile_h1.data(), tile_want_h.data(), tile_want_h.size(), 5e-3, 2e-3);
+            std::snprintf(what, sizeof(what), "sm120a multi-exp (%s) tile Y vs FP64", tag);
+            expect_rmse(what, tile_y1.data(), tile_want_y.data(), tile_want_y.size(), 3e-3, 1.5e-3);
+        }
+        cudaFree(db), cudaFree(di), cudaFree(deptr), cudaFree(dx), cudaFree(dh0), cudaFree(dh1), cudaFree(dy0),
+            cudaFree(dy1), cudaFree(E.dev);
+    }
+}
+
+void bench_mx_set_sm120a(cudaStream_t s) {
+    struct ModeGuard {
+        ~ModeGuard() { sm120::mx_set_mode(-1); }
+    } mode_guard;
+    sm120::mx_set_mode(1);
+    if (!sm120::mx_set_ready()) {
+        std::printf("bench-sm120a: skipped (non-sm_120a GPU)\n");
+        return;
+    }
+    cudaEvent_t a, b;
+    CU(cudaEventCreate(&a));
+    CU(cudaEventCreate(&b));
+    for (const auto& df : {std::make_pair(7168, 2048), std::make_pair(7168, 4096)}) {
+        const int D = df.first, F = df.second, NE = 16;
+        Experts E = make_experts(D, F, NE);
+        std::printf("=== mx_set microbench: D=%d F=%d NE=%d ===\n", D, F, NE);
+        for (int M : {17, 32, 64, 128, 256}) {
+            const int R = NE * M;
+            std::vector<int> bounds(NE + 1), idx(R);
+            for (int e = 0; e <= NE; ++e) bounds[e] = e * M;
+            for (int i = 0; i < R; ++i) idx[i] = i;
+            std::vector<float> hx((size_t) R * D);
+            for (float& v : hx) v = frand(0.5f);
+            int *db = dev(bounds), *di = dev(idx);
+            float* dx = dev(hx);
+            uint16_t* dh = dev(std::vector<uint16_t>((size_t) R * F, 0));
+            float* dy = dev(std::vector<float>((size_t) R * D, 0.0f));
+            x3::SetArgs sa{};
+            sa.wbase = E.dev;
+            sa.stride = E.blob;
+            sa.lay = E.lay;
+            sa.n_exp = NE;
+            sa.bounds = db;
+            sa.row0 = 0;
+            sa.max_rows = M;
+            sa.n_embd = D;
+            sa.n_ff = F;
+            sa.limit = 10.0f;
+
+            double t_gu[3] = {}, t_dn[3] = {};
+            for (int mode : {0, 1, 2}) {
+                sm120::mx_set_mode(mode);
+                std::vector<float> gu_ms, dn_ms;
+                for (int it = 0; it < 9; ++it) {
+                    CU(cudaEventRecord(a, s));
+                    gg::set_gate_up(sa, dx, D, di, dh, F, s);
+                    CU(cudaEventRecord(b, s));
+                    CU(cudaEventSynchronize(b));
+                    float ms = 0.0f;
+                    CU(cudaEventElapsedTime(&ms, a, b));
+                    if (it >= 2) gu_ms.push_back(ms);
+
+                    CU(cudaEventRecord(a, s));
+                    gg::set_down(sa, dh, F, dy, D, s);
+                    CU(cudaEventRecord(b, s));
+                    CU(cudaEventSynchronize(b));
+                    CU(cudaEventElapsedTime(&ms, a, b));
+                    if (it >= 2) dn_ms.push_back(ms);
+                }
+                std::sort(gu_ms.begin(), gu_ms.end());
+                std::sort(dn_ms.begin(), dn_ms.end());
+                t_gu[mode] = gu_ms[gu_ms.size() / 2];
+                t_dn[mode] = dn_ms[dn_ms.size() / 2];
+            }
+            const double fl = 2.0 * NE * M * (double) D * F;
+            std::printf("  M=%3d | FP16-TC: gu %5.2f ms (%5.1f TF/s) dn %5.2f ms (%5.1f TF/s)"
+                        " | SM120A=1 (2-pass): gu %5.2f ms (%5.1f TF/s, %.2fx) dn %5.2f ms (%5.1f TF/s, %.2fx)"
+                        " | SM120A=2 (1-pass): gu %5.2f ms (%5.1f TF/s, %.2fx) dn %5.2f ms (%5.1f TF/s, %.2fx)\n",
+                        M,
+                        t_gu[0], 2 * fl / (t_gu[0] * 1e-3) / 1e12, t_dn[0], fl / (t_dn[0] * 1e-3) / 1e12,
+                        t_gu[1], 2 * fl / (t_gu[1] * 1e-3) / 1e12, t_gu[0] / t_gu[1],
+                        t_dn[1], fl / (t_dn[1] * 1e-3) / 1e12, t_dn[0] / t_dn[1],
+                        t_gu[2], 2 * fl / (t_gu[2] * 1e-3) / 1e12, t_gu[0] / t_gu[2],
+                        t_dn[2], fl / (t_dn[2] * 1e-3) / 1e12, t_dn[0] / t_dn[2]);
+            cudaFree(db), cudaFree(di), cudaFree(dx), cudaFree(dh), cudaFree(dy);
+        }
+        cudaFree(E.dev);
+    }
+    CU(cudaEventDestroy(a));
+    CU(cudaEventDestroy(b));
+}
+#endif
+
 int main(int argc, char** argv) {
     const bool mx_coverage = argc == 2 && std::strcmp(argv[1], "--mx-coverage") == 0;
     if (mx_coverage) {
@@ -4242,9 +4923,30 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--parity") == 0) {   // DS4_LANE_PARITY's CPU rows against the device's
         test_fp8(s);
         test_mxfp4p2(s);
+#if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
+        test_mx_set_sm120a(s);
+#endif
         test_lane_parity_all(s);
         if (gg::launch_errors() != 0) ++g_fail;
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--sm120a") == 0) {
+#if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
+        test_mx_set_sm120a(s);
+#else
+        std::printf("sm120a mx_set: skipped (built without MAYA_DS4_HAS_SM120A)\n");
+#endif
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-sm120a") == 0) {
+#if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
+        bench_mx_set_sm120a(s);
+#else
+        std::printf("bench-sm120a: skipped (built without MAYA_DS4_HAS_SM120A)\n");
+#endif
         return g_fail ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--lane") == 0) {   // the PCIe lane's streamed experts alone

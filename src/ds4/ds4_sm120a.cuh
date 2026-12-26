@@ -30,4 +30,39 @@ bool sparse_attn_fp4(const float* q, const uint16_t* win, const uint8_t* ckv, co
                      const AttnRows& ar, const float* sink, int heads, int T, float scale, float* out,
                      const AttnScratch* scr, const Finish* fin, bool* fin_done, cudaStream_t s);
 
+// Native sm_120a block-scaled MXFP4 MoE set GEMMs (mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X
+// .m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0) for prefill expert sets (set_gate_up / set_down).
+// Opt-in via DS4_MX_SET_SM120A=1 (2-pass residual E4M3 activations x exact MXFP4 weights, weight-lossless)
+// or DS4_MX_SET_SM120A=2 (1-pass E4M3 activations x exact MXFP4 weights). Default 0 (disabled).
+struct MxSetParams {
+    const uint8_t* wbase = nullptr;
+    size_t stride = 0;
+    const unsigned long long* eptr = nullptr;
+    size_t tr[3] = {0, 0, 0};
+    const int* bounds = nullptr;
+    int row0 = 0;
+    int n_exp = 0;
+    int max_rows = 0;
+    int n_embd = 0;
+    int n_ff = 0;
+    float limit = 0.0f;
+    const float* xf = nullptr;   // gate/up: F32 activations x[idx[r]] (stride ldx)
+    const int* idx = nullptr;
+    const void* xh = nullptr;    // down: FP16 activations h[r] (stride ldx)
+    int ldx = 0;
+    void* h = nullptr;           // gate/up: FP16 output (stride ldo)
+    float* y = nullptr;          // down: F32 output (stride ldo)
+    int ldo = 0;
+    int skip_le = 0;
+    int skip_ge = 0;
+};
+
+// True when DS4_MX_SET_SM120A != 0 (or overridden via mx_set_mode) and the active GPU supports sm_120a/sm_121a.
+bool mx_set_ready();
+// Runtime override for tests: -1 = read DS4_MX_SET_SM120A env, 0 = off, 1 = 2-pass residual E4M3, 2 = 1-pass E4M3.
+void mx_set_mode(int mode);
+// Returns true if launched on native sm_120a tensor cores; false if disabled, unsupported geometry, or non-sm_120a GPU.
+bool mx_set_gate_up(const MxSetParams& p, cudaStream_t s);
+bool mx_set_down(const MxSetParams& p, cudaStream_t s);
+
 }  // namespace maya::ds4::sm120a
