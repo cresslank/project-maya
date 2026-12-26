@@ -6710,8 +6710,10 @@ struct Model::Impl {
                 avail[gi] += std::max(0.0, (double) devs[(size_t) m].free0 - (double) keep_b(devs[(size_t) m]) - 400.0 * (1 << 20));
             avail_sum += avail[gi];
         }
+        if (!draft_caps(err)) return false;   // (DS4_DRAFT_VRAM: parse caps before split budgeting and placement)
         double need_sum = (double) head_b;
-        for (const Layer& l : L) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
+        for (const Layer& l : L)
+            need_sum += (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
         {
             // contiguous layer ranges, each group's share of the total by its free memory
             size_t d = 0;
@@ -6723,7 +6725,7 @@ struct Model::Impl {
                 if (!l.mtp) order.push_back(&l);
             for (Layer* lp : order) {
                 Layer& l = *lp;
-                const double lb = (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                const double lb = (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
                 if (cum + lb / 2 > target && d + 1 < groups.size()) {
                     ++d;
                     target += avail[d] / avail_sum * need_sum;
@@ -6737,8 +6739,10 @@ struct Model::Impl {
             if (chunk > 0 && groups.size() > 1 && groups.size() <= 6 && std::getenv("DS4_SPLIT") == nullptr) {
                 const int G = (int) groups.size(), NL = g.nl;
                 std::vector<double> cap(groups.size());
+                std::vector<int> nm_v(groups.size());
                 for (int gi = 0; gi < G; ++gi) {
                     const int nm = (int) groups[(size_t) gi].mem.size();
+                    nm_v[(size_t) gi] = nm;
                     double mn = 1e300;
                     for (int m : groups[(size_t) gi].mem)
                         mn = std::min(mn, std::max(0.0, (double) devs[(size_t) m].free0 - (double) keep_b(devs[(size_t) m]) -
@@ -6746,36 +6750,16 @@ struct Model::Impl {
                     cap[(size_t) gi] = mn * nm;
                 }
                 for (const Layer& l : L)
-                    if (l.mtp) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                    if (l.mtp) cap[0] -= (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
                 cap[(size_t) G - 1] -= (double) head_b;
-                std::vector<double> pe(NL + 1, 0.0), pd(NL + 1, 0.0);   // prefix sums: experts, dense
+                std::vector<place::SplitLayer> trunk((size_t) NL);
                 for (int il = 0; il < NL; ++il) {
-                    pe[(size_t) il + 1] = pe[(size_t) il] + (double) L[(size_t) il].blob * L[(size_t) il].n_exp;
-                    pd[(size_t) il + 1] = pd[(size_t) il] + (double) L[(size_t) il].dense_bytes;
+                    trunk[(size_t) il].dense_bytes = (double) L[(size_t) il].dense_bytes;
+                    trunk[(size_t) il].expert_bytes = (double) L[(size_t) il].blob * L[(size_t) il].n_exp;
                 }
-                auto cost = [&](int gi, int a, int b) {   // per-member streaming of layers [a, b) on group gi
-                    const int nm = (int) groups[(size_t) gi].mem.size();
-                    const double dense = (pd[(size_t) b] - pd[(size_t) a]) * (nm > 1 ? 1.3 : 1.0);
-                    return std::max(0.0, pe[(size_t) b] - pe[(size_t) a] - (cap[(size_t) gi] - dense)) / nm;
-                };
-                // best[gi][b]: the least max cost of layers [0, b) over groups 0..gi (each at least one layer)
-                std::vector<std::vector<double>> best((size_t) G, std::vector<double>((size_t) NL + 1, 1e300));
-                std::vector<std::vector<int>> cut((size_t) G, std::vector<int>((size_t) NL + 1, 0));
-                for (int b = 1; b <= NL; ++b) best[0][(size_t) b] = cost(0, 0, b);
-                for (int gi = 1; gi < G; ++gi)
-                    for (int b = gi + 1; b <= NL; ++b)
-                        for (int a = gi; a < b; ++a) {
-                            const double v = std::max(best[(size_t) gi - 1][(size_t) a], cost(gi, a, b));
-                            if (v < best[(size_t) gi][(size_t) b]) {
-                                best[(size_t) gi][(size_t) b] = v;
-                                cut[(size_t) gi][(size_t) b] = a;
-                            }
-                        }
-                int b = NL;
-                for (int gi = G - 1; gi >= 0; --gi) {
-                    const int a = gi > 0 ? cut[(size_t) gi][(size_t) b] : 0;
-                    for (int il = a; il < b; ++il) L[(size_t) il].grp = gi;
-                    b = a;
+                std::vector<int> dp_grp;
+                if (place::pipeline_split_dp(cap, nm_v, trunk, dp_grp)) {
+                    for (int il = 0; il < NL; ++il) L[(size_t) il].grp = dp_grp[(size_t) il];
                 }
             }
             // Setup can compare this measured split with the ordinary memory split. Each
@@ -6785,7 +6769,7 @@ struct Model::Impl {
                 if (const char* rates = ds4_env("DS4_HELPER_RATES")) {
                     std::vector<double> room = avail, dense;
                     for (const Layer& l : L) {
-                        if (l.mtp) room.front() -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                        if (l.mtp) room.front() -= (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
                         else dense.push_back((double) l.dense_bytes);
                     }
                     room.back() -= (double) head_b;
