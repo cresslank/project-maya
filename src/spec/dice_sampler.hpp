@@ -267,6 +267,171 @@ MAYA_DICE_HD inline int dice_select_draft_from_shortlist(const int* ids, const f
     return best_id;
 }
 
+// Select top-K (1 <= k_out <= 4) DICE draw-informed draft candidates and their softmax posterior
+// probabilities r_hat from a filtered shortlist (Eq. 3):
+//   sc[i] = (alpha * (logits[i] - mx) + T * g(seed, abs_pos, ids[i])) / sigma
+// Guarantees out_ids[0] and out_rhat[0] are bit-identical to dice_select_draft_from_shortlist.
+// Unused slots (when fewer than k_out finite survivors exist) are set to id = -1, r_hat = 0.0f.
+// At temperature <= 0.0f, returns top-K finite survivors by raw logit (ties -> smaller id), with r_hat = {1, 0, ...}.
+MAYA_DICE_HD inline int dice_select_draft_topk_from_shortlist(const int* ids, const float* logits, int n_keep,
+                                                              float temperature, float alpha, float sigma,
+                                                              uint64_t seed, uint64_t abs_pos, int k_out,
+                                                              int* out_ids, float* out_rhat) {
+    constexpr int kMaxOut = 4;
+    if (k_out > kMaxOut) k_out = kMaxOut;
+    for (int r = 0; r < k_out; ++r) {
+        out_ids[r] = -1;
+        if (out_rhat != nullptr) out_rhat[r] = 0.0f;
+    }
+    if (n_keep <= 0 || k_out <= 0) return 0;
+
+    float mx = -INFINITY;
+    bool any_finite = false;
+    int greedy_id = ids[0];
+    float greedy_v = -INFINITY;
+    for (int i = 0; i < n_keep; ++i) {
+        const float lv = logits[i];
+        const int id = ids[i];
+        if (isfinite(lv)) {
+            if (!any_finite || lv > greedy_v || (lv == greedy_v && id < greedy_id)) {
+                greedy_v = lv;
+                greedy_id = id;
+                mx = lv;
+                any_finite = true;
+            }
+        }
+    }
+    if (!any_finite) {
+        int low = ids[0];
+        for (int i = 1; i < n_keep; ++i)
+            if (ids[i] < low) low = ids[i];
+        out_ids[0] = low;
+        if (out_rhat != nullptr) out_rhat[0] = 1.0f / (float) n_keep;
+        return 1;
+    }
+    if (temperature <= 0.0f) {
+        float top_v[kMaxOut];
+        int top_id[kMaxOut];
+        int found = 0;
+        for (int i = 0; i < n_keep; ++i) {
+            const float lv = logits[i];
+            if (!isfinite(lv)) continue;
+            const int id = ids[i];
+            int pos = found;
+            while (pos > 0 && (lv > top_v[pos - 1] || (lv == top_v[pos - 1] && id < top_id[pos - 1]))) --pos;
+            if (pos < k_out) {
+                const int lim = found < k_out ? found : (k_out - 1);
+                for (int j = lim; j > pos; --j) {
+                    top_v[j] = top_v[j - 1];
+                    top_id[j] = top_id[j - 1];
+                }
+                top_v[pos] = lv;
+                top_id[pos] = id;
+                if (found < k_out) ++found;
+            }
+        }
+        for (int r = 0; r < found; ++r) {
+            out_ids[r] = top_id[r];
+            if (out_rhat != nullptr) out_rhat[r] = (r == 0) ? 1.0f : 0.0f;
+        }
+        return found;
+    }
+
+    const double a = alpha > 0.0f ? (double) alpha : 1.0;
+    const double inv_sig = sigma > 1e-6f ? (1.0 / (double) sigma) : 1.0;
+    const double temp = (double) temperature;
+
+    double top_sc[kMaxOut];
+    int top_id[kMaxOut];
+    int found = 0;
+    double sc_cache[64];
+    const bool use_cache = n_keep <= 64;
+    for (int i = 0; i < n_keep; ++i) {
+        const float lv = logits[i];
+        if (!isfinite(lv)) {
+            if (use_cache) sc_cache[i] = -INFINITY;
+            continue;
+        }
+        const int id = ids[i];
+        const double sc = (a * ((double) lv - (double) mx) + temp * dice_gumbel(seed, abs_pos, id)) * inv_sig;
+        if (use_cache) sc_cache[i] = sc;
+        int pos = found;
+        while (pos > 0 && (sc > top_sc[pos - 1] || (sc == top_sc[pos - 1] && id < top_id[pos - 1]))) --pos;
+        if (pos < k_out) {
+            const int lim = found < k_out ? found : (k_out - 1);
+            for (int j = lim; j > pos; --j) {
+                top_sc[j] = top_sc[j - 1];
+                top_id[j] = top_id[j - 1];
+            }
+            top_sc[pos] = sc;
+            top_id[pos] = id;
+            if (found < k_out) ++found;
+        }
+    }
+    if (found <= 0) {
+        out_ids[0] = greedy_id;
+        if (out_rhat != nullptr) out_rhat[0] = 0.0f;
+        return 1;
+    }
+    if (out_rhat != nullptr) {
+        double denom = 0.0;
+        const double best_sc = top_sc[0];
+        for (int i = 0; i < n_keep; ++i) {
+            const float lv = logits[i];
+            if (!isfinite(lv)) continue;
+            const double sc =
+                use_cache ? sc_cache[i]
+                          : (a * ((double) lv - (double) mx) + temp * dice_gumbel(seed, abs_pos, ids[i])) * inv_sig;
+            denom += exp(sc - best_sc);
+        }
+        for (int r = 0; r < found; ++r) {
+            out_ids[r] = top_id[r];
+            out_rhat[r] = denom > 0.0 ? (float) ((r == 0 ? 1.0 : exp(top_sc[r] - best_sc)) / denom) : 0.0f;
+        }
+    } else {
+        for (int r = 0; r < found; ++r) out_ids[r] = top_id[r];
+    }
+    return found;
+}
+
+// Deterministic Proposition 1 tree walk over precomputed per-node target picks `picks[0..n_nodes-1]`
+// (where `picks[u]` was sampled with exact ancestor history and `abs_pos = counter + depth[u]`).
+// Nodes must be topologically ordered (`parent[u] < u`, root `0` has `parent[0] = -1`).
+// Appends the winning node indices `[0, node_1, ..., node_m]` into `path_nodes` (returns `path_len = m + 1`,
+// where `m <= max_depth` is the number of accepted draft tokens) and writes the exact bonus/correction token
+// to `next_token`.
+MAYA_DICE_HD inline int dice_walk_tree_picks(const int* parents, const int* tokens, int n_nodes, const int* picks,
+                                             int max_depth, int* path_nodes, int& next_token) {
+    if (n_nodes <= 0) {
+        next_token = 0;
+        return 0;
+    }
+    int path_len = 0;
+    path_nodes[path_len++] = 0;
+    int cur = 0;
+    for (;;) {
+        const int tgt = picks[cur];
+        if (path_len - 1 >= max_depth) {
+            next_token = tgt;
+            break;
+        }
+        int hit = -1;
+        for (int ch = cur + 1; ch < n_nodes; ++ch) {
+            if (parents[ch] == cur && tokens[ch] == tgt) {
+                hit = ch;
+                break;
+            }
+        }
+        if (hit < 0) {
+            next_token = tgt;
+            break;
+        }
+        path_nodes[path_len++] = hit;
+        cur = hit;
+    }
+    return path_len;
+}
+
 // -----------------------------------------------------------------------------
 // Host reference implementation: filtering, chain/tree DICE, MLE calibration,
 // and baseline speculative sampling references (for tests and verification).
@@ -676,6 +841,76 @@ inline std::vector<int> dice_verify_tree_host(const std::vector<DiceTreeNode>& t
         cur = next_node;
     }
     return emitted;
+}
+
+// Host reference mirroring maya-ds4's exact batched GPU tree verification:
+// evaluates ALL nodes u in [0, tree.size()) in parallel with exact per-node ancestor-path penalty history
+// (committed `base_history` || `[root_tok, draft_ancestors...]`) and depth-indexed Gumbel abs_pos = base_pos + depth[u],
+// then walks the winning path via `dice_walk_tree_picks` respecting `max_depth`.
+template <class TargetLogitsFn>
+inline std::vector<int> dice_verify_tree_batched_host(const std::vector<DiceTreeNode>& tree, int root_tok,
+                                                      TargetLogitsFn target_logits_fn, int n_vocab,
+                                                      const DiceFilterParams& p, const std::vector<int>& base_history,
+                                                      uint64_t seed, uint64_t base_pos, int max_depth,
+                                                      std::vector<int>* path_nodes_out = nullptr) {
+    const int n_nodes = (int) tree.size();
+    if (n_nodes <= 0) return {};
+    std::vector<int> parents((size_t) n_nodes, -1);
+    std::vector<int> tokens((size_t) n_nodes, -1);
+    std::vector<int> picks((size_t) n_nodes, 0);
+    for (int u = 0; u < n_nodes; ++u) {
+        parents[(size_t) u] = tree[(size_t) u].parent;
+        tokens[(size_t) u] = (u == 0) ? root_tok : tree[(size_t) u].token;
+        std::vector<int> path;
+        for (int cur = u; cur > 0; cur = tree[(size_t) cur].parent) path.push_back(tree[(size_t) cur].token);
+        std::reverse(path.begin(), path.end());
+        const float* z = target_logits_fn(path);
+        DiceFilterParams np = p;
+        std::vector<int> node_hist;
+        if (p.penalty_last_n > 0) {
+            node_hist.reserve(base_history.size() + 1 + path.size());
+            node_hist.insert(node_hist.end(), base_history.begin(), base_history.end());
+            node_hist.push_back(root_tok);
+            node_hist.insert(node_hist.end(), path.begin(), path.end());
+            np.history = node_hist.data();
+            np.history_len = (int) node_hist.size();
+        }
+        picks[(size_t) u] =
+            dice_target_sample_host(z, n_vocab, np, seed, base_pos + (uint64_t) tree[(size_t) u].depth);
+    }
+    std::vector<int> pnodes((size_t) n_nodes, 0);
+    int next_tok = 0;
+    const int eff_max_d = max_depth >= 0 ? max_depth : n_nodes;
+    const int plen = dice_walk_tree_picks(parents.data(), tokens.data(), n_nodes, picks.data(), eff_max_d,
+                                          pnodes.data(), next_tok);
+    pnodes.resize((size_t) plen);
+    if (path_nodes_out != nullptr) *path_nodes_out = pnodes;
+    std::vector<int> emitted;
+    emitted.reserve((size_t) plen);
+    for (int i = 1; i < plen; ++i) emitted.push_back(tokens[(size_t) pnodes[(size_t) i]]);
+    emitted.push_back(next_tok);
+    return emitted;
+}
+
+// Host reference for top-K (K <= 4) DICE draw-informed draft selection (matching GPU dice_sample_draft_topk).
+inline int dice_draft_select_topk_host(const float* draft_logits, int n_vocab, const DiceFilterParams& p, float alpha,
+                                       float sigma, uint64_t seed, uint64_t abs_pos, int k_out, int* out_ids,
+                                       float* out_rhat) {
+    DiceFilterParams dp = p;
+    dp.penalty_last_n = 0;
+    dp.history = nullptr;
+    dp.history_len = 0;
+    dp.logit_bias = nullptr;
+    if (dp.temperature <= 0.0f) {
+        dp.top_k = (dp.kmax > 0) ? dp.kmax : 0;
+        dp.top_p = 1.0f;
+        dp.min_p = 0.0f;
+    }
+    std::vector<int> ids;
+    std::vector<float> lgs;
+    dice_filter_shortlist_host(draft_logits, n_vocab, dp, ids, lgs);
+    return dice_select_draft_topk_from_shortlist(ids.data(), lgs.data(), (int) ids.size(), dp.temperature, alpha,
+                                                 sigma, seed, abs_pos, k_out, out_ids, out_rhat);
 }
 
 // -----------------------------------------------------------------------------

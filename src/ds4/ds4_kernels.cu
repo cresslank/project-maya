@@ -4302,6 +4302,95 @@ __global__ void __launch_bounds__(kThreads) markov_q8_kernel(float* __restrict__
     if (lane == 0) logits[v] += a;
 }
 
+// Batched non-destructive Markov bias (DS4_TREE_SPEC + DS4_DICE): reads H once for up to 4 sibling tokens,
+// writing dst[b * V + v] = base_logits[v] + H[v] . E[tok_pool[cfg.off[b]]] bit-for-bit identically to
+// markov_kernel / markov_q8_kernel while leaving base_logits untouched.
+template <bool Q8>
+__global__ void __launch_bounds__(kThreads) markov_batch_out_kernel(const float* __restrict__ base_logits,
+                                                                    float* __restrict__ dst_logits,
+                                                                    const uint16_t* __restrict__ E,
+                                                                    const void* __restrict__ H,
+                                                                    const int* __restrict__ tok_pool,
+                                                                    MarkovBatchOff cfg, int V, int R) {
+    pdl_wait();
+    pdl_trigger();
+    extern __shared__ float er[];
+    __shared__ int sh_tok[4];
+    if (threadIdx.x < 4) {
+        const int b = (int) threadIdx.x;
+        const int tk = (b < cfg.n && cfg.off[b] >= 0) ? tok_pool[cfg.off[b]] : -1;
+        sh_tok[b] = (tk >= 0 && tk < V) ? tk : -1;
+    }
+    __syncthreads();
+    for (int b = 0; b < cfg.n; ++b) {
+        if (sh_tok[b] < 0) continue;
+        const uint16_t* erow = E + (size_t) sh_tok[b] * R;
+        float* dst_er = er + (size_t) b * R;
+        for (int i = (int) threadIdx.x; i < R; i += (int) blockDim.x) dst_er[i] = bf16f(erow[i]);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (v >= V) return;
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if constexpr (Q8) {
+        const uint8_t* hr = ((const uint8_t*) H) + (size_t) v * (size_t) (R / 32) * 34;
+        for (int c = lane * 8; c < R; c += 32 * 8) {
+            const uint8_t* blk = hr + (size_t) (c >> 5) * 34;
+            const float d = __half2float(__ushort_as_half(*(const uint16_t*) blk));
+            const uint16_t* q = (const uint16_t*) (blk + 2 + (c & 31));
+            const uint16_t q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+            const float w0 = (float) (int8_t) (q0 & 0xffu), w1 = (float) (int8_t) (q0 >> 8);
+            const float w2 = (float) (int8_t) (q1 & 0xffu), w3 = (float) (int8_t) (q1 >> 8);
+            const float w4 = (float) (int8_t) (q2 & 0xffu), w5 = (float) (int8_t) (q2 >> 8);
+            const float w6 = (float) (int8_t) (q3 & 0xffu), w7 = (float) (int8_t) (q3 >> 8);
+            for (int b = 0; b < cfg.n; ++b) {
+                if (sh_tok[b] < 0) continue;
+                const float* eb = er + (size_t) b * R + c;
+                float t = 0.0f;
+                t = fmaf(w0, eb[0], t);
+                t = fmaf(w1, eb[1], t);
+                t = fmaf(w2, eb[2], t);
+                t = fmaf(w3, eb[3], t);
+                t = fmaf(w4, eb[4], t);
+                t = fmaf(w5, eb[5], t);
+                t = fmaf(w6, eb[6], t);
+                t = fmaf(w7, eb[7], t);
+                a[b] = fmaf(d, t, a[b]);
+            }
+        }
+    } else {
+        const uint16_t* hr = ((const uint16_t*) H) + (size_t) v * R;
+        for (int c = lane * 8; c < R; c += 32 * 8) {
+            const uint4 q = *(const uint4*) (hr + c);
+            const __half2* hp = (const __half2*) &q;
+            const float2 f0 = __half22float2(hp[0]);
+            const float2 f1 = __half22float2(hp[1]);
+            const float2 f2 = __half22float2(hp[2]);
+            const float2 f3 = __half22float2(hp[3]);
+            for (int b = 0; b < cfg.n; ++b) {
+                if (sh_tok[b] < 0) continue;
+                const float* eb = er + (size_t) b * R + c;
+                a[b] += f0.x * eb[0] + f0.y * eb[1];
+                a[b] += f1.x * eb[2] + f1.y * eb[3];
+                a[b] += f2.x * eb[4] + f2.y * eb[5];
+                a[b] += f3.x * eb[6] + f3.y * eb[7];
+            }
+        }
+    }
+    for (int b = 0; b < cfg.n; ++b) {
+        if (sh_tok[b] < 0) continue;
+        a[b] = warp_sum(a[b]);
+    }
+    if (lane == 0) {
+        const float base = base_logits[v];
+        for (int b = 0; b < cfg.n; ++b) {
+            if (sh_tok[b] < 0) continue;
+            dst_logits[(size_t) b * V + v] = base + a[b];
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the markov bias over a head group (markov_share)
 // a member's rows [v0, v0 + vn) of the bias (markov_kernel's sums, the prev token's E row already on the device, BF16)
 __global__ void __launch_bounds__(kThreads) markov_share_kernel(float* __restrict__ logits,
@@ -8731,6 +8820,42 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
     pdl_launch(markov_q8_kernel, cdiv(V, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, E, Hq, tok, V,
                R);
 }
+void markov_add_batch_out(const float* base_logits, float* dst_logits, const uint16_t* E, const uint16_t* H,
+                          const int* tok_pool, MarkovBatchOff cfg, int V, int R, cudaStream_t s) {
+    if (cfg.n <= 0 || V <= 0 || R <= 0) return;
+    if (cfg.n > 4) cfg.n = 4;
+    const size_t smem = (size_t) cfg.n * (size_t) R * sizeof(float);
+    if (smem <= 48u * 1024u) {
+        pdl_launch(markov_batch_out_kernel<false>, cdiv(V, kThreads / 32), kThreads, smem, s, base_logits, dst_logits,
+                   E, (const void*) H, tok_pool, cfg, V, R);
+    } else {
+        for (int b = 0; b < cfg.n; ++b) {
+            MarkovBatchOff one;
+            one.n = 1;
+            one.off[0] = cfg.off[b];
+            pdl_launch(markov_batch_out_kernel<false>, cdiv(V, kThreads / 32), kThreads, (size_t) R * sizeof(float), s,
+                       base_logits, dst_logits + (size_t) b * V, E, (const void*) H, tok_pool, one, V, R);
+        }
+    }
+}
+void markov_add_q8_batch_out(const float* base_logits, float* dst_logits, const uint16_t* E, const uint8_t* Hq,
+                             const int* tok_pool, MarkovBatchOff cfg, int V, int R, cudaStream_t s) {
+    if (cfg.n <= 0 || V <= 0 || R <= 0) return;
+    if (cfg.n > 4) cfg.n = 4;
+    const size_t smem = (size_t) cfg.n * (size_t) R * sizeof(float);
+    if (smem <= 48u * 1024u) {
+        pdl_launch(markov_batch_out_kernel<true>, cdiv(V, kThreads / 32), kThreads, smem, s, base_logits, dst_logits,
+                   E, (const void*) Hq, tok_pool, cfg, V, R);
+    } else {
+        for (int b = 0; b < cfg.n; ++b) {
+            MarkovBatchOff one;
+            one.n = 1;
+            one.off[0] = cfg.off[b];
+            pdl_launch(markov_batch_out_kernel<true>, cdiv(V, kThreads / 32), kThreads, (size_t) R * sizeof(float), s,
+                       base_logits, dst_logits + (size_t) b * V, E, (const void*) Hq, tok_pool, one, V, R);
+        }
+    }
+}
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s) {
     pdl_launch(markov_share_q8_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, Hq,
                erow, vn, R);
@@ -9913,14 +10038,33 @@ __global__ void __launch_bounds__(1024) dice_greedy_kernel(const float* __restri
     }
 }
 
-template <bool IS_DRAFT>
+template <bool IS_DRAFT, bool USE_DEPTHS, bool TOPK_DRAFT>
 __global__ void __launch_bounds__(1024) dice_sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
                                                             const int* __restrict__ history, int history_len,
                                                             const maya::kernels::SamplerParams p, float alpha,
-                                                            float sigma, int* __restrict__ out,
-                                                            float* __restrict__ r_hat_out) {
+                                                            float sigma, DiceTreeDepths depths, DiceDraftTopkCfg topk_cfg,
+                                                            int* __restrict__ out, float* __restrict__ r_hat_out,
+                                                            int* __restrict__ main_tok_out,
+                                                            float* __restrict__ main_rhat_out) {
     const int t = (int) blockIdx.x;
     if (t >= n_tokens) return;
+    if constexpr (TOPK_DRAFT) {
+        const int poff = topk_cfg.parent_off[t];
+        const int sl = topk_cfg.slot[t];
+        if (poff >= 0 && out[poff] < 0) {
+            if (threadIdx.x == 0) {
+                for (int r = 0; r < 4; ++r) {
+                    out[sl * 4 + r] = -1;
+                    if (r_hat_out != nullptr) r_hat_out[sl * 4 + r] = 0.0f;
+                }
+                if (t == 0) {
+                    if (main_tok_out != nullptr) *main_tok_out = -1;
+                    if (main_rhat_out != nullptr) *main_rhat_out = 0.0f;
+                }
+            }
+            return;
+        }
+    }
     const float* l = logits + (size_t) t * n_vocab;
 
     const int* hrow = (!IS_DRAFT && history != nullptr) ? history + (size_t) t * history_len : nullptr;
@@ -10162,8 +10306,23 @@ __global__ void __launch_bounds__(1024) dice_sampler_kernel(const float* __restr
         }
     }
 
-    const uint64_t abs_pos = p.counter + (uint64_t) t;
-    if constexpr (IS_DRAFT) {
+    const uint64_t abs_pos =
+        TOPK_DRAFT ? p.counter : (p.counter + (uint64_t) (USE_DEPTHS ? depths.depth[t] : t));
+    if constexpr (TOPK_DRAFT) {
+        const int sl = topk_cfg.slot[t];
+        int ids4[4];
+        float rh4[4];
+        maya::spec::dice_select_draft_topk_from_shortlist(sel_ids, sel_logit, n_keep, p.temperature, alpha, sigma,
+                                                          p.seed, abs_pos, 4, ids4, rh4);
+        for (int r = 0; r < 4; ++r) {
+            out[sl * 4 + r] = ids4[r];
+            if (r_hat_out != nullptr) r_hat_out[sl * 4 + r] = rh4[r];
+        }
+        if (t == 0) {
+            if (main_tok_out != nullptr) *main_tok_out = ids4[0];
+            if (main_rhat_out != nullptr) *main_rhat_out = rh4[0];
+        }
+    } else if constexpr (IS_DRAFT) {
         float r_hat = 0.0f;
         out[t] = maya::spec::dice_select_draft_from_shortlist(sel_ids, sel_logit, n_keep, p.temperature, alpha, sigma,
                                                               p.seed, abs_pos, r_hat_out != nullptr ? &r_hat : nullptr);
@@ -10187,8 +10346,10 @@ void dice_sample_draft(const float* logits, int n_tokens, int n_vocab, const may
         gp.logit_bias = nullptr;
         dice_greedy_kernel<<<(unsigned) n_tokens, 1024, 0, s>>>(logits, n_vocab, nullptr, 0, gp, out, r_hat_out);
     } else {
-        dice_sampler_kernel<true><<<(unsigned) n_tokens, 1024, 0, s>>>(logits, n_vocab, n_tokens, nullptr, 0, p, alpha,
-                                                                       sigma, out, r_hat_out);
+        DiceTreeDepths empty_d{};
+        DiceDraftTopkCfg empty_c{};
+        dice_sampler_kernel<true, false, false><<<(unsigned) n_tokens, 1024, 0, s>>>(
+            logits, n_vocab, n_tokens, nullptr, 0, p, alpha, sigma, empty_d, empty_c, out, r_hat_out, nullptr, nullptr);
     }
     if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
         std::fprintf(stderr, "ds4: dice_sample_draft launch failed: %s\n", cudaGetErrorString(err));
@@ -10203,11 +10364,55 @@ void dice_sample_verify(const float* logits, int n_tokens, int n_vocab, const in
         dice_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, s>>>(logits, n_vocab, pen ? history : nullptr,
                                                                     pen ? history_len : 0, p, out, nullptr);
     } else {
-        dice_sampler_kernel<false><<<(unsigned) n_tokens, 1024, shmem, s>>>(
-            logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, 1.0f, 1.0f, out, nullptr);
+        DiceTreeDepths empty_d{};
+        DiceDraftTopkCfg empty_c{};
+        dice_sampler_kernel<false, false, false><<<(unsigned) n_tokens, 1024, shmem, s>>>(
+            logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, 1.0f, 1.0f, empty_d, empty_c,
+            out, nullptr, nullptr, nullptr);
     }
     if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
         std::fprintf(stderr, "ds4: dice_sample_verify launch failed: %s\n", cudaGetErrorString(err));
+}
+
+void dice_sample_draft_topk(const float* logits, int n_vocab, const maya::kernels::SamplerParams& p, float alpha,
+                            float sigma, DiceDraftTopkCfg cfg, int* out_ids, float* out_rhat, int* main_tok_out,
+                            float* main_rhat_out, cudaStream_t s) {
+    if (cfg.n <= 0 || n_vocab <= 0) return;
+    if (cfg.n > 4) cfg.n = 4;
+    maya::kernels::SamplerParams dp = p;
+    if (dp.greedy || dp.temperature <= 0.0f) {
+        dp.greedy = true;
+        dp.temperature = 0.0f;
+        dp.top_k = 64;
+        dp.top_p = 1.0f;
+        dp.min_p = 0.0f;
+    }
+    dp.penalty_last_n = 0;
+    dp.logit_bias = nullptr;
+    DiceTreeDepths empty_d{};
+    dice_sampler_kernel<true, false, true><<<(unsigned) cfg.n, 1024, 0, s>>>(
+        logits, n_vocab, cfg.n, nullptr, 0, dp, alpha, sigma, empty_d, cfg, out_ids, out_rhat, main_tok_out,
+        main_rhat_out);
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
+        std::fprintf(stderr, "ds4: dice_sample_draft_topk launch failed: %s\n", cudaGetErrorString(err));
+}
+
+void dice_sample_verify_tree(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                             const maya::kernels::SamplerParams& p, DiceTreeDepths depths, int* out, cudaStream_t s) {
+    if (n_tokens <= 0 || n_tokens > kWin || n_vocab <= 0) return;
+    const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
+    const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0u;
+    if (p.greedy || p.temperature <= 0.0f) {
+        dice_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, s>>>(logits, n_vocab, pen ? history : nullptr,
+                                                                    pen ? history_len : 0, p, out, nullptr);
+    } else {
+        DiceDraftTopkCfg empty_c{};
+        dice_sampler_kernel<false, true, false><<<(unsigned) n_tokens, 1024, shmem, s>>>(
+            logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, 1.0f, 1.0f, depths, empty_c,
+            out, nullptr, nullptr, nullptr);
+    }
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess)
+        std::fprintf(stderr, "ds4: dice_sample_verify_tree launch failed: %s\n", cudaGetErrorString(err));
 }
 
 }  // namespace maya::ds4

@@ -794,6 +794,472 @@ int test_mle_calibration() {
     return 0;
 }
 
+// Verify dice_select_draft_topk_from_shortlist invariants:
+// rank-0 bit-identical to dice_select_draft_from_shortlist, non-increasing r_hat, finite outputs,
+// T=0 tie-breaking parity, top_k=1 single-survivor trailing -1/0, and all--inf safety.
+int test_draft_topk_invariants() {
+    using namespace maya::spec;
+    const int V = 16;
+    std::vector<float> logits = {3.1f, 2.9f, 2.9f, 2.4f, 1.8f, 1.2f, 0.5f, 0.1f,
+                                 -0.3f, -0.8f, -1.2f, -2.0f, -INFINITY, 2.0f, -3.5f, 1.5f};
+
+    // 1. T > 0 parity with dice_draft_select_host across varied seeds, positions, filters, alpha/sigma.
+    const float temps[] = {0.5f, 0.8f, 1.0f, 1.35f};
+    const float top_ps[] = {1.0f, 0.90f, 0.70f};
+    const int top_ks[] = {0, 1, 2, 8};
+    for (float T : temps) {
+        for (float tp : top_ps) {
+            for (int tk : top_ks) {
+                DiceFilterParams fp;
+                fp.temperature = T;
+                fp.top_p = tp;
+                fp.top_k = tk;
+                fp.min_p = (tk == 8) ? 0.05f : 0.0f;
+                for (uint64_t pos = 0; pos < 16; ++pos) {
+                    const uint64_t seed = 0x709C1234ull + pos * 31ull;
+                    float ref_rh = 0.0f;
+                    const int ref_id =
+                        dice_draft_select_host(logits.data(), V, fp, 1.40f, 0.85f, seed, pos, &ref_rh);
+                    int ids4[4];
+                    float rh4[4];
+                    const int n = dice_draft_select_topk_host(logits.data(), V, fp, 1.40f, 0.85f, seed, pos, 4, ids4,
+                                                              rh4);
+                    CHECK(n >= 1 && n <= 4, "invalid topk count %d", n);
+                    CHECK(ids4[0] == ref_id, "rank-0 id mismatch: got %d want %d", ids4[0], ref_id);
+                    CHECK(rh4[0] == ref_rh, "rank-0 r_hat bit mismatch: got %.9g want %.9g", rh4[0], ref_rh);
+                    double sum_rh = 0.0;
+                    for (int r = 0; r < 4; ++r) {
+                        CHECK(std::isfinite(rh4[r]) && rh4[r] >= 0.0f && rh4[r] <= 1.00001f, "bad r_hat[%d]=%g", r,
+                              rh4[r]);
+                        if (r < n) {
+                            CHECK(ids4[r] >= 0 && ids4[r] < V, "invalid id[%d]=%d", r, ids4[r]);
+                            for (int j = 0; j < r; ++j) CHECK(ids4[j] != ids4[r], "duplicate id in topk");
+                            if (r > 0) CHECK(rh4[r] <= rh4[r - 1] + 1e-7f, "r_hat not non-increasing");
+                            sum_rh += (double) rh4[r];
+                        } else {
+                            CHECK(ids4[r] == -1 && rh4[r] == 0.0f, "trailing slot %d not cleared", r);
+                        }
+                    }
+                    CHECK(sum_rh <= 1.0001, "sum r_hat exceeded 1: %g", sum_rh);
+                    if (tk == 1) {
+                        CHECK(n == 1 && ids4[1] == -1 && rh4[1] == 0.0f, "top_k=1 must emit 1 candidate");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. T = 0 exact tie-breaking parity (logits[1]==logits[2]==2.9 -> id 1 precedes id 2).
+    {
+        DiceFilterParams gp;
+        gp.temperature = 0.0f;
+        int ids4[4];
+        float rh4[4];
+        const int n = dice_draft_select_topk_host(logits.data(), V, gp, 1.4f, 1.0f, 999ull, 7ull, 4, ids4, rh4);
+        CHECK(n == 4 && ids4[0] == 0 && ids4[1] == 1 && ids4[2] == 2 && ids4[3] == 3,
+              "T=0 top-4 order mismatch: %d %d %d %d", ids4[0], ids4[1], ids4[2], ids4[3]);
+        CHECK(rh4[0] == 1.0f && rh4[1] == 0.0f && rh4[2] == 0.0f && rh4[3] == 0.0f, "T=0 r_hat mismatch");
+    }
+
+    // 3. All--inf shortlist safety: no NaN/Inf, returns smallest id.
+    {
+        const int ids_all[3] = {7, 2, 5};
+        const float lgs_all[3] = {-INFINITY, -INFINITY, -INFINITY};
+        int out_i[4];
+        float out_r[4];
+        const int n = dice_select_draft_topk_from_shortlist(ids_all, lgs_all, 3, 1.0f, 1.4f, 1.0f, 12ull, 3ull, 4,
+                                                            out_i, out_r);
+        CHECK(n == 1 && out_i[0] == 2 && std::isfinite(out_r[0]) && out_i[1] == -1 && out_r[1] == 0.0f,
+              "all--inf fallback failed");
+    }
+
+    std::printf("[PASS] draft top-K invariants & rank-0 bit parity\n");
+    return 0;
+}
+
+// Exact pathwise equivalence between sequential target Gumbel-max sampling and batched tree
+// verification across diverse tree topologies (linear, 2-4 wide, unbalanced, adversarial, oracle,
+// mid-branch switches, max_depth truncation, plus active logit_bias and ancestor-path penalties).
+int test_tree_pathwise_equivalence_all_shapes() {
+    using namespace maya::spec;
+    constexpr int V = 12;
+    constexpr int kSteps = 64;
+
+    // Context-dependent target logits depending on last 2 tokens (so sibling branches diverge in logits!).
+    auto target_logits_for = [&](const std::vector<int>& full_hist) -> std::vector<float> {
+        const int a = full_hist.empty() ? 0 : full_hist.back();
+        const int b = full_hist.size() >= 2 ? full_hist[full_hist.size() - 2] : 0;
+        std::vector<float> z(V);
+        for (int v = 0; v < V; ++v) {
+            const int d = std::min((v - a + V) % V, (a - v + V) % V);
+            z[(size_t) v] = 2.2f - 0.55f * (float) d + 0.35f * std::sin((float) (a * 7 + b * 13 + v * 5));
+        }
+        return z;
+    };
+
+    const std::vector<float> bias = {0.0f, -INFINITY, 0.2f, 0.0f, -0.3f, 0.0f, 0.0f, -INFINITY, 0.4f, 0.0f, 0.1f, 0.0f};
+
+    struct Cfg {
+        const char* name;
+        float temp, top_p, min_p;
+        int top_k, pen_n;
+        bool use_bias;
+        uint64_t seed;
+    };
+    const Cfg cfgs[] = {
+        {"T1.0_topp1.0_full", 1.0f, 1.0f, 0.0f, 0, 0, false, 0xABCD1001ull},
+        {"T0.8_topp0.9_pen_bias", 0.8f, 0.90f, 0.03f, 8, 12, true, 0xABCD2002ull},
+        {"T0.0_greedy_pen_bias", 0.0f, 1.0f, 0.0f, 0, 10, true, 0xABCD3003ull},
+    };
+
+    for (const Cfg& cfg : cfgs) {
+        DiceFilterParams fp;
+        fp.temperature = cfg.temp;
+        fp.top_p = cfg.top_p;
+        fp.top_k = cfg.top_k;
+        fp.min_p = cfg.min_p;
+        fp.kmax = 0;
+        fp.logit_bias = cfg.use_bias ? bias.data() : nullptr;
+        fp.penalty_last_n = cfg.pen_n;
+        fp.penalty_repeat = cfg.pen_n > 0 ? 1.25f : 1.0f;
+        fp.penalty_freq = cfg.pen_n > 0 ? 0.12f : 0.0f;
+        fp.penalty_present = cfg.pen_n > 0 ? 0.20f : 0.0f;
+
+        // 1. Reference linear autoregressive sequence y*[0..kSteps-1] starting from prompt {0, 3, 2}.
+        std::vector<int> prompt = {0, 3, 2};
+        std::vector<int> y_ref;
+        {
+            std::vector<int> hist = prompt;
+            for (int t = 0; t < kSteps; ++t) {
+                const auto z = target_logits_for(hist);
+                DiceFilterParams rp = fp;
+                if (fp.penalty_last_n > 0) {
+                    rp.history = hist.data();
+                    rp.history_len = (int) hist.size();
+                }
+                const int y = dice_target_sample_host(z.data(), V, rp, cfg.seed, (uint64_t) t);
+                y_ref.push_back(y);
+                hist.push_back(y);
+            }
+        }
+
+        // Helper: run a tree shape generator until >= kSteps tokens emitted and assert EXACT equality to y_ref!
+        enum Shape { kLinear, kWide4, kUnbalanced, kAdversarial, kOracle, kMidSwitch, kMaxDepthCap };
+        const Shape shapes[] = {kLinear, kWide4, kUnbalanced, kAdversarial, kOracle, kMidSwitch, kMaxDepthCap};
+        const char* snames[] = {"linear", "wide4", "unbalanced", "adversarial", "oracle", "mid_switch", "max_depth_cap"};
+
+        for (int si = 0; si < 7; ++si) {
+            std::vector<int> committed = prompt;  // committed history BEFORE root_tok is actually prompt[0..end-2], root_tok=prompt.back()
+            int root_tok = committed.back();
+            committed.pop_back();
+            std::vector<int> emitted;
+            uint64_t ctr = 0;
+            int round_idx = 0;
+            bool saw_alt_branch = false;
+            bool saw_full_accept = false;
+            bool saw_all_reject = false;
+
+            while ((int) emitted.size() < kSteps) {
+                std::vector<DiceTreeNode> tree;
+                tree.push_back(DiceTreeNode{-1, -1, 0, 1.0});
+                int max_depth = 5;
+
+                auto add_node = [&](int par, int tok) -> int {
+                    const int dep = tree[(size_t) par].depth + 1;
+                    for (size_t i = 1; i < tree.size(); ++i)
+                        if (tree[i].parent == par && tree[i].token == tok) return (int) i;
+                    const int id = (int) tree.size();
+                    tree.push_back(DiceTreeNode{par, tok, dep, 0.5});
+                    return id;
+                };
+
+                const int remain = kSteps - (int) emitted.size();
+                if (shapes[si] == kLinear) {
+                    int par = 0;
+                    for (int d = 0; d < 4; ++d) par = add_node(par, (root_tok + d + round_idx) % V);
+                } else if (shapes[si] == kWide4) {
+                    // 4 branches at depth 1 (some sharing depth 2 & 3 continuations, 15 nodes total).
+                    int c[4];
+                    for (int b = 0; b < 4; ++b) c[b] = add_node(0, (y_ref[ctr] + b) % V);
+                    for (int b = 0; b < 4; ++b) {
+                        const int n2 = add_node(c[b], (ctr + 1 < (uint64_t) kSteps ? y_ref[ctr + 1] + (b % 2) : b) % V);
+                        if (b < 2) {
+                            const int n3 = add_node(n2, (ctr + 2 < (uint64_t) kSteps ? y_ref[ctr + 2] : b) % V);
+                            if (b == 0 && ctr + 3 < (uint64_t) kSteps) add_node(n3, y_ref[ctr + 3]);
+                        }
+                    }
+                } else if (shapes[si] == kUnbalanced) {
+                    // Exact DSpark-like unbalanced topology: main depth 5, alt1 depth 4, alt2 depth 3, alt3 depth 2, step-1 alt depth 3.
+                    int m0 = add_node(0, (y_ref[ctr] + 2) % V);
+                    int m1 = add_node(m0, (y_ref[ctr] + 3) % V);
+                    int m2 = add_node(m1, (y_ref[ctr] + 4) % V);
+                    int m3 = add_node(m2, (y_ref[ctr] + 5) % V);
+                    add_node(m3, (y_ref[ctr] + 6) % V);
+                    int a0 = add_node(0, y_ref[ctr]);  // matches root!
+                    int a1 = add_node(a0, ctr + 1 < (uint64_t) kSteps ? y_ref[ctr + 1] : 0);
+                    int a2 = add_node(a1, (ctr + 2 < (uint64_t) kSteps ? y_ref[ctr + 2] + 1 : 1) % V);
+                    add_node(a2, 0);
+                    int b0 = add_node(0, (y_ref[ctr] + 5) % V);
+                    add_node(b0, 4);
+                    add_node(0, (y_ref[ctr] + 7) % V);
+                    int c1 = add_node(m0, 6);
+                    add_node(c1, 8);
+                } else if (shapes[si] == kAdversarial) {
+                    // Deliberately NEVER contains y_ref[ctr] (forces 100% reject every round!).
+                    for (int b = 1; b <= 4; ++b) {
+                        const int ch = add_node(0, (y_ref[ctr] + b) % V);
+                        add_node(ch, (y_ref[ctr] + b + 3) % V);
+                    }
+                } else if (shapes[si] == kOracle) {
+                    // Contains the exact oracle path of length up to 4 + decoy siblings at every depth.
+                    int par = 0;
+                    for (int d = 0; d < 4 && ctr + (uint64_t) d < (uint64_t) kSteps; ++d) {
+                        const int decoy = (y_ref[ctr + (uint64_t) d] + 1) % V;
+                        add_node(par, decoy);
+                        par = add_node(par, y_ref[ctr + (uint64_t) d]);
+                    }
+                } else if (shapes[si] == kMidSwitch) {
+                    // Main branch misses at depth 1; alt branch at depth 1 (rank 2 = b0) matches depth 1,
+                    // then its 2nd child matches depth 2, then stops at depth 3.
+                    int m0 = add_node(0, (y_ref[ctr] + 3) % V);
+                    add_node(m0, 0);
+                    int a0 = add_node(0, (y_ref[ctr] + 4) % V);
+                    add_node(a0, 2);
+                    int b0 = add_node(0, y_ref[ctr]);
+                    if (ctr + 1 < (uint64_t) kSteps) {
+                        add_node(b0, (y_ref[ctr + 1] + 2) % V);
+                        int b1 = add_node(b0, y_ref[ctr + 1]);
+                        add_node(b1, (ctr + 2 < (uint64_t) kSteps ? y_ref[ctr + 2] + 3 : 5) % V);
+                    }
+                } else if (shapes[si] == kMaxDepthCap) {
+                    // Build a depth-4 oracle tree, but cap max_depth = min(2, remain - 1).
+                    max_depth = std::min(2, std::max(0, remain - 1));
+                    int par = 0;
+                    for (int d = 0; d < 4 && ctr + (uint64_t) d < (uint64_t) kSteps; ++d) {
+                        par = add_node(par, y_ref[ctr + (uint64_t) d]);
+                    }
+                }
+
+                // Store computed target logit rows per path so target_logits_fn returns stable pointers.
+                std::vector<std::vector<float>> logit_storage;
+                logit_storage.reserve(tree.size());
+                auto t_fn = [&](const std::vector<int>& path) -> const float* {
+                    std::vector<int> h = committed;
+                    h.push_back(root_tok);
+                    h.insert(h.end(), path.begin(), path.end());
+                    logit_storage.push_back(target_logits_for(h));
+                    return logit_storage.back().data();
+                };
+
+                std::vector<int> pnodes;
+                const auto out_toks = dice_verify_tree_batched_host(tree, root_tok, t_fn, V, fp, committed, cfg.seed,
+                                                                    ctr, max_depth, &pnodes);
+                CHECK(!out_toks.empty(), "%s/%s emitted 0 tokens", cfg.name, snames[si]);
+                const int acc = (int) out_toks.size() - 1;
+                CHECK(acc <= max_depth, "%s/%s exceeded max_depth (%d > %d)", cfg.name, snames[si], acc, max_depth);
+                if (acc == 0) saw_all_reject = true;
+                if (acc >= 4) saw_full_accept = true;
+                if (pnodes.size() >= 2 && pnodes[1] > 1) saw_alt_branch = true;
+
+                // Advance committed state & verify pathwise bit-for-bit equality against y_ref!
+                committed.push_back(root_tok);
+                for (int i = 0; i < (int) out_toks.size(); ++i) {
+                    if (ctr < (uint64_t) kSteps) {
+                        CHECK(out_toks[(size_t) i] == y_ref[(size_t) ctr],
+                              "%s/%s pathwise mismatch at pos %llu: got %d want %d", cfg.name, snames[si],
+                              (unsigned long long) ctr, out_toks[(size_t) i], y_ref[(size_t) ctr]);
+                    }
+                    emitted.push_back(out_toks[(size_t) i]);
+                    if (i + 1 < (int) out_toks.size()) committed.push_back(out_toks[(size_t) i]);
+                    ++ctr;
+                }
+                root_tok = out_toks.back();
+                ++round_idx;
+            }
+            if (shapes[si] == kAdversarial) CHECK(saw_all_reject, "%s/adversarial must reject", cfg.name);
+            if (shapes[si] == kOracle) CHECK(saw_full_accept, "%s/oracle must full-accept", cfg.name);
+            if (shapes[si] == kMidSwitch) CHECK(saw_alt_branch, "%s/mid_switch must take alt branch", cfg.name);
+        }
+    }
+    std::printf("[PASS] batched tree pathwise equivalence across 7 shapes (incl. penalties, logit_bias, T=0 & T>0)\n");
+    return 0;
+}
+
+// Statistical Monte Carlo unbiasedness for batched tree verification across skewed, flat, near-tie,
+// and truncated top_p/top_k/min_p distributions (verifying mean KL << 0.001, chi-squared p > 0.001, 0 NaN/Inf).
+int test_tree_statistical_unbiasedness_regimes() {
+    using namespace maya::spec;
+    constexpr uint64_t kRounds = 120000;
+
+    struct Regime {
+        const char* name;
+        std::vector<float> z;
+        std::vector<float> d;
+        float temp, top_p, min_p;
+        int top_k;
+    };
+    const std::vector<Regime> regimes = {
+        {"skewed_T1",
+         {5.0f, 2.2f, 1.0f, 0.2f, -0.5f, -1.5f, -2.5f, -3.5f},
+         {4.2f, 2.5f, 1.3f, 0.3f, -0.4f, -1.2f, -2.2f, -3.0f},
+         1.0f, 1.0f, 0.0f, 0},
+        {"flat_T1",
+         {1.05f, 1.02f, 1.00f, 0.98f, 0.95f, 0.92f, 0.90f, 0.88f},
+         {0.98f, 1.04f, 0.99f, 1.01f, 0.96f, 0.94f, 0.91f, 0.89f},
+         1.0f, 1.0f, 0.0f, 0},
+        {"near_tie_T0.7",
+         {2.000f, 1.999f, 1.998f, 1.997f, 0.2f, -0.5f, -1.0f, -2.0f},
+         {1.995f, 2.002f, 1.997f, 2.001f, 0.3f, -0.4f, -0.9f, -1.8f},
+         0.7f, 1.0f, 0.0f, 0},
+        {"trunc_topp0.8_topk5_minp0.04",
+         {3.2f, 2.7f, 2.2f, 1.6f, 1.0f, 0.4f, -0.5f, -1.5f, -2.5f, -3.5f},
+         {2.8f, 2.9f, 2.0f, 1.7f, 1.1f, 0.5f, -0.3f, -1.2f, -2.0f, -3.0f},
+         0.9f, 0.80f, 0.04f, 5},
+    };
+
+    double kl_sum = 0.0;
+    for (size_t ri = 0; ri < regimes.size(); ++ri) {
+        const Regime& rg = regimes[ri];
+        const int V = (int) rg.z.size();
+        DiceFilterParams fp;
+        fp.temperature = rg.temp;
+        fp.top_p = rg.top_p;
+        fp.top_k = rg.top_k;
+        fp.min_p = rg.min_p;
+        fp.kmax = 0;
+
+        std::vector<double> p_true;
+        dice_target_probs_host(rg.z.data(), V, fp, p_true);
+        std::vector<uint64_t> counts((size_t) V, 0);
+        uint64_t total_emitted = 0;
+        const uint64_t seed = 0x77EE0000ull + (uint64_t) ri * 97ull;
+        uint64_t ctr = 0;
+
+        for (uint64_t r = 0; r < kRounds; ++r) {
+            // Build a 4-branch depth-2 DICE draw-informed tree (1 + 4 + 4 = 9 nodes).
+            int top4[4];
+            float rh4[4];
+            const int k0 = dice_draft_select_topk_host(rg.d.data(), V, fp, 1.4f, 1.0f, seed, ctr, 4, top4, rh4);
+            std::vector<DiceTreeNode> tree;
+            tree.push_back(DiceTreeNode{-1, -1, 0, 1.0});
+            int d1_nodes[4] = {-1, -1, -1, -1};
+            for (int b = 0; b < k0; ++b) {
+                CHECK(std::isfinite(rh4[b]), "non-finite r_hat");
+                d1_nodes[b] = (int) tree.size();
+                tree.push_back(DiceTreeNode{0, top4[b], 1, (double) rh4[b]});
+            }
+            int next4[4];
+            float nrh4[4];
+            const int k1 = dice_draft_select_topk_host(rg.d.data(), V, fp, 1.4f, 1.0f, seed, ctr + 1, 4, next4, nrh4);
+            if (k1 > 0) {
+                for (int b = 0; b < k0; ++b) {
+                    tree.push_back(DiceTreeNode{d1_nodes[b], next4[0], 2, (double) rh4[b] * (double) nrh4[0]});
+                }
+            }
+
+            auto t_fn = [&](const std::vector<int>&) -> const float* { return rg.z.data(); };
+            const auto out = dice_verify_tree_batched_host(tree, 0, t_fn, V, fp, {}, seed, ctr, 2);
+            for (int tok : out) {
+                ++counts[(size_t) tok];
+                ++total_emitted;
+                ++ctr;
+            }
+        }
+        const DistMetrics m = compute_metrics(counts, p_true);
+        kl_sum += m.kl;
+        std::printf("[TREE MC %-28s] tok=%llu chi2=%.2f(df=%d) p=%.4f TV=%.5f KL=%.2e\n", rg.name,
+                    (unsigned long long) total_emitted, m.chi2, m.df, m.p_value, m.tv, m.kl);
+        CHECK(m.zero_support_hits == 0, "%s: emitted %d tokens outside truncated support", rg.name,
+              m.zero_support_hits);
+        CHECK(m.p_value > 0.001, "%s: tree MC chi2 p=%.6f failed", rg.name, m.p_value);
+        CHECK(m.tv < 0.005, "%s: tree MC TV=%.6f too large", rg.name, m.tv);
+        CHECK(m.kl < 0.001, "%s: tree MC KL=%.6e too large", rg.name, m.kl);
+    }
+    const double mean_kl = kl_sum / (double) regimes.size();
+    std::printf("[PASS] tree MC unbiasedness: mean KL = %.2e (<< 0.001), 0 NaN/Inf\n", mean_kl);
+    CHECK(mean_kl < 0.001, "mean KL %.6e too large", mean_kl);
+    return 0;
+}
+
+// 8-stream concurrent isolation check mixing T=0, T>0 linear, and T>0 tree verification.
+int test_concurrent_n8_tree_isolation() {
+    using namespace maya::spec;
+    constexpr int kStreams = 8;
+    constexpr int V = 10;
+    constexpr int kTokens = 48;
+
+    std::vector<std::vector<float>> Z(kStreams, std::vector<float>(V));
+    for (int s = 0; s < kStreams; ++s)
+        for (int v = 0; v < V; ++v) Z[(size_t) s][(size_t) v] = 2.1f - 0.25f * (float) ((v + s * 3) % V);
+
+    struct StreamCfg {
+        float temp, top_p;
+        int top_k;
+        uint64_t seed;
+        bool use_tree;
+    };
+    const StreamCfg sc[kStreams] = {
+        {1.0f, 1.0f, 0, 10001ull, true},  {0.0f, 1.0f, 1, 10002ull, false},
+        {0.8f, 0.9f, 6, 10003ull, true},  {1.2f, 0.95f, 8, 10004ull, false},
+        {1.0f, 1.0f, 0, 10005ull, true},  {0.0f, 1.0f, 1, 10006ull, true},
+        {0.7f, 0.85f, 5, 10007ull, true}, {1.1f, 1.0f, 0, 10008ull, false},
+    };
+
+    // Solo linear reference for every stream.
+    std::vector<std::vector<int>> solo(kStreams);
+    for (int s = 0; s < kStreams; ++s) {
+        DiceFilterParams fp;
+        fp.temperature = sc[s].temp;
+        fp.top_p = sc[s].top_p;
+        fp.top_k = sc[s].top_k;
+        for (int t = 0; t < kTokens; ++t) {
+            solo[(size_t) s].push_back(dice_target_sample_host(Z[(size_t) s].data(), V, fp, sc[s].seed, (uint64_t) t));
+        }
+    }
+
+    // Interleaved 8-stream execution mixing tree verify and linear steps.
+    std::vector<std::vector<int>> inter(kStreams);
+    uint64_t ctr[kStreams] = {};
+    while (true) {
+        bool any = false;
+        for (int s = kStreams - 1; s >= 0; --s) {
+            if ((int) inter[(size_t) s].size() >= kTokens) continue;
+            any = true;
+            DiceFilterParams fp;
+            fp.temperature = sc[s].temp;
+            fp.top_p = sc[s].top_p;
+            fp.top_k = sc[s].top_k;
+            const int rem = kTokens - (int) inter[(size_t) s].size();
+            if (sc[s].use_tree && rem > 1) {
+                int top4[4];
+                float rh4[4];
+                const int k0 = dice_draft_select_topk_host(Z[(size_t) s].data(), V, fp, 1.4f, 1.0f, sc[s].seed, ctr[s],
+                                                           4, top4, rh4);
+                std::vector<DiceTreeNode> tree;
+                tree.push_back(DiceTreeNode{-1, -1, 0, 1.0});
+                for (int b = 0; b < k0; ++b) tree.push_back(DiceTreeNode{0, top4[b], 1, (double) rh4[b]});
+                auto t_fn = [&](const std::vector<int>&) -> const float* { return Z[(size_t) s].data(); };
+                const auto out =
+                    dice_verify_tree_batched_host(tree, 0, t_fn, V, fp, {}, sc[s].seed, ctr[s], std::min(1, rem - 1));
+                for (int tok : out) {
+                    inter[(size_t) s].push_back(tok);
+                    ++ctr[s];
+                }
+            } else {
+                inter[(size_t) s].push_back(
+                    dice_target_sample_host(Z[(size_t) s].data(), V, fp, sc[s].seed, ctr[s]++));
+            }
+        }
+        if (!any) break;
+    }
+
+    for (int s = 0; s < kStreams; ++s) {
+        CHECK(inter[(size_t) s] == solo[(size_t) s], "stream %d diverged under N=8 tree+linear interleaving", s);
+    }
+    std::printf("[PASS] concurrent N=8 multi-stream tree+linear RNG/state isolation\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -804,6 +1270,10 @@ int main() {
     if (test_naive_shared_u_is_biased() != 0) return 1;
     if (test_concurrent_n4_isolation() != 0) return 1;
     if (test_mle_calibration() != 0) return 1;
+    if (test_draft_topk_invariants() != 0) return 1;
+    if (test_tree_pathwise_equivalence_all_shapes() != 0) return 1;
+    if (test_tree_statistical_unbiasedness_regimes() != 0) return 1;
+    if (test_concurrent_n8_tree_isolation() != 0) return 1;
     std::printf("ALL dice_sampler_test CHECKS PASSED.\n");
     return 0;
 }

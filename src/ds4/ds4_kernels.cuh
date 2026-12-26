@@ -633,6 +633,16 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 /// share's rows give markov_add_q8's bits for them.
 static constexpr int kMkArgMaxBlocks = 512;
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s);
+/// Batched non-destructive Markov bias (DS4_TREE_SPEC + DS4_DICE): reads H once for up to 4 sibling lanes,
+/// writing dst[b * V + v] = base_logits[v] + H[v] . E[tok_pool[off[b]]] for each lane with tok >= 0.
+struct MarkovBatchOff {
+    int n = 0;
+    int off[4] = {};
+};
+void markov_add_batch_out(const float* base_logits, float* dst_logits, const uint16_t* E, const uint16_t* H,
+                          const int* tok_pool, MarkovBatchOff cfg, int V, int R, cudaStream_t s);
+void markov_add_q8_batch_out(const float* base_logits, float* dst_logits, const uint16_t* E, const uint8_t* Hq,
+                             const int* tok_pool, MarkovBatchOff cfg, int V, int R, cudaStream_t s);
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s);
 void markov_share_q8_argmax(const float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int v0, int R,
                             float* part_v, int* part_i, unsigned* cnt, unsigned* slot, unsigned seq, cudaStream_t s);
@@ -869,5 +879,24 @@ void dice_sample_draft(const float* logits, int n_tokens, int n_vocab, const may
                        float alpha, float sigma, int* out, float* r_hat_out, cudaStream_t s);
 void dice_sample_verify(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const maya::kernels::SamplerParams& p, int* out, cudaStream_t s);
+/// Batched DICE draw-informed top-K (K = 4) candidate selection for tree drafting (DS4_TREE_SPEC=1 + DS4_DICE=1).
+/// All lanes b < cfg.n share Gumbel counter p.counter. Lane b reads logits + b * n_vocab and writes 4 pairs into
+/// out_ids[slot*4..+3] / out_rhat[slot*4..+3]; lanes with cfg.parent_off[b] >= 0 and out_ids[parent_off] < 0 are
+/// skipped (written as -1 / 0.0f). Lane 0 optionally mirrors rank-0 into main_tok_out / main_rhat_out.
+struct DiceDraftTopkCfg {
+    int n = 0;
+    int slot[4] = {};
+    int parent_off[4] = {};
+};
+void dice_sample_draft_topk(const float* logits, int n_vocab, const maya::kernels::SamplerParams& p, float alpha,
+                            float sigma, DiceDraftTopkCfg cfg, int* out_ids, float* out_rhat, int* main_tok_out,
+                            float* main_rhat_out, cudaStream_t s);
+/// Depth-indexed lossless DICE Gumbel-max tree target verification: node t < n_tokens uses Gumbel counter
+/// p.counter + depths.depth[t] and row t of `history` (exact ancestor path when penalties are active).
+struct DiceTreeDepths {
+    int depth[kWin] = {};
+};
+void dice_sample_verify_tree(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                             const maya::kernels::SamplerParams& p, DiceTreeDepths depths, int* out, cudaStream_t s);
 
 }  // namespace maya::ds4
