@@ -1747,6 +1747,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_link_libraries(ds4_graph_handoff_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
         add_test(NAME ds4_graph_handoff_test COMMAND ds4_graph_handoff_test)
         set_tests_properties(ds4_graph_handoff_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        # PCIe stream_fetch_kernel zero-copy (ready-skip, ld.global.cs) + staged fallback + bad-pick parity (<25 MiB VRAM).
+        add_executable(ds4_pcie_fetch_test tests/ds4_pcie_fetch_test.cu)
+        target_include_directories(ds4_pcie_fetch_test PRIVATE ${_maya_gpu_include_directories} include src/ds4)
+        target_link_libraries(ds4_pcie_fetch_test PRIVATE ${_maya_gpu_runtime_target})
+        add_test(NAME ds4_pcie_fetch_test COMMAND ds4_pcie_fetch_test)
+        set_tests_properties(ds4_pcie_fetch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter

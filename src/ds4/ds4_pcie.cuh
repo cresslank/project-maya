@@ -60,6 +60,18 @@ __device__ __forceinline__ void pull_nap() {
 #endif
 }
 
+// streaming 16-byte host read: bypasses L2 retention for PCIe zero-copy/staging loads while keeping normal VRAM stores
+// warm in L2 for the immediate moe_gate_up that consumes the staging/landing slot
+__device__ __forceinline__ uint4 pull_ld_u4(const uint4* p) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
 // grid: up to one block a multiprocessor.  Block 0's thread 0 polls the host's flags (the others wait on device copies
 // of them in dflag [kPullFlags] - so the link is not flooded with polls); each streamed pick's matrices, each once read,
 // copied from pinned memory into its slot (vram + i stride; copy 0: the kernels read them where they lie - an
@@ -97,26 +109,30 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     for (int i = 0; i < k; ++i) {
         if (s_src[i] == 0ull) continue;
         for (int r = 0; r < 3; ++r) {
-            const int f = 1 + 3 * i + r;
-            if (tid == 0) {
-                if (blockIdx.x == 0) {
-                    while (vp->ready[i][r] != seq) pull_nap();
-                    __threadfence_system();
-                    df[f] = vp->bad[i] != 0u ? ~seq : seq;   // (a failed read: ~seq - no other request's seq soon)
-                    __threadfence();
-                } else {
-                    while (df[f] != seq && df[f] != ~seq) pull_nap();
-                    __threadfence();
+            // (s_mat[i][r] != 0ull: in-place zero-copy / pinned RAM store already resident and released before vp->seq
+            //  was published - skip the per-matrix PCIe ready poll and inter-block df[f] barrier)
+            if (s_mat[i][r] == 0ull) {
+                const int f = 1 + 3 * i + r;
+                if (tid == 0) {
+                    if (blockIdx.x == 0) {
+                        while (vp->ready[i][r] != seq) pull_nap();
+                        __threadfence_system();
+                        df[f] = vp->bad[i] != 0u ? ~seq : seq;   // (a failed read: ~seq - no other request's seq soon)
+                        __threadfence();
+                    } else {
+                        while (df[f] != seq && df[f] != ~seq) pull_nap();
+                        __threadfence();
+                    }
+                    if (df[f] != seq) s_bad[i] = 1u;
                 }
-                if (df[f] != seq) s_bad[i] = 1u;
+                __syncthreads();
             }
-            __syncthreads();
             if (s_bad[i] || !copy) continue;
             const uint4* src = (const uint4*) (s_mat[i][r] != 0ull ? s_mat[i][r] : s_src[i] + m.off[r]);
             uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
             const size_t n16 = (m.bytes[r] + 15) / 16;
             for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16; j += (size_t) gridDim.x * blockDim.x)
-                dst[j] = src[j];
+                dst[j] = pull_ld_u4(src + j);
         }
     }
     __syncthreads();

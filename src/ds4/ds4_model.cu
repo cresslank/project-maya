@@ -5129,6 +5129,26 @@ struct Model::Impl {
         }
         return read_mx_file(l, e, blob);
     }
+    bool read_mx_mat(const Layer& l, int e, int r, uint8_t* dst) const {   // one matrix (r: 0 gate, 1 up, 2 down)
+        const size_t nb = mx_part_bytes(l, r);
+        if (l.mtp_mxfp4_buf) {
+            std::memcpy(dst, l.mtp_mxfp4_buf->data() + (size_t) e * l.blob + l.lay.trellis[r], nb);
+            return true;
+        }
+        if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
+            const int s = l.ram[(size_t) e];
+            if (copy_mode) {
+                const size_t pnb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+                for (int X = 0; X < NH; ++X)
+                    std::memcpy(dst + (size_t) X * pnb,
+                                ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], pnb);
+            } else {
+                std::memcpy(dst, ram_slots[(size_t) s] + l.lay.trellis[r], nb);
+            }
+            return true;
+        }
+        return pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], nb, dst);
+    }
     bool read_mx_file(const Layer& l, int e, uint8_t* blob, bool cached = false) const {   // (the movers: never a slot that may change; cached: through the page cache)
         if (l.mtp_mxfp4_buf) {
             std::memcpy(blob, l.mtp_mxfp4_buf->data() + (size_t) e * l.blob, l.blob);
@@ -15043,26 +15063,48 @@ struct Model::Impl {
         const size_t nc = ram_chunks.size();
         zc_chunk.resize(nc, 0);
         std::vector<char> mine(nc, 0);   // (1: this call pinned it, 2: it failed)
-        const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable);
-        std::atomic<size_t> next{0};
-        std::vector<std::thread> th;
-        for (int t = 0; t < 8; ++t)   // (pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
-            th.emplace_back([&] {
-                for (size_t c; (c = next.fetch_add(1)) < nc;)
-                    if (!zc_chunk[c])
-                        mine[c] = cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) == cudaSuccess ? 1 : 2;
-            });
-        for (auto& t : th) t.join();
-        double gb = 0;
-        bool all = true;
-        for (size_t c = 0; c < nc; ++c) {
-            all = all && (zc_chunk[c] || mine[c] == 1);
-            gb += (double) ram_chunk_bytes[c] / 1e9;
+        bool any_integrated = false;
+        for (const Dev& d : devs) {
+            int integ = 0;
+            if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, d.id) != cudaSuccess) cudaGetLastError();
+            any_integrated = any_integrated || integ != 0;
         }
+        // When cp_pin already locks every chunk of ram_chunks for prompt DMA, add cudaHostRegisterMapped so the decode
+        // PCIe lane also pulls these already-pinned experts in place (zero extra host RAM pinned). If Mapped fails on
+        // any chunk, fall back cleanly to Portable alone so prompt DMA never regresses.
+        const bool want_zc_map =
+            pcie::zc_share_cp_pin(pk.gguf, lane_env_off(), env_tri("DS4_STREAM_ZC"), NH, any_integrated, zc_host_ptr());
+        auto try_pin = [&](unsigned pin_fl) -> bool {
+            std::fill(mine.begin(), mine.end(), 0);
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> th;
+            for (int t = 0; t < 8; ++t)   // (pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
+                th.emplace_back([&] {
+                    for (size_t c; (c = next.fetch_add(1)) < nc;)
+                        if (!zc_chunk[c])
+                            mine[c] = cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) == cudaSuccess ? 1 : 2;
+                });
+            for (auto& t : th) t.join();
+            bool ok = true;
+            for (size_t c = 0; c < nc; ++c) ok = ok && (zc_chunk[c] || mine[c] == 1);
+            if (!ok) {
+                cudaGetLastError();
+                for (size_t c = 0; c < nc; ++c)
+                    if (mine[c] == 1) cudaHostUnregister(ram_chunks[c]);
+                std::fill(mine.begin(), mine.end(), 0);
+            }
+            return ok;
+        };
+        double gb = 0;
+        for (size_t c = 0; c < nc; ++c) gb += (double) ram_chunk_bytes[c] / 1e9;
+        bool zc_mapped = false;
+        bool all = false;
+        if (want_zc_map) {
+            all = try_pin(copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped));
+            if (all) zc_mapped = true;
+        }
+        if (!all) all = try_pin(copy_pin_flags(cudaHostRegisterPortable));
         if (!all) {
-            cudaGetLastError();
-            for (size_t c = 0; c < nc; ++c)
-                if (mine[c] == 1) cudaHostUnregister(ram_chunks[c]);
             std::fprintf(stderr, "ds4: pinning the copied experts (%.1f GB) failed - the prompt path stages them as before\n", gb);
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
             {   // (#794: a failed pin, given back, that still left a GPU near empty - said with the numbers)
@@ -15109,11 +15151,21 @@ struct Model::Impl {
             }
         }
 #endif
+        bool any_mine = false;
         for (size_t c = 0; c < nc; ++c)
-            if (mine[c] == 1) zc_chunk[c] = 1;
+            if (mine[c] == 1) {
+                zc_chunk[c] = 1;
+                any_mine = true;
+            }
         cp_dma = true;
-        std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s%s): the prompt path DMAs them in place\n", gb,
-                     (now_ms() - t0) / 1000.0, pin_dec.reason == CopyPinReason::EnvOn ? ", DS4_COPY_PIN=1" : "");
+        if (zc_mapped && (!ln_zc || any_mine)) {
+            zc_slot.assign(ram_part.size(), 1);
+            zc_delta.assign(ram_part.size(), 0);
+            ln_zc = !ram_part.empty();
+        }
+        std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s%s): the prompt path DMAs them in place%s\n",
+                     gb, (now_ms() - t0) / 1000.0, pin_dec.reason == CopyPinReason::EnvOn ? ", DS4_COPY_PIN=1" : "",
+                     (zc_mapped && ln_zc) ? "; PCIe lane pulls them in place (zero-copy)" : "");
     }
     // #589: Windows (WDDM) caps the memory one process may lock, and with 160 GB of RAM pinning 131.8 GB of copied
     // experts succeeded and left too little for the prompt path's own pinned staging (cudaHostAlloc 385 MiB failed:
@@ -15153,7 +15205,8 @@ struct Model::Impl {
     }
     bool zc_ok(const Layer& l, int e) const {   // expert e pulled in place: it has a pinned copy
         if (!ln_zc || l.ram.empty() || l.ram[(size_t) e] < 0) return false;
-        return zc_slot[(size_t) l.ram[(size_t) e]] != 0;
+        const int sl = l.ram[(size_t) e];
+        return (size_t) sl < zc_slot.size() && zc_slot[(size_t) sl] != 0;
     }
     bool zc_layer_full(const Layer& l) const {
         // The device decides before the service thread returns this route's mask, so route-local coverage is not enough.
@@ -25373,6 +25426,7 @@ struct Model::Impl {
                 (std::getenv("DS4_STREAM_ZC") == nullptr || std::atoi(std::getenv("DS4_STREAM_ZC")) != 0))
                 k += "_pin";
         }
+        if (env_tri("DS4_STREAM_ZC") == 0) k += " | no_zc";
         return k;
     }
     void lane_put(const std::string& key, const std::string& vals) {
@@ -25456,13 +25510,17 @@ struct Model::Impl {
         const bool held = zc || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
         // (the RAM store's copy when it holds one: pinned while it is copied, nothing read from the files)
         const int ss = !held && store_reads(l, e) ? store->acquire(l.il, e) : -1;
-        bool ok = !held || zc || read_mx(l, e, stg);
+        bool ok = true;
         for (int r = 0; r < 3; ++r) {
-            if (ok && !held && ss >= 0)
-                std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
-            else if (ok && !held)
-                ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
-                                stg + l.lay.trellis[r]);
+            if (ok && !zc) {
+                if (held)
+                    ok = read_mx_mat(l, e, r, stg + l.lay.trellis[r]);   // (per-matrix overlap: GPU pulls gate while up/down copy)
+                else if (ss >= 0)
+                    std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
+                else
+                    ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
+                                    stg + l.lay.trellis[r]);
+            }
             if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
                 J.bad.fetch_or(1u << i);
                 *(volatile unsigned*) &J.pull->bad[i] = 1u;
@@ -26060,14 +26118,19 @@ struct Model::Impl {
         LaneDev& D = ln_dev[(size_t) di];
         const unsigned seq = ++ln_cal_seq;
         int slot[kPicks], se[kPicks];
-        for (int q = 0; q < n; ++q) slot[q] = q, se[q] = ex[q];
+        bool all_zc = n > 0;
+        for (int q = 0; q < n; ++q) {
+            slot[q] = q;
+            se[q] = ex[q];
+            all_zc = all_zc && zc_ok(l, ex[q]);
+        }
         lane_publish(ln_cal_pull, seq, D, (1u << n) - 1u, &l, se);
         cudaSetDevice(devs[(size_t) di].id);
         pcie::stream_fetch(ln_cal_pull, seq, D.cflag, D.vram, D.stride, lane_mats(l), !D.direct, plan, plan2,
                            std::max(n, 1), D.blocks, D.cs);
-        lane_go(l, di, n, slot, ex, ln_cal_pull, seq);
+        if (!all_zc) lane_go(l, di, n, slot, ex, ln_cal_pull, seq);
         const bool ok = cudaStreamSynchronize(D.cs) == cudaSuccess;
-        const unsigned bad = lane_wait();
+        const unsigned bad = all_zc ? 0u : lane_wait();
         if (!ok) cudaGetLastError();
         return ok && bad == 0;
     }
@@ -26145,7 +26208,7 @@ struct Model::Impl {
             k.oc = std::max(0.0, t1 - k.c);
         }
         double s1 = 1e30, s3 = 1e30;
-        lane_stream_ms(l, C.dev, ex, 3, 1, rot, b);   // (the link and the readers awake)
+        lane_stream_ms(l, C.dev, ex, 3, 2, rot, b);   // (the link exits Gen2 idle and the readers awake)
         for (int round = 0; round < 5; ++round) {
             const double a = lane_stream_ms(l, C.dev, ex, 1, 3, rot, b);
             const double c = lane_stream_ms(l, C.dev, ex, 3, 3, rot, b);
@@ -26283,7 +26346,7 @@ struct Model::Impl {
                 cudaMemset(b.sh, 0, (size_t) g.dim * 4);
             }
             C.key = lane_dev_key(C.dev) + " | " + C.fmt + " | " + std::to_string(cpu_threads()) + " threads, " +
-                    std::to_string(ln_readers) + " readers" + (copy_mode ? ", copies" : "") +
+                    std::to_string(ln_readers) + " readers" + (copy_mode ? ", copies" : "") + (ln_zc ? ", zc" : "") +
                     (store && store->pinned() ? ", store_pin" : "");
             const pcie::Costs* cpu = nullptr;
             for (const auto& cd : cpu_done)
