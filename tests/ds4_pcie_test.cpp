@@ -122,8 +122,40 @@ int main() {
     CHECK(!pcie::direct_allowed(true, true, false, true));
     CHECK(!pcie::direct_allowed(true, true, true, true));
 
+    // Shared cp_pin zero-copy policy: when cp_pin already registers ram_chunks for prompt DMA on multi-GPU discrete
+    // GGUF setups (NH == 1, host_ptr_ok), adding cudaHostRegisterMapped gives the PCIe decode lane ~26-28 GB/s
+    // zero-copy pulls at zero extra pinned host RAM.
+    for (bool gguf : {false, true})
+        for (bool lane_off : {false, true})
+            for (int zc_tri : {-1, 0, 1})
+                for (int nh : {1, 2})
+                    for (bool integ : {false, true})
+                        for (bool host_ptr : {false, true}) {
+                            const bool want = gguf && !lane_off && zc_tri != 0 && nh == 1 && !integ && host_ptr;
+                            CHECK(pcie::zc_share_cp_pin(gguf, lane_off, zc_tri, nh, integ, host_ptr) == want);
+                        }
+
+    // kdesk 2x RTX PRO 6000 Blackwell (PCIe Gen5 x8) lossless MXFP4 (18.8 MB/expert):
+    // - Pre-fix (!ln_zc, serial memcpy into ln_host + ready poll): p=1.512..2.092 ms -> streams 0 warm picks ("lane off").
+    // - Post-fix (cp_pin shared ZC + no ready poll): p~0.70 ms, op~0.02 ms -> streams warm picks at both unloaded and
+    //   loaded decode CPU speeds.
+    const pcie::Costs kdesk_old_gpu0{0.092, 0.318, 1.512, 0.250, 0.015, 3.0};
+    const pcie::Costs kdesk_old_gpu1{0.092, 0.318, 2.092, 0.250, 0.015, 3.0};
+    CHECK(pcie::table(kdesk_old_gpu0, 8, 6) == "0 0 0 0 0 0 0");
+    CHECK(pcie::table(kdesk_old_gpu1, 8, 6) == "0 0 0 0 0 0 0");
+    CHECK(!pcie::streams_any(kdesk_old_gpu0, 8, 6, false));
+    CHECK(!pcie::streams_any(kdesk_old_gpu1, 8, 6, false));
+
+    const pcie::Costs kdesk_zc_unloaded{0.092, 0.318, 0.700, 0.020, 0.015, 3.0};
+    CHECK(pcie::streams_any(kdesk_zc_unloaded, 8, 6, false));
+    CHECK(pcie::split(kdesk_zc_unloaded, 6, 0u, 8) != 0u);
+
+    const pcie::Costs kdesk_zc_loaded{0.250, 0.150, 0.700, 0.020, 0.015, 3.0};
+    CHECK(pcie::streams_any(kdesk_zc_loaded, 8, 6, false));
+    CHECK(pcie::split(kdesk_zc_loaded, 4, 0u, 8) != 0u);
+
     std::puts("DS4 PCIe gates: persisted lane off, no/zero/partial pinning, force and hold cases passed; the warm-only "
               "decision where no pick can be cold (#551) passed; decode's checks keep streaming on a tie on one GPU "
               "(#697), a layer split turns a tie off (#956); the one-GPU path's warm rule (#920) passed; direct-mode "
-              "landing and zero-copy guards (#1752) passed");
+              "landing and zero-copy guards (#1752) passed; shared cp_pin ZC policy and kdesk Gen5 split math passed");
 }

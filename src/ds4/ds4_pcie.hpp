@@ -157,6 +157,14 @@ inline bool direct_allowed(bool integrated, bool has_host_dev, bool zc_active, b
     return integrated && has_host_dev && !zc_active && !store_pinned;
 }
 
+/// Whether `cp_pin()` (which already pins every chunk of `ram_chunks` for prompt-path DMA) should add
+/// `cudaHostRegisterMapped` so the decode PCIe lane (`stream_fetch_kernel`) pulls those already-pinned copies in place
+/// (zero-copy) on multi-GPU / non-`ln_one` setups too - pinning zero extra host RAM while avoiding the host memcpy into
+/// `ln_host` staging. `zc_env_tri`: -1 unset (auto), 0 explicitly off (DS4_STREAM_ZC=0), 1 explicitly on.
+inline bool zc_share_cp_pin(bool gguf, bool lane_off, int zc_env_tri, int nh, bool any_integrated, bool host_ptr_ok) {
+    return gguf && !lane_off && zc_env_tri != 0 && nh == 1 && !any_integrated && host_ptr_ok;
+}
+
 /// The times file (DS4_LANE_CAL, by default <pack>/lane-times.txt): a line a key, "key<TAB>values".  get: the values
 /// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file.
 inline std::string cal_get(const std::string& file, const std::string& key) {
