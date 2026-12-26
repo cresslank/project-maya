@@ -37130,6 +37130,7 @@ struct Model::Impl {
         for (int il = 0; il < kMaxL; ++il)   // the second, past the quiet, is the authoritative one: the window's
             if (seq[il] != 0) lane_fill_hole(seq[il], true);   // late kernels are done, and whatever they wrote -
         lane_abort_clear();   // a torn mix of their own publish and the first fill - is replaced wholesale
+        graphs_drop_all();    // drop any captured CUDA graphs that could replay state from the failed window
         std::fprintf(stderr, "ds4: window recovery: fill#2 done, cleared at %.1f ms\n", now_ms() - t0);
     }
     void lane_recover_wplan() { lane_recover_seq(wplan.seq, wplan.win); }
