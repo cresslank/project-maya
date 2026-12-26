@@ -16,9 +16,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #if defined(__has_include)
-#if __has_include(<linux/io_uring.h>) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#if __has_include(<linux/io_uring.h>) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && \
+    defined(__NR_io_uring_register)
 #include <linux/io_uring.h>
 #define MAYA_HAVE_IO_URING 1
 #endif
@@ -1813,8 +1815,29 @@ public:
 
     static constexpr uint32_t kUringEntries = 2048u;
     static constexpr size_t kUringSlotBytes = 8192u;  // 2 x 4 KiB covers any <=4 KiB row crossing one 4 KiB boundary
+    static constexpr size_t kUringMaxIovBytes = (1ULL << 30);  // 1 GiB max per kernel iovec
+    static constexpr size_t kUringMaxIov =
+#if defined(__linux__) && defined(UIO_MAXIOV)
+        (UIO_MAXIOV < 1024 ? static_cast<size_t>(UIO_MAXIOV) : 1024u);
+#else
+        1024u;
+#endif
+    static constexpr uint8_t kUringMaxTransientRetries = 2u;
+    static constexpr uint8_t kUringMaxShortRetries = 4u;
+
+    struct UringOptions {
+        int fixed_bufs = -1;            // -1 = env DS4_ENGRAM_IOURING_FIXED (default 1), 0 = off, 1 = on
+        size_t max_fixed_bytes = 0;     // 0 = auto (full pool stepped down to RLIMIT_MEMLOCK), >0 = cap
+        bool force_reg_fail = false;    // unit-test hook: simulate IORING_REGISTER_BUFFERS failure (ENOMEM)
+        bool quiet = false;             // suppress startup stderr log (used by repeated test/bench loops)
+    };
 
     bool enable_linux_uring(int* err_out = nullptr) {
+        UringOptions opts;
+        return enable_linux_uring(err_out, opts);
+    }
+
+    bool enable_linux_uring(int* err_out, const UringOptions& opts) {
         close_linux_uring();
 #if MAYA_HAVE_IO_URING
         if (direct_active_files() == 0) {
@@ -1851,6 +1874,101 @@ public:
             return false;
         }
         std::memset(pool, 0, pool_sz);
+
+        const bool want_fixed =
+            opts.fixed_bufs >= 0 ? (opts.fixed_bufs != 0)
+                                 : EngramIo::parse_bool_env(std::getenv("DS4_ENGRAM_IOURING_FIXED"), true);
+        bool fixed_ok = false;
+        size_t fixed_bytes = 0;
+        uint32_t fixed_slots = 0;
+        uint32_t fixed_buf_cnt = 0;
+        uint32_t fixed_slots_per_iov = 1u;
+        int fixed_err = 0;
+        struct rlimit rl {};
+        const bool have_rl = (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0);
+        if (want_fixed) {
+            if (opts.force_reg_fail) {
+                fixed_err = ENOMEM;
+            } else {
+                const size_t raw_cap =
+                    (opts.max_fixed_bytes > 0 && opts.max_fixed_bytes < pool_sz) ? opts.max_fixed_bytes : pool_sz;
+                const size_t cap_bytes = (raw_cap / kUringSlotBytes) * kUringSlotBytes;
+                std::vector<size_t> candidates;
+                auto push_cand = [&](size_t b) {
+                    const size_t aligned = (b / kUringSlotBytes) * kUringSlotBytes;
+                    if (aligned < kUringSlotBytes) return;
+                    if (candidates.empty() || aligned < candidates.back()) candidates.push_back(aligned);
+                };
+                if (cap_bytes >= kUringSlotBytes) push_cand(cap_bytes);
+                if (have_rl && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < cap_bytes) {
+                    push_cand(static_cast<size_t>(rl.rlim_cur));
+                }
+                size_t step = candidates.empty() ? 0u : candidates.back();
+                while (step >= 2u * kUringSlotBytes) {
+                    step /= 2u;
+                    push_cand(step);
+                }
+
+                const size_t slots_per_iov_raw = kUringMaxIovBytes / kUringSlotBytes;
+                const uint32_t slots_per_iov = static_cast<uint32_t>(
+                    (std::max)(static_cast<size_t>(1u),
+                               (std::min)(slots_per_iov_raw, static_cast<size_t>(kUringEntries))));
+                const size_t iov_max_bytes = static_cast<size_t>(slots_per_iov) * kUringSlotBytes;
+                std::vector<struct iovec> iovs;
+                for (size_t try_bytes : candidates) {
+                    iovs.clear();
+                    size_t off = 0;
+                    while (off < try_bytes && iovs.size() < kUringMaxIov) {
+                        const size_t chunk = (std::min)(iov_max_bytes, try_bytes - off);
+                        struct iovec iv {};
+                        iv.iov_base = static_cast<uint8_t*>(pool) + off;
+                        iv.iov_len = chunk;
+                        iovs.push_back(iv);
+                        off += chunk;
+                    }
+                    if (off != try_bytes || iovs.empty()) {
+                        fixed_err = EINVAL;
+                        break;
+                    }
+                    const long reg = ::syscall(__NR_io_uring_register, rfd, IORING_REGISTER_BUFFERS, iovs.data(),
+                                               static_cast<unsigned>(iovs.size()));
+                    if (reg == 0) {
+                        fixed_ok = true;
+                        fixed_bytes = try_bytes;
+                        fixed_slots = static_cast<uint32_t>(try_bytes / kUringSlotBytes);
+                        fixed_buf_cnt = static_cast<uint32_t>(iovs.size());
+                        fixed_slots_per_iov = slots_per_iov;
+                        fixed_err = 0;
+                        break;
+                    }
+                    fixed_err = errno != 0 ? errno : EIO;
+                    if (fixed_err != ENOMEM && fixed_err != EOVERFLOW && fixed_err != E2BIG) break;
+                }
+            }
+        }
+
+        if (!opts.quiet) {
+            if (!want_fixed) {
+                std::fprintf(stderr,
+                             "ds4: engram io_uring fixed_bufs=off (DS4_ENGRAM_IOURING_FIXED=0, using IORING_OP_READ)\n");
+            } else if (fixed_ok) {
+                std::string lim = "unknown";
+                if (have_rl) {
+                    lim = rl.rlim_cur == RLIM_INFINITY
+                              ? "unlimited"
+                              : (std::to_string(static_cast<unsigned long long>(rl.rlim_cur >> 10)) + " KiB");
+                }
+                std::fprintf(stderr,
+                             "ds4: engram io_uring fixed_bufs=on (bufs=%u, bytes=%zu, slots=%u/%u, memlock=%s, "
+                             "DS4_ENGRAM_IOURING_FIXED=1)\n",
+                             fixed_buf_cnt, fixed_bytes, fixed_slots, kUringEntries, lim.c_str());
+            } else {
+                std::fprintf(stderr,
+                             "ds4: engram io_uring fixed_bufs=fallback (errno %d: %s, using IORING_OP_READ)\n",
+                             fixed_err, std::strerror(fixed_err));
+            }
+        }
+
         std::lock_guard<std::mutex> lk(uring_mu_);
         uring_fd_ = rfd;
         uring_sq_ptr_ = sq_ptr;
@@ -1859,6 +1977,7 @@ public:
         uring_cq_sz_ = cq_ring_sz;
         uring_sqes_ = static_cast<struct io_uring_sqe*>(sqes_ptr);
         uring_sqes_sz_ = sqes_sz;
+        uring_sq_head_ = reinterpret_cast<unsigned*>(static_cast<char*>(sq_ptr) + p.sq_off.head);
         uring_sq_tail_ = reinterpret_cast<unsigned*>(static_cast<char*>(sq_ptr) + p.sq_off.tail);
         uring_sq_mask_ = reinterpret_cast<unsigned*>(static_cast<char*>(sq_ptr) + p.sq_off.ring_mask);
         uring_sq_array_ = reinterpret_cast<unsigned*>(static_cast<char*>(sq_ptr) + p.sq_off.array);
@@ -1869,14 +1988,27 @@ public:
         uring_sq_entries_ = p.sq_entries;
         uring_pool_ = static_cast<uint8_t*>(pool);
         uring_pool_sz_ = pool_sz;
+        uring_fixed_registered_ = fixed_ok;
+        uring_fixed_runtime_off_.store(false, std::memory_order_relaxed);
+        uring_fixed_bytes_.store(fixed_bytes, std::memory_order_relaxed);
+        uring_fixed_slots_.store(fixed_slots, std::memory_order_relaxed);
+        uring_fixed_buf_cnt_.store(fixed_buf_cnt, std::memory_order_relaxed);
+        uring_fixed_slots_per_iov_ = fixed_slots_per_iov;
+        uring_fixed_errno_.store(fixed_err, std::memory_order_relaxed);
+        uring_fixed_active_.store(fixed_ok, std::memory_order_release);
+        uring_in_flight_ = 0u;
         uring_meta_.assign(kUringEntries, UringSlotMeta{});
-        uring_free_.clear();
-        uring_free_.reserve(kUringEntries);
-        for (uint32_t i = kUringEntries; i > 0; --i) uring_free_.push_back(i - 1u);
+        uring_free_fixed_.clear();
+        uring_free_unfixed_.clear();
+        uring_free_fixed_.reserve(fixed_slots);
+        uring_free_unfixed_.reserve(kUringEntries - fixed_slots);
+        for (uint32_t i = fixed_slots; i > 0u; --i) uring_free_fixed_.push_back(i - 1u);
+        for (uint32_t i = kUringEntries; i > fixed_slots; --i) uring_free_unfixed_.push_back(i - 1u);
         uring_bfds_.assign(linux_paths_.size(), os::kBadFd);
         uring_active_.store(true, std::memory_order_release);
         return true;
 #else
+        (void) opts;
         if (err_out != nullptr) *err_out = ENOSYS;
         return false;
 #endif
@@ -1889,9 +2021,48 @@ public:
         return false;
 #endif
     }
+    bool uring_fixed_active() const {
+#if MAYA_HAVE_IO_URING
+        return uring_fixed_active_.load(std::memory_order_acquire) &&
+               !uring_fixed_runtime_off_.load(std::memory_order_acquire);
+#else
+        return false;
+#endif
+    }
     uint32_t uring_entries() const { return kUringEntries; }
     size_t uring_slot_bytes() const { return kUringSlotBytes; }
+    uint32_t uring_fixed_slots() const {
+#if MAYA_HAVE_IO_URING
+        return uring_fixed_slots_.load(std::memory_order_relaxed);
+#else
+        return 0u;
+#endif
+    }
+    uint32_t uring_fixed_buf_count() const {
+#if MAYA_HAVE_IO_URING
+        return uring_fixed_buf_cnt_.load(std::memory_order_relaxed);
+#else
+        return 0u;
+#endif
+    }
+    size_t uring_fixed_bytes() const {
+#if MAYA_HAVE_IO_URING
+        return uring_fixed_bytes_.load(std::memory_order_relaxed);
+#else
+        return 0u;
+#endif
+    }
+    int uring_fixed_errno() const {
+#if MAYA_HAVE_IO_URING
+        return uring_fixed_errno_.load(std::memory_order_relaxed);
+#else
+        return ENOSYS;
+#endif
+    }
     uint64_t uring_reads() const { return uring_reads_.load(std::memory_order_relaxed); }
+    uint64_t uring_fixed_reads() const { return uring_fixed_reads_.load(std::memory_order_relaxed); }
+    uint64_t uring_unfixed_reads() const { return uring_unfixed_reads_.load(std::memory_order_relaxed); }
+    uint64_t uring_retries() const { return uring_retries_.load(std::memory_order_relaxed); }
     uint64_t uring_fallbacks() const { return uring_fallbacks_.load(std::memory_order_relaxed); }
 
     void require_ram() { ram_only_ = true; }
@@ -2158,17 +2329,34 @@ private:
     std::atomic<uint64_t> buffered_reads_{0};
     std::atomic<uint64_t> pinned_scale_hits_{0};
     std::atomic<uint64_t> uring_reads_{0};
+    std::atomic<uint64_t> uring_fixed_reads_{0};
+    std::atomic<uint64_t> uring_unfixed_reads_{0};
+    std::atomic<uint64_t> uring_retries_{0};
     std::atomic<uint64_t> uring_fallbacks_{0};
 
 #if MAYA_HAVE_IO_URING
     struct UringSlotMeta {
         EgBatch* batch = nullptr;
         size_t read_idx = 0;
+        uint64_t lo = 0;
         size_t delta = 0;
+        size_t got = 0;
+        uint32_t span = 0;
         uint32_t len = 0;
+        uint8_t used_fixed = 0;
+        uint8_t retries = 0;
     };
     std::mutex uring_mu_;
     std::atomic<bool> uring_active_{false};
+    std::atomic<bool> uring_fixed_active_{false};
+    std::atomic<bool> uring_fixed_runtime_off_{false};
+    std::atomic<size_t> uring_fixed_bytes_{0};
+    std::atomic<uint32_t> uring_fixed_slots_{0};
+    std::atomic<uint32_t> uring_fixed_buf_cnt_{0};
+    std::atomic<int> uring_fixed_errno_{0};
+    bool uring_fixed_registered_ = false;
+    uint32_t uring_fixed_slots_per_iov_ = 1u;
+    size_t uring_in_flight_ = 0u;
     int uring_fd_ = -1;
     void* uring_sq_ptr_ = nullptr;
     size_t uring_sq_sz_ = 0;
@@ -2176,6 +2364,7 @@ private:
     size_t uring_cq_sz_ = 0;
     struct io_uring_sqe* uring_sqes_ = nullptr;
     size_t uring_sqes_sz_ = 0;
+    unsigned* uring_sq_head_ = nullptr;
     unsigned* uring_sq_tail_ = nullptr;
     unsigned* uring_sq_mask_ = nullptr;
     unsigned* uring_sq_array_ = nullptr;
@@ -2187,16 +2376,73 @@ private:
     uint8_t* uring_pool_ = nullptr;
     size_t uring_pool_sz_ = 0;
     std::vector<UringSlotMeta> uring_meta_;
-    std::vector<uint32_t> uring_free_;
+    std::vector<uint32_t> uring_free_fixed_;
+    std::vector<uint32_t> uring_free_unfixed_;
     std::vector<os::fd_t> uring_bfds_;
     std::vector<uint8_t> uring_mx_tmp_;
+
+    void push_free_slot_locked(uint32_t slot) {
+        if (slot < uring_fixed_slots_.load(std::memory_order_relaxed)) {
+            uring_free_fixed_.push_back(slot);
+        } else {
+            uring_free_unfixed_.push_back(slot);
+        }
+    }
+
+    uint32_t pop_free_slot_locked() {
+        if (!uring_free_fixed_.empty()) {
+            const uint32_t slot = uring_free_fixed_.back();
+            uring_free_fixed_.pop_back();
+            return slot;
+        }
+        const uint32_t slot = uring_free_unfixed_.back();
+        uring_free_unfixed_.pop_back();
+        return slot;
+    }
+
+    void fill_uring_sqe_locked(struct io_uring_sqe& sqe, uint32_t slot, int fd, uint64_t off, size_t buf_off,
+                               uint32_t len, bool use_fixed) {
+        std::memset(&sqe, 0, sizeof(sqe));
+        sqe.opcode = use_fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
+        sqe.fd = fd;
+        sqe.off = off;
+        sqe.addr = reinterpret_cast<uint64_t>(uring_pool_ + static_cast<size_t>(slot) * kUringSlotBytes + buf_off);
+        sqe.len = len;
+        if (use_fixed) {
+            sqe.buf_index = static_cast<uint16_t>(slot / uring_fixed_slots_per_iov_);
+        }
+        sqe.user_data = static_cast<uint64_t>(slot);
+    }
 
     void close_linux_uring() {
         std::lock_guard<std::mutex> lk(uring_mu_);
         uring_active_.store(false, std::memory_order_release);
+        uring_fixed_active_.store(false, std::memory_order_release);
+        if (uring_fd_ >= 0) {
+            // Reap any remaining in-flight CQEs before unregistering buffers or freeing pool memory.
+            while (uring_in_flight_ > 0u) {
+                const size_t drained = drain_uring_cqes_locked();
+                if (uring_in_flight_ == 0u) break;
+                if (drained > 0u) continue;
+                const long ret = ::syscall(__NR_io_uring_enter, uring_fd_, 0u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
+                if (ret < 0 && errno == EINTR) continue;
+                if (ret < 0) break;
+            }
+            if (uring_fixed_registered_) {
+                (void) ::syscall(__NR_io_uring_register, uring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+                uring_fixed_registered_ = false;
+            }
+        }
+        uring_fixed_bytes_.store(0u, std::memory_order_relaxed);
+        uring_fixed_slots_.store(0u, std::memory_order_relaxed);
+        uring_fixed_buf_cnt_.store(0u, std::memory_order_relaxed);
+        uring_fixed_runtime_off_.store(false, std::memory_order_relaxed);
+        uring_fixed_slots_per_iov_ = 1u;
+        uring_in_flight_ = 0u;
         for (os::fd_t f : uring_bfds_) os::close_fd(f);
         uring_bfds_.clear();
-        uring_free_.clear();
+        uring_free_fixed_.clear();
+        uring_free_unfixed_.clear();
         uring_meta_.clear();
         if (uring_pool_ != nullptr) {
             std::free(uring_pool_);
@@ -2222,7 +2468,7 @@ private:
             ::close(uring_fd_);
             uring_fd_ = -1;
         }
-        uring_sq_tail_ = uring_sq_mask_ = uring_sq_array_ = nullptr;
+        uring_sq_head_ = uring_sq_tail_ = uring_sq_mask_ = uring_sq_array_ = nullptr;
         uring_cq_head_ = uring_cq_tail_ = uring_cq_mask_ = nullptr;
         uring_cqes_ = nullptr;
         uring_sq_entries_ = 0;
@@ -2260,17 +2506,81 @@ private:
         return true;
     }
 
-    void finish_uring_slot_locked(UringSlotMeta& meta, uint32_t slot, int res) {
+    bool try_resubmit_slot_locked(UringSlotMeta& meta, uint32_t slot, int fd, bool use_fixed) {
+        if (uring_fd_ < 0 || uring_sq_head_ == nullptr || uring_sq_entries_ == 0u || fd < 0) return false;
+        const unsigned sq_head = __atomic_load_n(uring_sq_head_, __ATOMIC_ACQUIRE);
+        const unsigned sq_tail = *uring_sq_tail_;
+        if ((sq_tail - sq_head) >= uring_sq_entries_) return false;
+        if (meta.got >= static_cast<size_t>(meta.span)) return false;
+        const uint32_t rem = static_cast<uint32_t>(static_cast<size_t>(meta.span) - meta.got);
+        const unsigned idx = sq_tail & *uring_sq_mask_;
+        fill_uring_sqe_locked(uring_sqes_[idx], slot, fd, meta.lo + static_cast<uint64_t>(meta.got), meta.got, rem,
+                              use_fixed);
+        uring_sq_array_[idx] = idx;
+        meta.used_fixed = use_fixed ? 1u : 0u;
+        __atomic_store_n(uring_sq_tail_, sq_tail + 1u, __ATOMIC_RELEASE);
+        for (;;) {
+            const long ret = ::syscall(__NR_io_uring_enter, uring_fd_, 1u, 0u, 0u, nullptr, 0);
+            if (ret < 0 && errno == EINTR) continue;
+            if (ret == 1) {
+                ++uring_in_flight_;
+                uring_retries_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            // Restore SQ tail so the unsubmitted slot does not linger in the ring.
+            __atomic_store_n(uring_sq_tail_, sq_tail, __ATOMIC_RELEASE);
+            return false;
+        }
+    }
+
+    void finish_uring_slot_locked(UringSlotMeta& meta, uint32_t slot, int res, bool from_cqe = true) {
+        if (from_cqe && uring_in_flight_ > 0u) --uring_in_flight_;
         EgBatch* tb = meta.batch;
         if (tb == nullptr) {
-            uring_free_.push_back(slot);
+            push_free_slot_locked(slot);
             return;
         }
         const size_t ri = meta.read_idx;
-        meta.batch = nullptr;
         const EgRead& r = tb->reads[ri];
+        const size_t need_bytes = meta.delta + static_cast<size_t>(meta.len);
+        const bool can_retry_io = from_cqe && uring_active_.load(std::memory_order_acquire) && uring_fd_ >= 0 &&
+                                  r.file >= 0 && file_direct_active(static_cast<size_t>(r.file));
+
+        // Handle transient EAGAIN / EINTR retries without polluting page cache.
+        if (can_retry_io && (res == -EAGAIN || res == -EINTR) && meta.retries < kUringMaxTransientRetries) {
+            ++meta.retries;
+            const bool use_fixed =
+                (meta.used_fixed != 0u) && uring_fixed_registered_ && !uring_fixed_runtime_off_.load(std::memory_order_acquire);
+            if (try_resubmit_slot_locked(meta, slot, linux_dfds_[static_cast<size_t>(r.file)], use_fixed)) {
+                return;
+            }
+        }
+        // If a kernel ever rejects IORING_OP_READ_FIXED at runtime, stop issuing new fixed ops and retry once unfixed.
+        if (can_retry_io && meta.used_fixed != 0u && res == -EOPNOTSUPP && meta.retries < kUringMaxTransientRetries) {
+            uring_fixed_runtime_off_.store(true, std::memory_order_release);
+            ++meta.retries;
+            if (try_resubmit_slot_locked(meta, slot, linux_dfds_[static_cast<size_t>(r.file)], false)) {
+                return;
+            }
+        }
+
+        const size_t total = res > 0 ? (meta.got + static_cast<size_t>(res)) : meta.got;
+        // Handle block-aligned short O_DIRECT reads before EOF.
+        if (can_retry_io && res > 0 && total < need_bytes && total < static_cast<size_t>(meta.span) &&
+            (static_cast<size_t>(res) & static_cast<size_t>(kEngramDirectAlign - 1ULL)) == 0u &&
+            meta.retries < kUringMaxShortRetries) {
+            meta.got = total;
+            ++meta.retries;
+            const bool use_fixed =
+                (meta.used_fixed != 0u) && uring_fixed_registered_ && !uring_fixed_runtime_off_.load(std::memory_order_acquire);
+            if (try_resubmit_slot_locked(meta, slot, linux_dfds_[static_cast<size_t>(r.file)], use_fixed)) {
+                return;
+            }
+        }
+
+        meta.batch = nullptr;
         bool ok = false;
-        if (res >= 0 && static_cast<size_t>(res) >= meta.delta + static_cast<size_t>(meta.len)) {
+        if (res >= 0 && total >= need_bytes) {
             const uint8_t* src = uring_pool_ + static_cast<size_t>(slot) * kUringSlotBytes + meta.delta;
             if (r.mx8) {
                 for (uint32_t k = 0; k < r.n / 33u; ++k) {
@@ -2284,6 +2594,11 @@ private:
             }
             direct_reads_.fetch_add(1, std::memory_order_relaxed);
             uring_reads_.fetch_add(1, std::memory_order_relaxed);
+            if (meta.used_fixed != 0u) {
+                uring_fixed_reads_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                uring_unfixed_reads_.fetch_add(1, std::memory_order_relaxed);
+            }
         } else {
             uring_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             ok = complete_uring_buffered_locked(r);
@@ -2292,7 +2607,7 @@ private:
         const int64_t t = now_ns();
         for (int64_t prev = tb->t1.load(); t > prev && !tb->t1.compare_exchange_weak(prev, t);) {
         }
-        uring_free_.push_back(slot);
+        push_free_slot_locked(slot);
         tb->left.fetch_sub(1, std::memory_order_acq_rel);
     }
 
@@ -2307,7 +2622,7 @@ private:
             ++head;
             ++drained;
             if (slot < kUringEntries) {
-                finish_uring_slot_locked(uring_meta_[slot], slot, res);
+                finish_uring_slot_locked(uring_meta_[slot], slot, res, /*from_cqe=*/true);
             }
         }
         if (drained > 0) __atomic_store_n(uring_cq_head_, head, __ATOMIC_RELEASE);
@@ -2333,8 +2648,15 @@ private:
         std::lock_guard<std::mutex> lk(uring_mu_);
         if (!uring_active_.load(std::memory_order_acquire) || uring_fd_ < 0) return false;
         (void) drain_uring_cqes_locked();
-        if (uring_free_.size() < cnt) return false;
+        if (uring_free_fixed_.size() + uring_free_unfixed_.size() < cnt) return false;
+        if (uring_sq_head_ != nullptr) {
+            const unsigned sq_head = __atomic_load_n(uring_sq_head_, __ATOMIC_ACQUIRE);
+            if ((uring_sq_entries_ - (*uring_sq_tail_ - sq_head)) < cnt) return false;
+        }
 
+        const bool fixed_enabled =
+            uring_fixed_registered_ && !uring_fixed_runtime_off_.load(std::memory_order_acquire);
+        const uint32_t fixed_slots = uring_fixed_slots_.load(std::memory_order_relaxed);
         unsigned tail = *uring_sq_tail_;
         const unsigned mask = *uring_sq_mask_;
         std::vector<uint32_t> slots;
@@ -2346,19 +2668,14 @@ private:
             const uint64_t hi = (r.off + static_cast<uint64_t>(r.n) + kEngramDirectAlign - 1ULL) &
                                 ~(kEngramDirectAlign - 1ULL);
             const uint32_t span = static_cast<uint32_t>(hi - lo);
-            const uint32_t slot = uring_free_.back();
-            uring_free_.pop_back();
+            const uint32_t slot = pop_free_slot_locked();
+            const bool use_fixed = fixed_enabled && slot < fixed_slots;
             slots.push_back(slot);
-            uring_meta_[slot] = UringSlotMeta{&b, i, static_cast<size_t>(delta), r.n};
+            uring_meta_[slot] = UringSlotMeta{
+                &b, i, lo, static_cast<size_t>(delta), 0u, span, r.n, static_cast<uint8_t>(use_fixed ? 1u : 0u), 0u};
             const unsigned idx = (tail + static_cast<unsigned>(i)) & mask;
-            struct io_uring_sqe& sqe = uring_sqes_[idx];
-            std::memset(&sqe, 0, sizeof(sqe));
-            sqe.opcode = IORING_OP_READ;
-            sqe.fd = linux_dfds_[static_cast<size_t>(r.file)];
-            sqe.off = lo;
-            sqe.addr = reinterpret_cast<uint64_t>(uring_pool_ + static_cast<size_t>(slot) * kUringSlotBytes);
-            sqe.len = span;
-            sqe.user_data = static_cast<uint64_t>(slot);
+            fill_uring_sqe_locked(uring_sqes_[idx], slot, linux_dfds_[static_cast<size_t>(r.file)], lo, 0u, span,
+                                  use_fixed);
             uring_sq_array_[idx] = idx;
         }
         b.uring = true;
@@ -2369,23 +2686,13 @@ private:
         while (to_submit > 0) {
             const long ret = ::syscall(__NR_io_uring_enter, uring_fd_, to_submit, 0u, 0u, nullptr, 0);
             if (ret < 0 && errno == EINTR) continue;
-            if (ret < 0) {
+            if (ret <= 0) {
                 // Disable future io_uring submissions; drain anything accepted and finish the rest buffered.
                 uring_active_.store(false, std::memory_order_release);
                 for (size_t i = submitted; i < cnt; ++i) {
                     const uint32_t slot = slots[i];
                     if (uring_meta_[slot].batch == &b) {
-                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
-                    }
-                }
-                break;
-            }
-            if (ret == 0) {
-                uring_active_.store(false, std::memory_order_release);
-                for (size_t i = submitted; i < cnt; ++i) {
-                    const uint32_t slot = slots[i];
-                    if (uring_meta_[slot].batch == &b) {
-                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
+                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO, /*from_cqe=*/false);
                     }
                 }
                 break;
@@ -2394,6 +2701,7 @@ private:
             submitted += static_cast<size_t>(adv);
             to_submit -= adv;
         }
+        uring_in_flight_ += submitted;
         return true;
     }
 
@@ -2407,7 +2715,7 @@ private:
                 // Emergency fallback: complete any remaining slots belonging to b via buffered pread.
                 for (uint32_t slot = 0; slot < kUringEntries; ++slot) {
                     if (uring_meta_[slot].batch == &b) {
-                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
+                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO, /*from_cqe=*/false);
                     }
                 }
                 break;
@@ -2420,7 +2728,7 @@ private:
                 (void) drain_uring_cqes_locked();
                 for (uint32_t slot = 0; slot < kUringEntries; ++slot) {
                     if (uring_meta_[slot].batch == &b) {
-                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO);
+                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO, /*from_cqe=*/false);
                     }
                 }
                 break;
