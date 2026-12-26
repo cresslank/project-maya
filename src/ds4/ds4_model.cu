@@ -31,6 +31,7 @@
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
+#include "ds4_graph_policy.hpp"
 #include "ds4_embedding_f16.hpp"
 
 #include "ds4_gguf.cuh"
@@ -3694,6 +3695,7 @@ struct Model::Impl {
     ~Impl() {
         phase_timer.release();
 #if !defined(MAYA_USE_HIP)
+        graphs_drop_all();
         if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
         mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
 #endif
@@ -8336,7 +8338,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             CK(cudaStreamSynchronize(d.st));
         }
-        if (par || chunk > 0)   // (the windows' threads; the prompt path's, whatever mode the windows take)
+        if (par || chunk > 0 || (graphs_env() && devs.size() > 1))   // (the windows' threads; the prompt path's; multi-GPU graphed decode's)
             for (size_t di = 0; di < devs.size(); ++di) {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
@@ -16739,6 +16741,7 @@ struct Model::Impl {
                 }
                 total_pool_free += kv_pools[di].free_h.size();
             }
+            graphs_on_kv_vmm_change("elastic_kv_grow");
             std::fprintf(stderr, "ds4: elastic KV seq %d grew to %lld tokens (evicted %d tail experts, %zu free pool chunks)\n",
                          s, (long long) target, total_evicted, total_pool_free);
         }
@@ -16866,6 +16869,7 @@ struct Model::Impl {
             (void) cudaDeviceSynchronize();
         }
         kv_seq_mapped_toks[(size_t) s] = kv_elastic_init;
+        graphs_on_kv_vmm_change("elastic_kv_shrink");
         (void) cudaSetDevice(prev_dev);
         std::fprintf(stderr, "ds4: elastic KV seq %d shrunk to %lld tokens (freed %zu chunks, restored %d tail experts)\n",
                      s, (long long) kv_elastic_init, freed_chunks, restored);
@@ -17848,6 +17852,7 @@ struct Model::Impl {
             }
         }
         lent = true;
+        graphs_on_borrow_change("lend_tail");
         cudaSetDevice(d.id);
         cudaStreamSynchronize(d.st);
         p = d.tail + b0;
@@ -20719,8 +20724,9 @@ struct Model::Impl {
     }
     void tick_flush() {
         const std::vector<RcJob>& jobs = tick_jobs;
-        bool any = !jobs.empty();
-        for (const auto& u : tick_upd) any = any || !u.empty();
+        bool any_tab = false;
+        for (const auto& u : tick_upd) any_tab = any_tab || !u.empty();
+        bool any = any_tab || !jobs.empty();
         if (!any || !tab_bufs()) return;
         std::vector<char> has_job(devs.size(), 0);
         for (const RcJob& j : jobs) {
@@ -20786,6 +20792,7 @@ struct Model::Impl {
                 flush_dev(di);
             }
         }
+        if (any_tab) graphs_on_vram_tab_change();
         if (!jobs.empty()) {
             {
                 std::lock_guard<std::mutex> lk(rc_mu);
@@ -33756,6 +33763,7 @@ struct Model::Impl {
         }
         if (tp)
             for (Layer& l : L) l.pv_n = l.n_slots;
+        graphs_on_borrow_change("borrow_begin");
         ++lc_gen;
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
@@ -33889,6 +33897,7 @@ struct Model::Impl {
                  cudaMemcpy(x.vram_tab + e, &v, 8, cudaMemcpyHostToDevice) == cudaSuccess;
             if (ok && rh_follows(x, e)) ok = cudaMemcpy(x.rh_tab + e, &v, 8, cudaMemcpyHostToDevice) == cudaSuccess;
         }
+        if (ok) graphs_on_vram_tab_change();
         return ok;
     }
     // held out of VRAM between a prompt's parts (lend_hold): its slot under the buffers, the CPU lane computes it
@@ -33977,6 +33986,7 @@ struct Model::Impl {
         }
         lend_unhold();   // (a prompt read in parts kept it: its experts back in their slots' books first)
         lent = false;
+        graphs_on_borrow_change("borrow_end");
         std::atomic<bool> broken{false};   // (a runtime failure: the expert tables can no longer be vouched for)
         std::string why;
         for (size_t di = 0; di < devs.size() && !broken; ++di) {
@@ -35896,8 +35906,9 @@ struct Model::Impl {
         taps_on_dev = false;
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
         if (!wait_seed(d.st, err)) return false;
-        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
-                             cudaMemcpyDeviceToHost, d.st));
+        if (graphs::t_mode != graphs::Mode::kFill)
+            CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
+                                 cudaMemcpyDeviceToHost, d.st));
         return true;
     }
 
@@ -36117,15 +36128,14 @@ struct Model::Impl {
         std::vector<cudaGraphNode_t> node;     // cap[i]'s node in g, matched by its parameters at capture
     };
     struct GraphWin {
-        unsigned seq = 0, T = 0;
-        bool spec = false;
-        uint64_t phase = 0;
+        GraphBucketKey key{};
         std::vector<GraphMem> mem;             // one a member that ran the window (a device its own graph)
     };
     // (the recap's snapshot: the window's host bookkeeping as its fill finds it.  The fill - a window's one cheap
     //  traversal - advances it once, as any window's does, and a recap's capture must run from this same start to
     //  advance it once again; the fields are the counters a traversal advances: the all-reduces', the head's
-    //  hand-offs', the look-ahead reads' tokens, the folded q rotation's pending state.  The drafter's own counters
+    //  hand-offs', the look-ahead reads' tokens, the folded q rotation's pending state, and h/h2 pointers so a
+    //  failed traversal cannot leave residual pointers swapped.  The drafter's own counters
     //  never move inside a window's traversal - its windows run eager - but they are kept anyway: the audit below
     //  would name the first entry they ever moved, were that to change.  Everything else the traversal touches is
     //  read-only, idempotent (an Engram batch finishes once, its later finishes return at once) or convergent (the
@@ -36137,21 +36147,69 @@ struct Model::Impl {
             int q_fin_n = 0;
             bool q_fin_on = false;
             Finish q_fin;
+            float *h = nullptr, *h2 = nullptr;
         };
         std::vector<D> dev;
         unsigned d_xseq = 0, mk_seq = 0;
     };
-    static constexpr int kGraphWins = 24;        // the buckets: a conversation's shapes, a shape a phase
-    static constexpr int kGraphReCap = 24;       // a shape's re-captures past which graphs disarm (a bug, not a phase)
+    static constexpr int kGraphWins = 64;        // the buckets: --parallel 8 x shapes x compressor phases
+    static constexpr int kGraphReCap = 24;       // unexpected same-epoch re-captures past which graphs disarm
     static constexpr int64_t kGraphFirstPos = 64;   // the first windows: their shapes churn, graphs wait them out
     bool graphs_on = false, graphs_ready = false, graphs_armed = true;
     int graphs_recaps = 0, graphs_capfails = 0;
     unsigned graphs_fuse_n = 0;   // (MAYA_DS4_GRAPHS_FUSE, the disarm test hook's counter)
+    GraphEpochTracker graphs_epochs = [] {
+        GraphEpochTracker t;
+        const char* v = ds4_env("MAYA_DS4_GRAPHS_VRAM_EPOCH");
+        t.invalidate_on_vram_tab = v == nullptr || std::atoi(v) != 0;
+        return t;
+    }();
     std::vector<GraphWin> gwins;
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
                          //  left its bucket promotes this, its window the bucket's first run)
     GraphWin gfill;      // (every window's fill: its one cheap traversal's journals - a bucket hit's re-feed source
                          //  and the recap's audit reference; no graph of it anywhere)
+
+    void graphs_drop_win(GraphWin& w) {
+        int cur = -1;
+        if (!w.mem.empty() && cudaGetDevice(&cur) != cudaSuccess) cur = -1;
+        for (GraphMem& m : w.mem) {   // (a member's exec and graph die in their own member's context)
+            if (m.x == nullptr && m.g == nullptr) continue;
+            if (m.dev >= 0 && (size_t) m.dev < devs.size()) cudaSetDevice(devs[(size_t) m.dev].id);
+            if (m.x != nullptr) cudaGraphExecDestroy(m.x);
+            if (m.g != nullptr) cudaGraphDestroy(m.g);
+        }
+        if (cur >= 0) cudaSetDevice(cur);
+        w = GraphWin();
+    }
+    void graphs_drop_all() {
+        for (GraphWin& w : gwins) graphs_drop_win(w);
+        gwins.clear();
+    }
+    void graphs_on_kv_vmm_change(const char* why) {
+        if (graphs_epochs.note_kv_vmm_change() && !gwins.empty()) {
+            if (graphs_debug())
+                std::fprintf(stderr, "ds4: graphs invalidate (%s, kv_epoch=%llu): dropping %zu bucket(s)\n", why,
+                             (unsigned long long) graphs_epochs.kv_vmm_epoch, gwins.size());
+            graphs_drop_all();
+        }
+    }
+    void graphs_on_borrow_change(const char* why) {
+        if (graphs_epochs.note_borrow_change() && !gwins.empty()) {
+            if (graphs_debug())
+                std::fprintf(stderr, "ds4: graphs invalidate (%s, kv_epoch=%llu): dropping %zu bucket(s)\n", why,
+                             (unsigned long long) graphs_epochs.kv_vmm_epoch, gwins.size());
+            graphs_drop_all();
+        }
+    }
+    void graphs_on_vram_tab_change() {
+        if (graphs_epochs.note_vram_tab_change() && !gwins.empty()) {
+            if (graphs_debug())
+                std::fprintf(stderr, "ds4: graphs invalidate (vram_tab, vram_epoch=%llu): dropping %zu bucket(s)\n",
+                             (unsigned long long) graphs_epochs.vram_tab_epoch, gwins.size());
+            graphs_drop_all();
+        }
+    }
 
     static bool graphs_env() {
 #if defined(MAYA_USE_HIP)
@@ -36172,64 +36230,88 @@ struct Model::Impl {
         }();
         return on;
     }
-    // the shapes this first cut covers; everything else runs as before (checked once, when decode first asks - and
-    // says so: a set MAYA_DS4_GRAPHS that stays off is a configuration to fix, not silence)
+    // the shapes CUDA graphs cover (single-GPU, 2-GPU+ serial pipeline via flag-spin hand-offs, and TP); everything
+    // else runs as before (checked once, when decode first asks - and says so: a set MAYA_DS4_GRAPHS that stays off
+    // is a configuration to fix, not silence)
     bool graphs_gate() {
         if (graphs_ready) return graphs_on;
         graphs_ready = true;   // (latched: once looked at, the shape is the run's)
         graphs_on = false;
-        const char* why = nullptr;
         if (!graphs_env()) return false;   // (not even asked: silence)
-        if (devs.size() != 1 && !par)
-            why = "the serial split's hand-offs (events this stack's driver will not let a capture wait)";
-        else if (helper_n > 0) why = "a helper engine";
-        else if (part_link()) why = "a pool link";
-        else if (prof_on) why = "DS4_PROF";
-        else if (dump_h != nullptr || dump_l != nullptr || acc_dump != nullptr) why = "a dump";
+        GraphGateInput gi{};
+        gi.env_on = true;
+        gi.n_devs = (int) devs.size();
+        gi.par = par;
+        gi.host_xfer_on = false;   // CUDA uses device-side xfer_put / xfer_get flag spins
+        gi.worker_count = workers.size();
+        gi.helper_n = helper_n;
+        gi.part_link = part_link();
+        gi.prof_on = prof_on;
+        gi.has_dump = (dump_h != nullptr || dump_l != nullptr || acc_dump != nullptr);
 #if defined(MAYA_USE_HIP)
-        else if (!pk.gguf) why = "an EXL3 pack on HIP";
+        gi.hip_exl3 = !pk.gguf;
 #else
-        else if (!pk.gguf && x3::legacy_f32()) why = "legacy EXL3 decode";
+        gi.legacy_exl3 = (!pk.gguf && x3::legacy_f32());
 #endif
-        else if (lane_par || lane_picks != nullptr) why = "the CPU lane's picks";
-        else if (ln_win) why = "the PCIe lane's window streaming (DS4_STREAM_WIN=0 turns it off)";
-        else if (ln_zc_nowait) why = "DS4_STREAM_ZC_NOWAIT";
-        else if (x_early) why = "DS4_X_EARLY";
-        else if (topk_check || index_check) why = "the top-k / indexer checks";
-        else if (devs[(size_t) head_dev].abl_r != nullptr || !abl_on.empty()) why = "ablation";
-        else if (sync_decode) why = "DS4_SYNC";
-        if (why != nullptr) {
+        gi.lane_par = (lane_par || lane_picks != nullptr);
+        gi.ln_win = ln_win;
+        gi.ln_zc_nowait = ln_zc_nowait;
+        gi.x_early = x_early;
+        gi.topk_or_index_check = (topk_check || index_check);
+        gi.ablate = (devs[(size_t) head_dev].abl_r != nullptr || !abl_on.empty());
+        gi.sync_decode = sync_decode;
+        if (const char* why = graph_gate_reject_reason(gi)) {
             std::fprintf(stderr, "ds4: MAYA_DS4_GRAPHS=1 stays off: %s\n", why);
             return false;
         }
         graphs_on = true;
         std::fprintf(stderr, "ds4: decode windows as CUDA graphs (MAYA_DS4_GRAPHS=1): %s, one conversation a "
-                             "window, the async path\n",
-                     devs.size() == 1 ? "one GPU" : "every member's stream its own graph");
+                             "window, the async path (vram_epoch=%s)\n",
+                     devs.size() == 1 ? "one GPU"
+                                      : (par ? "every member's stream its own graph"
+                                             : "each pipeline GPU its own graph (mapped-memory flag-spin hand-offs)"),
+                     graphs_epochs.invalidate_on_vram_tab ? "strict" : "indirect");
         return true;
     }
-    // the topology phases that alternate with the position (a compressor's group completing every other position at
-    // ratio 2 - its ng 0 / 1).  The phases a conversation crosses once (the candidate pool, the top-k segments, a
-    // layer turning host-free) the fill pass catches: the bucket re-captures on its first window past one
-    uint64_t graphs_phase(int64_t p0, int T) const {
-        uint64_t h = 1469598103934665603ull;
-        auto mix = [&h](uint64_t v) {
-            h ^= v;
-            h *= 1099511628211ull;
-        };
-        mix((uint64_t) sq_bound);
-        mix((uint64_t) T);
-        mix(spec_win ? 1u : 0u);
-        mix((head_fast_greedy || head_defer_gather) ? 1u : 0u);
+    // Complete bucket key for this decode window: sequence slot, window/batch size, logits row count, verify mode,
+    // head-fast mode, ratio>1 compressor completion phase, per-layer host_free mask, Elastic KV VMM / borrow epoch,
+    // vram_tab epoch, and bound device/host buffer pointer fingerprint.
+    GraphBucketKey graphs_make_key(int64_t p0, int T) const {
+        GraphBucketKey k{};
+        k.seq = (unsigned) sq_bound;
+        k.T = (unsigned) T;
+        k.n_logits = (unsigned) std::max(0, n_logits);
+        k.spec = spec_win;
+        k.head_fast = (head_fast_greedy || head_defer_gather);
+        uint64_t cp = kGraphHashBasis;
+        uint64_t hf = kGraphHashBasis;
+        uint64_t ph = graph_hash_ptr(kGraphHashBasis, h_emb);
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
+            hf = graph_hash_mix(hf, host_free(l) ? 1ull : 0ull);
+            ph = graph_hash_ptr(ph, l.win);
+            ph = graph_hash_ptr(ph, l.c_kv);
+            ph = graph_hash_ptr(ph, l.c_score);
             if (l.ratio <= 1) continue;   // (a ratio-1 layer's group completes every window)
             const int64_t n0 = p0 / l.ratio, n1 = (p0 + T) / l.ratio;
             // the groups the window completes, 0..kWin told apart: a T=3 window at an even position completes one
             // group of a ratio-2 layer, at an odd two - both "a group completed", not the same shape
-            mix((uint64_t) il * (kWin + 1) + (uint64_t) std::min<int64_t>(n1 - n0, kWin));
+            cp = graph_hash_mix(cp, (uint64_t) il * (kWin + 1) + (uint64_t) std::min<int64_t>(n1 - n0, kWin));
         }
-        return h;
+        for (const Src& sr : srcs) {
+            for (const uint8_t* p : sr.ckv) ph = graph_hash_ptr(ph, p);
+            for (const uint8_t* p : sr.ik) ph = graph_hash_ptr(ph, p);
+        }
+        for (const Dev& dv : devs) {
+            ph = graph_hash_ptr(ph, dv.h);
+            ph = graph_hash_ptr(ph, dv.h2);
+        }
+        k.comp_phase = cp;
+        k.host_free_hash = hf;
+        k.kv_vmm_epoch = graphs_epochs.kv_vmm_epoch;
+        k.vram_tab_epoch = graphs_epochs.effective_vram_epoch();
+        k.ptr_hash = ph;
+        return k;
     }
     bool graphs_want(int64_t p0, int T) {
         if (graphs_max_win() > 0 && graphs_win_n >= (unsigned) graphs_max_win()) return false;   // (the same-state
@@ -36620,37 +36702,37 @@ struct Model::Impl {
     // - and a replay launches every member's graph, the lead's first.  false only on a real error
     bool graphs_run(int64_t p0, int T, std::string& err) {
         ++graphs_win_n;   // (the toggle's count: this window asked for graphs, whichever way it ran)
-        if (par) {   // (the threads form: every window - the capture's and every replay's - its own seq, the
-            wplan.win = ++win_seq;   // flag spins of the members' hand-offs told apart by it; the fill re-feeds
-            win_now.store(wplan.win, std::memory_order_release);   // the current one into the dyn slots)
+        const bool gpar = graph_use_dev_threads((int) devs.size(), par);
+        const bool orig_wp_par = wplan.par;
+        struct WplanParGuard {
+            bool& field;
+            bool saved;
+            ~WplanParGuard() { field = saved; }
+        } wp_par_guard_{wplan.par, orig_wp_par};
+        if (gpar) {   // (multi-GPU TP or serial pipeline: every window its own seq, device-side mapped-memory
+            wplan.par = true;   // flag spins for both inter-GPU hand-offs and remote compressed-KV replication)
+            wplan.win = ++win_seq;
+            win_now.store(wplan.win, std::memory_order_release);
         }
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
-        const uint64_t ph = graphs_phase(p0, T);
-        auto drop = [&](GraphWin& w) {
-            for (GraphMem& m : w.mem) {   // (a member's exec and graph die in their own member's context - a
-                if (m.x == nullptr && m.g == nullptr) continue;   //  destroy from another's refused or worse,
-                cudaSetDevice(devs[(size_t) m.dev].id);   //  as the exec's re-feeds are (the smoke found that);
-                if (m.x != nullptr) cudaGraphExecDestroy(m.x);
-                if (m.g != nullptr) cudaGraphDestroy(m.g);
-            }
-            w = GraphWin();
-        };
+        const GraphBucketKey gkey = graphs_make_key(p0, T);
+        auto drop = [&](GraphWin& w) { graphs_drop_win(w); };
         auto disarm = [&](const char* why) {
             if (graphs_armed)
                 std::fprintf(stderr, "ds4: MAYA_DS4_GRAPHS disarmed (%s); decode runs as before\n", why);
             graphs_armed = false;
-            for (GraphWin& w : gwins) drop(w);
-            gwins.clear();
+            graphs_drop_all();
         };
         // the eager window this run falls to (a capture that would not take, a bucket that would not hold)
         auto eager = [&]() -> bool {
+            wplan.par = orig_wp_par;
             if (par) return forward_par(p0, T, err);
             return forward_serial(p0, T, err);
         };
-        // the window's devices: the head alone, or (the threads form) every member that holds layers
+        // the window's devices: the head alone (1 GPU), or every device in the pipeline/TP group
         std::vector<int> members;
-        if (par) {
+        if (gpar) {
             for (size_t di = 0; di < devs.size(); ++di) members.push_back((int) di);
         } else
             members.push_back(head_dev);
@@ -36666,7 +36748,7 @@ struct Model::Impl {
             return v != nullptr && std::strcmp(v, "capture") == 0;
         }();
         auto reset_capture_threads = [&]() {
-            if (par) {
+            if (gpar) {
                 for (int di : members) {
                     workers[(size_t) di]->submit([this, di] {
                         Dev& md = devs[(size_t) di];
@@ -36687,11 +36769,11 @@ struct Model::Impl {
                 (void) cudaGetLastError();
             }
         };
-        // one member's traversal in the given mode, its stream captured or its journal filled.  Serial: this
-        // thread.  Threads: the member's worker (its own thread the capture must begin and end on)
+        // one member's traversal in the given mode, its stream captured or its journal filled.  Single-GPU: this
+        // thread.  Multi-GPU (TP or serial pipeline): each device's worker (capture begins/ends on that thread)
         auto traverse = [&](graphs::Mode mode, GraphWin& w, std::vector<std::string>& errs) {
             if (mode == graphs::Mode::kCapture) capres.assign(devs.size(), CapRes());
-            if (!par) {
+            if (!gpar) {
                 Dev& hd = devs[(size_t) head_dev];
                 if (mode == graphs::Mode::kCapture) {
                     if (cudaStreamSynchronize(hd.st) != cudaSuccess ||
@@ -36819,8 +36901,7 @@ struct Model::Impl {
         bool w_was_recap = false;   // (this window's promotion replaced a bucket - the recap budget reads it)
         int bent_ix = -1;   // (the fuse hook's bent entry, for its un-bend's trace)
         for (GraphWin& b : gwins)
-            if (!b.mem.empty() && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
-                b.phase == ph)
+            if (!b.mem.empty() && b.key == gkey)
                 w = &b;
         // the window's host bookkeeping as it starts: the fill below advances it once, as any window's one traversal
         // does, and a recap's capture - the only other traversal a window ever runs - restores it first and advances
@@ -36836,6 +36917,8 @@ struct Model::Impl {
             sn.dev[di].q_fin_n = e.q_fin_n;
             sn.dev[di].q_fin_on = e.q_fin_on;
             sn.dev[di].q_fin = e.q_fin;
+            sn.dev[di].h = e.h;
+            sn.dev[di].h2 = e.h2;
         }
         sn.d_xseq = d_xseq;
         sn.mk_seq = mk_seq;
@@ -36848,6 +36931,8 @@ struct Model::Impl {
                 e.q_fin_n = sn.dev[di].q_fin_n;
                 e.q_fin_on = sn.dev[di].q_fin_on;
                 e.q_fin = sn.dev[di].q_fin;
+                e.h = sn.dev[di].h;
+                e.h2 = sn.dev[di].h2;
             }
             d_xseq = sn.d_xseq;
             mk_seq = sn.mk_seq;
@@ -36911,7 +36996,7 @@ struct Model::Impl {
             // values this window's own fill staged (the shape - the same kernels in the same order, each static
             // site's own grid and parameter list - must hold; a shape that moves is a site misjudged static)
             bool held = true;
-            if (par) {
+            if (gpar) {
                 // the threads form: every member's worker re-feeds its own exec, in parallel - the fill each
                 // member's thread just journaled, its own exec its own thread re-feeds (the same worker the
                 // capture must begin and end on: an exec's re-feeds belong to the device that took it).  The
@@ -36972,14 +37057,15 @@ struct Model::Impl {
             if (graphs_debug())   // (the window and the bucket that would not hold it, before anything drops)
                 std::fprintf(stderr, "ds4: graphs refill: the window p0 %lld T %d phase %llx against the bucket "
                              "T %u phase %llx (seq %u, %d recap%s)\n", (long long) p0, T,
-                             (unsigned long long) ph, w->T, (unsigned long long) w->phase, w->seq,
-                             graphs_recaps, graphs_recaps == 1 ? "" : "s");
+                             (unsigned long long) gkey.comp_phase, w->key.T, (unsigned long long) w->key.comp_phase,
+                             w->key.seq, graphs_recaps, graphs_recaps == 1 ? "" : "s");
             // the shape left the bucket's: the window recaps - restore, capture, audit, promote
             ++graphs_recaps;
             w_was_recap = true;
             if (graphs_debug())
                 std::fprintf(stderr, "ds4: graphs recap %d: dropping the bucket (seq %u T %u phase %llx), capturing "
-                             "win %u anew\n", graphs_recaps, w->seq, w->T, (unsigned long long) w->phase, wplan.win);
+                             "win %u anew\n", graphs_recaps, w->key.seq, w->key.T,
+                             (unsigned long long) w->key.comp_phase, wplan.win);
             drop(*w);
             // (a shape that keeps leaving its buckets disarms graphs - but only after this window's promotion
             //  ran: the capture below is the window's one advancing traversal on this path, and an eager retry
@@ -37074,6 +37160,7 @@ struct Model::Impl {
         gfill = GraphWin();   // (the fill's journals released - the audit read, the bucket promoted)
         bool any = false;
         for (int di : members) any = any || !w->mem[(size_t) di].jr.e.empty();
+        // Instantiate every member first so a match failure on any member still launches all members' graphs cleanly.
         for (int di : members) {
             GraphMem& m = w->mem[(size_t) di];
             if (m.jr.e.empty()) continue;   // (a device with no work of this window: no graph of it)
@@ -37102,9 +37189,14 @@ struct Model::Impl {
             m.capa = std::move(m.jr.a);
             m.jr.e.clear();
             m.jr.a.clear();
+        }
+        for (int di : members) {
+            GraphMem& m = w->mem[(size_t) di];
+            if (m.x == nullptr) continue;
+            cudaSetDevice(devs[(size_t) di].id);
             if (!graphs_match(m)) {
-                // the window still runs - its own capture's graph, the values its own traversal staged.  The
-                // bucket cannot be re-fed without the match, so graphs disarm and decode continues eager; the
+                // the window still runs - every member's own capture graph, the values its own traversal staged.
+                // The bucket cannot be re-fed without the match, so graphs disarm and decode continues eager; the
                 // window's bookkeeping already advanced in its one traversal, and an eager retry would advance
                 // it a second time (the recap hangs' very shape)
                 for (int dj : members) {
@@ -37123,10 +37215,7 @@ struct Model::Impl {
             }
         }
         (void) any;
-        w->seq = (unsigned) sq_bound;
-        w->T = (unsigned) T;
-        w->spec = spec_win;
-        w->phase = ph;
+        w->key = gkey;
         // the capture's own window: the graphs run what the traversals recorded, the values they journaled
         if (graphs_debug())
             for (int di : members)
@@ -37154,6 +37243,10 @@ struct Model::Impl {
     bool graphs_want(int64_t, int) { return false; }   // (HIP: no graphs this cut, the hooks stay inert)
     void graphs_arm(bool) {}
     bool graphs_run(int64_t, int, std::string&) { return false; }
+    void graphs_drop_all() {}
+    void graphs_on_kv_vmm_change(const char*) {}
+    void graphs_on_borrow_change(const char*) {}
+    void graphs_on_vram_tab_change() {}
 #endif  // !MAYA_USE_HIP
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
@@ -37184,6 +37277,7 @@ struct Model::Impl {
         uint8_t* hv[4] = {host, host + nh, host + nh + np, host + nh + np + nk};
         const size_t nb[4] = {nh, np, nk, nc};
         Xfer x;
+        std::memset(&x, 0, sizeof x);
         x.n = 4;
         for (int i = 0; i < 4; ++i) {
             x.src[i] = put ? (const void*) dv[i] : (const void*) hv[i];
@@ -37241,6 +37335,7 @@ struct Model::Impl {
                 const int ng = tspec.active ? tree_ng(p0, sr.ratio) : (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
                 if (ng == 0) continue;
                 Xfer x;
+                std::memset(&x, 0, sizeof x);
                 if (sr.ckv[(size_t) di] != nullptr) {
                     x.src[x.n] = sr.x_stage;
                     x.dst[x.n] = sr.ckv[(size_t) di] + (size_t) g_first * ckv_rb();
@@ -37367,7 +37462,7 @@ struct Model::Impl {
                             err = "DS4_DECODE_TRIM: the latent copy refused";
                             return false;
                         }
-                    } else
+                    } else if (graphs::t_mode != graphs::Mode::kFill)
                         CK(cudaMemcpyAsync(d.latent, ckr, (size_t) T * HD * 4, cudaMemcpyDeviceToDevice, s));
                 } else if (ttree) {
                     const size_t nr = (size_t) T * HD * 4;
@@ -37399,7 +37494,7 @@ struct Model::Impl {
                                 err = "DS4_DECODE_TRIM: the snapshot copies refused";
                                 return false;
                             }
-                        } else {
+                        } else if (graphs::t_mode != graphs::Mode::kFill) {
                             CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
                             CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
                             CK(cudaMemcpyAsync(rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
@@ -37579,6 +37674,7 @@ struct Model::Impl {
                     return false;
                 if (wp.par && wp.nrow == 0 && mi == 0 && sr.remote) {   // the new rows for the other groups' readers
                     Xfer x;
+                    std::memset(&x, 0, sizeof x);
                     x.src[0] = fc.pdst;
                     x.dst[0] = sr.x_stage;
                     x.bytes[0] = (size_t) ng * ckv_rb();
@@ -38724,7 +38820,8 @@ struct Model::Impl {
                 std::fwrite(av.data(), 4, av.size(), acc_dump);
                 std::fflush(acc_dump);
             }
-            if (!fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            if (!fuse && graphs::t_mode != graphs::Mode::kFill)
+                CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
             if (pt_layer) phase_timer.stamp_layer(l.il, kPhCombineEnd, s);
             return true;

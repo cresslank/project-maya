@@ -1741,6 +1741,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_link_libraries(ds4_kv_vmm_test PRIVATE ${_maya_gpu_runtime_target})
         add_test(NAME ds4_kv_vmm_test COMMAND ds4_kv_vmm_test)
         set_tests_properties(ds4_kv_vmm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        # 2-stream device-side mapped-memory flag-spin hand-offs (xfer_put/xfer_get) inside captured CUDA graphs (<4 MiB VRAM).
+        add_executable(ds4_graph_handoff_test tests/ds4_graph_handoff_test.cu src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp)
+        target_include_directories(ds4_graph_handoff_test PRIVATE ${_maya_gpu_include_directories} include src/ds4)
+        target_link_libraries(ds4_graph_handoff_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+        add_test(NAME ds4_graph_handoff_test COMMAND ds4_graph_handoff_test)
+        set_tests_properties(ds4_graph_handoff_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter
@@ -3153,6 +3159,11 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_mtp_graph_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
   target_link_libraries(ds4_mtp_graph_policy_test PRIVATE maya_warnings)
   add_test(NAME ds4_mtp_graph_policy_test COMMAND ds4_mtp_graph_policy_test)
+  # 2-GPU serial pipeline CUDA graph eligibility, bucket keying, and deterministic invalidation epochs (CPU only).
+  add_executable(ds4_graph_policy_test tests/ds4_graph_policy_test.cpp)
+  target_include_directories(ds4_graph_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
+  target_link_libraries(ds4_graph_policy_test PRIVATE maya_warnings)
+  add_test(NAME ds4_graph_policy_test COMMAND ds4_graph_policy_test)
   # Recent-slot fill lifecycle: bounded active dispatch, failure recovery, slot selection, candidate prioritization.
   add_executable(ds4_rc_state_test tests/ds4_rc_state_test.cpp)
   target_include_directories(ds4_rc_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
