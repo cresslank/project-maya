@@ -7205,19 +7205,57 @@ struct Model::Impl {
                 !dalloc(d, d.d_taps, (size_t) kWin * g.d_targets.size() * D, err))
                 return false;
 #if !defined(MAYA_USE_HIP)
-            const bool want_spec_hmap =
-                env_f("DS4_SPEC_HMAP", 1.0f) != 0.0f && devs.size() == 1 && !part_link() && !graphs_env();
+            bool want_spec_hmap = false;
+            if ((int) di == head_dev && (g.n_mtp > 0 || spec_bufs())) {
+                int can_map = 0, uva = 0;
+                if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, d.id) != cudaSuccess)
+                    (void) cudaGetLastError();
+                if (cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, d.id) != cudaSuccess)
+                    (void) cudaGetLastError();
+                want_spec_hmap = spec_hmap_allowed(env_f("DS4_SPEC_HMAP", 1.0f) != 0.0f, head_nm(), part_link(),
+                                                   can_map != 0, uva != 0);
+            }
+            auto hmap_uva_ok = [&](void* p) -> bool {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, p, 0) == cudaSuccess && dp == p) return true;
+                (void) cudaGetLastError();
+                return false;
+            };
 #else
-            const bool want_spec_hmap = false;
+            bool want_spec_hmap = false;
+            auto hmap_uva_ok = [](void*) -> bool { return false; };
 #endif
-            if (g.n_mtp > 0 && (int) di == head_dev &&
-                !(want_spec_hmap ? hmap(d_confv, kWin, err) : dalloc(d, d_confv, kWin, err)))
-                return false;
-            if (spec_bufs() && (int) di == head_dev &&
-                (!(want_spec_hmap ? hmap(d_ints, (size_t) 4 * kWin, err) : dalloc(d, d_ints, (size_t) 4 * kWin, err)) ||
-                 !dalloc(d, d_specq, kWin, err)))
-                return false;
-            if ((int) di == head_dev && (g.n_mtp > 0 || spec_bufs())) spec_hmap = want_spec_hmap;
+            if (g.n_mtp > 0 && (int) di == head_dev) {
+                if (want_spec_hmap) {
+                    if (!hmap(d_confv, kWin, err)) return false;
+                    if (!hmap_uva_ok(d_confv)) {
+                        want_spec_hmap = false;
+                        d_confv = nullptr;   // (freed by host_allocs in ~Impl)
+                    }
+                }
+                if (!want_spec_hmap && !dalloc(d, d_confv, kWin, err)) return false;
+            }
+            if (spec_bufs() && (int) di == head_dev) {
+                if (want_spec_hmap) {
+                    if (!hmap(d_ints, (size_t) 4 * kWin, err)) return false;
+                    if (!hmap_uva_ok(d_ints)) {
+                        want_spec_hmap = false;
+                        d_ints = nullptr;   // (freed by host_allocs in ~Impl)
+                        if (g.n_mtp > 0) {
+                            d_confv = nullptr;
+                            if (!dalloc(d, d_confv, kWin, err)) return false;
+                        }
+                    }
+                }
+                if ((!want_spec_hmap && !dalloc(d, d_ints, (size_t) 4 * kWin, err)) || !dalloc(d, d_specq, kWin, err))
+                    return false;
+            }
+            if ((int) di == head_dev && (g.n_mtp > 0 || spec_bufs())) {
+                spec_hmap = want_spec_hmap;
+                if (spec_hmap && devs.size() > 1)
+                    std::fprintf(stderr, "ds4: DS4_SPEC_HMAP=1 active on head CUDA%d (%zu-GPU pipeline%s)\n", d.id,
+                                 devs.size(), graphs_env() ? ", graphs-safe" : "");
+            }
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
@@ -28526,7 +28564,12 @@ struct Model::Impl {
                                    cudaMemcpyHostToDevice, hd.st));
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
-            CK(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+            if (spec_hmap) {
+                std::memcpy(d_ints + 3 * kWin, h_idx, (size_t) n * 4);
+                std::atomic_thread_fence(std::memory_order_release);
+            } else {
+                CK(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+            }
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -28542,6 +28585,7 @@ struct Model::Impl {
             if (spec_hmap) {
                 if (!peer_ok()) return false;
                 CK(cudaStreamSynchronize(hd.st));
+                std::atomic_thread_fence(std::memory_order_acquire);
                 std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) n * 4);
             } else {
                 CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
@@ -39728,6 +39772,7 @@ struct Model::Impl {
             maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 2 * kWin, hd.st);
             if (spec_hmap) {
                 if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize")) return false;
+                std::atomic_thread_fence(std::memory_order_acquire);
                 std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) r.n * 4);
             } else {
                 if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st),
@@ -39780,8 +39825,12 @@ struct Model::Impl {
                                                 cudaMemcpyHostToDevice, hd.st),
                                 "verify_multi: cudaMemcpyAsync(d_specq)"))
                     return false;
-                if (!check_cuda(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st),
-                                "verify_multi: cudaMemcpyAsync(d_ints)"))
+                if (spec_hmap) {
+                    std::memcpy(d_ints + 3 * kWin, h_idx, (size_t) n * 4);
+                    std::atomic_thread_fence(std::memory_order_release);
+                } else if (!check_cuda(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice,
+                                                       hd.st),
+                                       "verify_multi: cudaMemcpyAsync(d_ints)"))
                     return false;
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
@@ -39789,6 +39838,7 @@ struct Model::Impl {
                 if (spec_hmap) {
                     if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(verdict)"))
                         return false;
+                    std::atomic_thread_fence(std::memory_order_acquire);
                     std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) n * 4);
                 } else {
                     if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),

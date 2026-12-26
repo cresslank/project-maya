@@ -258,4 +258,14 @@ inline bool trim_tp_member_slots(std::vector<TpTrimLayer>& layers, const std::ve
     return true;
 }
 
+// Whether DS4_SPEC_HMAP may allocate head_dev's d_confv and d_ints in host-mapped pinned memory to eliminate
+// per-draft / per-verify D2H copies. Safe on both 1-GPU and multi-GPU serial pipelines (head_nm == 1, !part_link),
+// including alongside MAYA_DS4_GRAPHS=1, because neither forward()/graphs_run() nor DS4_MTP_GRAPH captures or
+// touches d_confv or d_ints; all accesses occur exclusively on head_dev's stream (hd.st) outside graph capture,
+// bracketed by cudaStreamSynchronize(hd.st). Excludes TP head groups (head_nm > 1, where par_draft/mk share
+// mk_ints across GPUs) and devices without host-mapped unified addressing.
+inline bool spec_hmap_allowed(bool env_on, int head_nm, bool part_link, bool head_can_map, bool head_uva) {
+    return env_on && head_nm == 1 && !part_link && head_can_map && head_uva;
+}
+
 }  // namespace maya::ds4
