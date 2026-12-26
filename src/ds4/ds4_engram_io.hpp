@@ -2071,13 +2071,14 @@ public:
     void require_ram() { ram_only_ = true; }
     /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
+        if (!th_.empty()) return;               // (already started: a second start is not a second set of readers)
         {
             std::lock_guard<std::mutex> lk(mu_);
             quit_ = false;
         }
         paths_ = paths;
         direct_ = std::move(direct);
-        const int nth = (std::max)(1, threads);
+        const int nth = (std::max)(0, threads);
         for (int i = 0; i < nth; ++i) th_.emplace_back([this] { loop(); });
     }
     void stop() {
@@ -2107,6 +2108,10 @@ public:
         b.left.store((int) b.reads.size(), std::memory_order_release);
         const int n = (int) b.reads.size();
         if (n == 0) return;
+        if (th_.empty()) {                      // (no reader threads: every read fails instead of a divide by zero)
+            b.left.store(0, std::memory_order_release);
+            return;
+        }
 #if MAYA_HAVE_IO_URING
         static const bool eg_check = std::getenv("DS4_EG_CHECK") != nullptr;
         if (!low && !ram_only_ && !eg_check && uring_active_.load(std::memory_order_acquire) &&
@@ -2136,13 +2141,19 @@ public:
         const uint64_t align = direct_active_files() > 0 ? kEngramDirectAlign : 512ULL;
         constexpr uint64_t max_zone = 64ull << 20;
         zone = std::min<size_t>(zone, (size_t) max_zone);
-        if (ram_only_ || zone == 0 || b.reads.size() < 4096) {
+        if (th_.empty() || ram_only_ || zone == 0 || b.reads.size() < 4096) {
             submit(b);
             return;
         }
         for (const EgRead& r : b.reads) {
             const bool scale_ok = (r.n2 == 0) || has_pinned_scale(r.file2, r.off2, r.n2);
-            if (r.mx8 || !scale_ok || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
+            if (r.mx8 || !scale_ok || r.n == 0 || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
+                submit(b);
+                return;
+            }
+            const uint64_t a0 = r.off - r.off % align;
+            const uint64_t a1 = (r.off + r.n + align - 1) / align * align;
+            if (a1 - a0 > max_zone || a1 - a0 > UINT32_MAX) {   // (one oversized row: buffered reads, no zone)
                 submit(b);
                 return;
             }
@@ -2282,8 +2293,8 @@ public:
                 job.b = &b;
                 job.zone = true;
                 job.off = base;
-                job.n = (uint32_t) (end - base);
-                job.need = (uint32_t) (payload_end - base);
+                job.n = end - base;
+                job.need = payload_end - base;
                 job.rows.assign(ids.begin() + i, ids.begin() + j);
                 planned_bytes += job.n;
                 q_.push_back(std::move(job));
@@ -2817,10 +2828,19 @@ private:
             EgBatch& b = *job.b;
             int done = 0;
             if (job.zone) {
-                read_zone(fds, ufds, buf, b, job);
+                try {
+                    read_zone(fds, ufds, buf, b, job);
+                } catch (...) {
+                }                                   // (a bad allocation from a corrupt row length: ok stays 0)
                 done = (int) job.rows.size();
             } else {
-                for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                for (int i = job.i0; i < job.i1; ++i) {
+                    try {
+                        b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                    } catch (...) {
+                        b.ok[(size_t) i] = 0;
+                    }
+                }
                 done = job.i1 - job.i0;
             }
             const int64_t t = now_ns();
@@ -2836,6 +2856,7 @@ private:
     }
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
               std::vector<uint8_t>& buf) {
+        if (r.n == 0 || (r.mx8 && r.n % 33 != 0)) return false;
         if (ram_only_) {
             if (!r.mx8) {
                 return copy_ram(r.file, r.off, r.n, r.dst) &&
@@ -2968,8 +2989,8 @@ public:
         int i0 = 0, i1 = 0;   // reads [i0, i1)
         bool zone = false;
         uint64_t off = 0;
-        uint32_t n = 0;       // aligned read span
-        uint32_t need = 0;    // actual payload extent (may be shorter at the file's tail)
+        uint64_t n = 0;       // aligned read span
+        uint64_t need = 0;    // actual payload extent (may be shorter at the file's tail)
         std::vector<int> rows;
     };
     void read_zone(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, std::vector<uint8_t>& buf,
@@ -2984,6 +3005,10 @@ public:
         auto publish_rows = [&](const uint8_t* base) {
             for (int i : job.rows) {
                 const EgRead& r = b.reads[(size_t) i];
+                if (r.off < job.off || r.off - job.off > job.need || r.n > job.need - (r.off - job.off)) {
+                    b.ok[(size_t) i] = 0;
+                    continue;
+                }
                 std::memcpy(r.dst, base + (r.off - job.off), r.n);
                 const bool sc_ok = (r.n2 == 0) || copy_pinned_scale(r.file2, r.off2, r.n2, r.scales);
                 b.ok[(size_t) i] = sc_ok ? 1 : 0;

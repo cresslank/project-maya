@@ -1706,6 +1706,64 @@ void test_end_to_end_reader_dedup_async_lru() {
     std::remove(fpath.c_str());
 }
 
+static void test_pr2115_engram_bounds_and_lifecycle() {
+    const std::string fpath = make_temp_path("/tmp", "maya_eg_2115.bin");
+    {
+        FILE* f = std::fopen(fpath.c_str(), "wb");
+        CHECK(f != nullptr, "pr2115 create temp file");
+        std::vector<uint8_t> data(4096, 0x5Au);
+        CHECK(std::fwrite(data.data(), 1, data.size(), f) == data.size(), "pr2115 write temp file");
+        std::fclose(f);
+    }
+    // 0-thread submit / submit_zones must fail cleanly without div-by-zero or hang.
+    {
+        EgReader rd;
+        EgBatch b;
+        uint8_t dst[64]{};
+        EgRead r{};
+        r.file = 0;
+        r.off = 0;
+        r.n = 64;
+        r.dst = dst;
+        b.reads.push_back(r);
+        rd.submit(b);
+        rd.wait(b);
+        CHECK(b.ok.size() == 1 && b.ok[0] == 0, "pr2115 0-thread submit fails cleanly");
+        rd.submit_zones(b, 64 << 10);
+        rd.wait(b);
+        CHECK(b.ok.size() == 1 && b.ok[0] == 0, "pr2115 0-thread submit_zones fails cleanly");
+    }
+    // start -> stop -> start resets quit_ and ignores duplicate start; rejects zero-length and bad mx8 rows.
+    {
+        EgReader rd;
+        rd.start({fpath}, 1);
+        rd.start({fpath}, 1);   // must ignore second start
+        CHECK(rd.threads() == 1, "pr2115 duplicate start ignored");
+        rd.stop();
+        rd.start({fpath}, 1);
+        EgBatch b;
+        uint8_t dst[64]{}, sc[8]{};
+        EgRead r_ok{};
+        r_ok.file = 0;
+        r_ok.off = 0;
+        r_ok.n = 32;
+        r_ok.dst = dst;
+        EgRead r_zero = r_ok;
+        r_zero.n = 0;
+        EgRead r_bad_mx = r_ok;
+        r_bad_mx.mx8 = true;
+        r_bad_mx.n = 34;   // not multiple of 33
+        r_bad_mx.scales = sc;
+        b.reads = {r_ok, r_zero, r_bad_mx};
+        rd.submit(b);
+        rd.wait(b);
+        CHECK(b.ok.size() == 3 && b.ok[0] == 1 && b.ok[1] == 0 && b.ok[2] == 0,
+              "pr2115 restart reads valid row and rejects zero-len / non-33 mx8");
+        rd.stop();
+    }
+    std::remove(fpath.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1719,6 +1777,7 @@ int main() {
     test_eg_dedup_table();
     test_engram_async_inserter();
     test_end_to_end_reader_dedup_async_lru();
+    test_pr2115_engram_bounds_and_lifecycle();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_engram_io_test: %d failure(s)\n", g_fail);
         return 1;
