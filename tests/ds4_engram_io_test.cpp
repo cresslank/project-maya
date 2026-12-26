@@ -17,6 +17,7 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -830,6 +831,388 @@ void test_linux_uring_odirect_overlapping_and_fallbacks() {
 #endif
 }
 
+void test_linux_uring_fixed_buffers_parity_and_stress() {
+#if defined(__linux__)
+    // Env parser checks for DS4_ENGRAM_IOURING_FIXED (default ON when io_uring is active).
+    CHECK(EngramIo::parse_bool_env(nullptr, true) == true, "DS4_ENGRAM_IOURING_FIXED default true");
+    CHECK(EngramIo::parse_bool_env("0", true) == false, "DS4_ENGRAM_IOURING_FIXED=0 disables");
+    CHECK(EngramIo::parse_bool_env("1", false) == true, "DS4_ENGRAM_IOURING_FIXED=1 enables");
+    CHECK(EngramIo::parse_bool_env("off", true) == false, "DS4_ENGRAM_IOURING_FIXED=off disables");
+    CHECK(EngramIo::parse_bool_env("on", false) == true, "DS4_ENGRAM_IOURING_FIXED=on enables");
+
+    // Prefer /srv/gen5/tmp/r3-engram (real NVMe O_DIRECT); create and clean up only if we created it.
+    std::string dir = "/srv/gen5/tmp/r3-engram";
+    bool created_dir = false;
+    if (::access(dir.c_str(), W_OK) != 0) {
+        if (::mkdir(dir.c_str(), 0755) == 0) {
+            created_dir = true;
+        } else if (::access("/srv/gen5/tmp", W_OK) == 0) {
+            dir = "/srv/gen5/tmp";
+        } else {
+            dir = "/tmp";
+        }
+    }
+    const std::string spath = make_temp_path(dir, "uring_fixed_test.bin");
+
+    // Layout:
+    //   - unaligned weight base (664)
+    //   - 512 x 256 B rows (crosses 4096 B page boundaries)
+    //   - unaligned pinned scale tensor (8 B/row)
+    //   - 1 oversized row (12288 B > kUringSlotBytes = 8192 B)
+    //   - unaligned EOF tail (+137 B)
+    constexpr uint64_t kRows = 512;
+    constexpr uint64_t kWeightOff = 664ULL;
+    constexpr size_t kWeightBytes = 256;
+    constexpr size_t kScaleBytes = 8;
+    constexpr uint64_t kScaleOff = kWeightOff + kRows * kWeightBytes;
+    constexpr uint64_t kScaleTotal = kRows * kScaleBytes;
+    constexpr uint64_t kOversizedOff = kScaleOff + kScaleTotal + 37ULL;
+    constexpr size_t kOversizedBytes = 12288u;  // > kUringSlotBytes (8192)
+    constexpr uint64_t kFileTotal = kOversizedOff + kOversizedBytes + 137ULL;
+
+    std::vector<uint8_t> raw(static_cast<size_t>(kFileTotal), 0xA5);
+    for (uint64_t r = 0; r < kRows; ++r) {
+        for (size_t j = 0; j < kWeightBytes; ++j)
+            raw[static_cast<size_t>(kWeightOff + r * kWeightBytes + j)] = weight_byte(r, j);
+        for (size_t j = 0; j < kScaleBytes; ++j)
+            raw[static_cast<size_t>(kScaleOff + r * kScaleBytes + j)] = scale_byte(r, j);
+    }
+    for (size_t j = 0; j < kOversizedBytes; ++j)
+        raw[static_cast<size_t>(kOversizedOff + j)] = static_cast<uint8_t>((j * 53u + 17u) & 0xffu);
+    {
+        std::ofstream f(spath, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        CHECK(f.good(), "fixed-buf test: wrote synthetic file");
+    }
+
+    // 1. 4-way byte-for-byte parity:
+    //    (0) buffered pread reference
+    //    (1) O_DIRECT pread reference (no io_uring)
+    //    (2) io_uring + DS4_ENGRAM_IOURING_FIXED=0 (IORING_OP_READ)
+    //    (3) io_uring + forced reg failure fallback (IORING_OP_READ, errno=ENOMEM)
+    //    (4) io_uring + DS4_ENGRAM_IOURING_FIXED=1 (IORING_OP_READ_FIXED)
+    constexpr size_t kBatchN = 128;
+    std::vector<uint8_t> ref_w, ref_s;
+    bool uring_available = false;
+    bool fixed_registered_any = false;
+    for (int mode = 0; mode < 5; ++mode) {
+        EgReader rd;
+        std::string perr;
+        CHECK(rd.pin_scale_range(spath, 0, kScaleOff, kScaleTotal, kScaleBytes, mode != 0, perr),
+              "fixed-buf parity: pin_scale_range");
+        if (mode >= 1) {
+            const size_t act = rd.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes});
+            if (act != 1u) {
+                if (mode >= 2) {
+                    rd.stop();
+                    continue;
+                }
+            }
+        }
+        if (mode >= 2) {
+            EgReader::UringOptions opts;
+            if (mode == 2) {
+                opts.fixed_bufs = 0;
+            } else if (mode == 3) {
+                opts.fixed_bufs = 1;
+                opts.force_reg_fail = true;
+            } else {
+                opts.fixed_bufs = 1;
+            }
+            int uerr = 0;
+            if (!rd.enable_linux_uring(&uerr, opts)) {
+                rd.stop();
+                continue;
+            }
+            uring_available = true;
+            if (mode == 2) {
+                CHECK(!rd.uring_fixed_active(), "mode 2: fixed buffers disabled");
+                CHECK(rd.uring_fixed_slots() == 0u && rd.uring_fixed_bytes() == 0u,
+                      "mode 2: zero fixed slots/bytes");
+            } else if (mode == 3) {
+                CHECK(rd.uring_active() && !rd.uring_fixed_active(), "mode 3: fallback keeps ring active");
+                CHECK(rd.uring_fixed_errno() == ENOMEM, "mode 3: forced reg failure reports ENOMEM");
+            } else if (mode == 4) {
+                fixed_registered_any = rd.uring_fixed_active();
+                CHECK(rd.uring_fixed_active(), "mode 4: fixed buffers registered on kdesk without root");
+                CHECK(rd.uring_fixed_slots() > 0u && rd.uring_fixed_buf_count() > 0u &&
+                          rd.uring_fixed_bytes() == static_cast<size_t>(rd.uring_fixed_slots()) * EgReader::kUringSlotBytes,
+                      "mode 4: fixed buffer accounting consistent");
+                CHECK(rd.uring_fixed_buf_count() <= EgReader::kUringMaxIov,
+                      "mode 4: iov count respects UIO_MAXIOV limit");
+                std::printf(
+                    "ds4_engram_io_test: fixed_bufs registered slots=%u/%u bufs=%u bytes=%zu\n",
+                    rd.uring_fixed_slots(), EgReader::kUringEntries, rd.uring_fixed_buf_count(),
+                    rd.uring_fixed_bytes());
+            }
+        }
+        rd.start({spath}, 4);
+
+        // Mix aligned and unaligned offsets across kRows.
+        std::vector<uint8_t> dst_w(kBatchN * kWeightBytes, 0);
+        std::vector<uint8_t> dst_s(kBatchN * kScaleBytes, 0);
+        EgBatch b;
+        for (size_t i = 0; i < kBatchN; ++i) {
+            const uint64_t r = (i * 23ULL + 5ULL) % kRows;
+            EgRead q;
+            q.file = 0;
+            q.off = kWeightOff + r * kWeightBytes;
+            q.n = kWeightBytes;
+            q.file2 = 0;
+            q.off2 = kScaleOff + r * kScaleBytes;
+            q.n2 = kScaleBytes;
+            q.dst = dst_w.data() + i * kWeightBytes;
+            q.scales = dst_s.data() + i * kScaleBytes;
+            b.reads.push_back(q);
+        }
+        rd.submit(b);
+        rd.wait(b);
+        for (size_t i = 0; i < kBatchN; ++i) {
+            CHECK(b.ok[i] == 1, "fixed-buf parity: read ok");
+        }
+        if (mode == 0) {
+            ref_w = dst_w;
+            ref_s = dst_s;
+        } else {
+            CHECK(dst_w == ref_w, "fixed-buf parity: weight bytes identical to buffered pread");
+            CHECK(dst_s == ref_s, "fixed-buf parity: scale bytes identical to buffered pread");
+        }
+        if (mode == 2 || mode == 3) {
+            CHECK(b.uring, "unfixed/fallback mode used io_uring");
+            CHECK(rd.uring_fixed_reads() == 0ULL && rd.uring_unfixed_reads() == kBatchN &&
+                      rd.uring_reads() == kBatchN && rd.uring_fallbacks() == 0ULL,
+                  "unfixed/fallback counters exact");
+        } else if (mode == 4 && fixed_registered_any) {
+            CHECK(b.uring, "fixed mode used io_uring");
+            CHECK(rd.uring_fixed_reads() == kBatchN && rd.uring_unfixed_reads() == 0ULL &&
+                      rd.uring_reads() == kBatchN && rd.uring_fallbacks() == 0ULL,
+                  "fixed mode served 100% via IORING_OP_READ_FIXED with 0 fallbacks");
+        }
+
+        // Oversized read (> kUringSlotBytes) must fall back cleanly and remain byte-exact.
+        {
+            std::vector<uint8_t> obuf(kOversizedBytes, 0);
+            EgBatch ob;
+            EgRead q;
+            q.file = 0;
+            q.off = kOversizedOff;
+            q.n = static_cast<uint32_t>(kOversizedBytes);
+            q.dst = obuf.data();
+            ob.reads.push_back(q);
+            rd.submit(ob);
+            rd.wait(ob);
+            CHECK(!ob.uring, "oversized read fell back cleanly from io_uring");
+            CHECK(ob.ok[0] == 1, "oversized read ok");
+            CHECK(std::memcmp(obuf.data(), raw.data() + kOversizedOff, kOversizedBytes) == 0,
+                  "oversized read byte-exact");
+        }
+        rd.stop();
+    }
+
+    // 2. Mixed fixed + unfixed slots in the SAME batch + fixed-slot priority + 12-thread stress + teardown cycles.
+    if (uring_available && fixed_registered_any) {
+        // 2a. Mixed batch (64 fixed slots cap, batch of 256 -> 64 fixed + 192 unfixed, then 32 -> all 32 fixed).
+        {
+            EgReader rd;
+            std::string perr;
+            CHECK(rd.pin_scale_range(spath, 0, kScaleOff, kScaleTotal, kScaleBytes, true, perr),
+                  "mixed fixed test: pin_scale_range");
+            CHECK(rd.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes}) == 1u,
+                  "mixed fixed test: odirect");
+            EgReader::UringOptions opts;
+            opts.fixed_bufs = 1;
+            opts.max_fixed_bytes = 64u * EgReader::kUringSlotBytes;
+            opts.quiet = true;
+            int uerr = 0;
+            CHECK(rd.enable_linux_uring(&uerr, opts), "mixed fixed test: enable_linux_uring");
+            CHECK(rd.uring_fixed_active() && rd.uring_fixed_slots() == 64u, "mixed fixed test: 64 fixed slots");
+            rd.start({spath}, 4);
+
+            constexpr size_t kMix = 256;
+            std::vector<uint8_t> mw(kMix * kWeightBytes, 0), ms(kMix * kScaleBytes, 0);
+            EgBatch mb;
+            for (size_t i = 0; i < kMix; ++i) {
+                const uint64_t r = (i * 17ULL) % kRows;
+                EgRead q;
+                q.file = 0; q.off = kWeightOff + r * kWeightBytes; q.n = kWeightBytes;
+                q.file2 = 0; q.off2 = kScaleOff + r * kScaleBytes; q.n2 = kScaleBytes;
+                q.dst = mw.data() + i * kWeightBytes; q.scales = ms.data() + i * kScaleBytes;
+                mb.reads.push_back(q);
+            }
+            rd.submit(mb);
+            rd.wait(mb);
+            CHECK(mb.uring && rd.uring_fixed_reads() == 64ULL && rd.uring_unfixed_reads() == 192ULL &&
+                      rd.uring_fallbacks() == 0ULL,
+                  "mixed batch used exact 64 fixed + 192 unfixed slots");
+            for (size_t i = 0; i < kMix; ++i) {
+                const uint64_t r = (i * 17ULL) % kRows;
+                CHECK(mb.ok[i] == 1, "mixed read ok");
+                CHECK(std::memcmp(mw.data() + i * kWeightBytes, raw.data() + kWeightOff + r * kWeightBytes,
+                                  kWeightBytes) == 0,
+                      "mixed weight byte-exact");
+                CHECK(std::memcmp(ms.data() + i * kScaleBytes, raw.data() + kScaleOff + r * kScaleBytes,
+                                  kScaleBytes) == 0,
+                      "mixed scale byte-exact");
+            }
+
+            // Follow-up small batch must prefer fixed slots again (64 + 32 = 96 fixed, unfixed stays 192).
+            EgBatch sb;
+            std::vector<uint8_t> sw(32 * kWeightBytes, 0), ss(32 * kScaleBytes, 0);
+            for (size_t i = 0; i < 32; ++i) {
+                const uint64_t r = i % kRows;
+                EgRead q;
+                q.file = 0; q.off = kWeightOff + r * kWeightBytes; q.n = kWeightBytes;
+                q.file2 = 0; q.off2 = kScaleOff + r * kScaleBytes; q.n2 = kScaleBytes;
+                q.dst = sw.data() + i * kWeightBytes; q.scales = ss.data() + i * kScaleBytes;
+                sb.reads.push_back(q);
+            }
+            rd.submit(sb);
+            rd.wait(sb);
+            CHECK(sb.uring && rd.uring_fixed_reads() == 96ULL && rd.uring_unfixed_reads() == 192ULL,
+                  "follow-up small batch prioritized fixed slots");
+            rd.stop();
+        }
+
+        // 2b. 12-thread concurrent stress test with mixed batch sizes, aligned+unaligned offsets, and oversized reads.
+        {
+            EgReader rd;
+            std::string perr;
+            CHECK(rd.pin_scale_range(spath, 0, kScaleOff, kScaleTotal, kScaleBytes, true, perr),
+                  "stress: pin_scale_range");
+            CHECK(rd.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes}) == 1u, "stress: odirect");
+            EgReader::UringOptions opts;
+            opts.fixed_bufs = 1;
+            opts.quiet = true;
+            int uerr = 0;
+            CHECK(rd.enable_linux_uring(&uerr, opts), "stress: enable_linux_uring");
+            CHECK(rd.uring_fixed_active(), "stress: fixed buffers active");
+            rd.start({spath}, 12);
+
+            constexpr int kThreads = 12;
+            constexpr int kIters = 24;
+            const size_t batch_sizes[] = {1u, 17u, 64u, 128u, 256u};
+            std::atomic<int> bad{0};
+            std::vector<std::thread> threads;
+            for (int t = 0; t < kThreads; ++t) {
+                threads.emplace_back([&, t]() {
+                    for (int it = 0; it < kIters; ++it) {
+                        const size_t bn = batch_sizes[(t + it) % 5];
+                        std::vector<uint8_t> dw(bn * kWeightBytes, 0), ds(bn * kScaleBytes, 0);
+                        EgBatch b;
+                        b.reads.reserve(bn);
+                        for (size_t i = 0; i < bn; ++i) {
+                            const uint64_t r = (static_cast<uint64_t>(t) * 97ULL + static_cast<uint64_t>(it) * 31ULL +
+                                                i * 19ULL) %
+                                               kRows;
+                            EgRead q;
+                            q.file = 0;
+                            q.off = kWeightOff + r * kWeightBytes;
+                            q.n = kWeightBytes;
+                            q.file2 = 0;
+                            q.off2 = kScaleOff + r * kScaleBytes;
+                            q.n2 = kScaleBytes;
+                            q.dst = dw.data() + i * kWeightBytes;
+                            q.scales = ds.data() + i * kScaleBytes;
+                            b.reads.push_back(q);
+                        }
+                        rd.submit(b);
+                        rd.wait(b);
+                        for (size_t i = 0; i < bn; ++i) {
+                            const uint64_t r = (static_cast<uint64_t>(t) * 97ULL + static_cast<uint64_t>(it) * 31ULL +
+                                                i * 19ULL) %
+                                               kRows;
+                            if (b.ok[i] != 1 ||
+                                std::memcmp(dw.data() + i * kWeightBytes, raw.data() + kWeightOff + r * kWeightBytes,
+                                            kWeightBytes) != 0 ||
+                                std::memcmp(ds.data() + i * kScaleBytes, raw.data() + kScaleOff + r * kScaleBytes,
+                                            kScaleBytes) != 0) {
+                                bad.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                        if (it % 8 == 0) {
+                            // Exercise concurrent oversized fallback alongside fixed io_uring traffic.
+                            std::vector<uint8_t> obuf(kOversizedBytes, 0);
+                            EgBatch ob;
+                            EgRead q;
+                            q.file = 0; q.off = kOversizedOff; q.n = static_cast<uint32_t>(kOversizedBytes);
+                            q.dst = obuf.data();
+                            ob.reads.push_back(q);
+                            rd.submit(ob);
+                            rd.wait(ob);
+                            if (ob.uring || ob.ok[0] != 1 ||
+                                std::memcmp(obuf.data(), raw.data() + kOversizedOff, kOversizedBytes) != 0) {
+                                bad.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+            CHECK(bad.load() == 0, "12-thread concurrent fixed-buffer stress 100% bit-exact");
+            CHECK(rd.uring_fixed_reads() > 0ULL && rd.uring_fallbacks() == 0ULL,
+                  "12-thread stress served via fixed buffers with 0 fallbacks");
+            rd.stop();
+        }
+
+        // 2c. Clean teardown / re-init cycles verifying synchronous IORING_UNREGISTER_BUFFERS (no memlock leak).
+        uint32_t baseline_slots = 0u;
+        for (int cyc = 0; cyc < 10; ++cyc) {
+            EgReader rd;
+            CHECK(rd.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes}) == 1u, "cycle: odirect");
+            EgReader::UringOptions opts;
+            opts.fixed_bufs = 1;
+            opts.quiet = true;
+            int uerr = 0;
+            CHECK(rd.enable_linux_uring(&uerr, opts), "cycle: enable_linux_uring");
+            CHECK(rd.uring_fixed_active(), "cycle: fixed buffers registered");
+            if (cyc == 0) baseline_slots = rd.uring_fixed_slots();
+            else CHECK(rd.uring_fixed_slots() == baseline_slots, "cycle: no memlock leak across re-init");
+            rd.start({spath}, 2);
+            std::vector<uint8_t> out(kWeightBytes, 0);
+            EgBatch b;
+            EgRead q;
+            q.file = 0; q.off = kWeightOff; q.n = kWeightBytes; q.dst = out.data();
+            b.reads.push_back(q);
+            rd.submit(b);
+            rd.wait(b);
+            CHECK(b.uring && b.ok[0] == 1 &&
+                      std::memcmp(out.data(), raw.data() + kWeightOff, kWeightBytes) == 0,
+                  "cycle: read byte-exact");
+            rd.stop();
+        }
+
+        // 2d. Verify real DS4_ENGRAM_IOURING_FIXED env var via the 1-arg enable_linux_uring(&uerr) call path.
+        {
+            ::unsetenv("DS4_ENGRAM_IOURING_FIXED");
+            EgReader rd_def;
+            CHECK(rd_def.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes}) == 1u, "env def: odirect");
+            int uerr = 0;
+            CHECK(rd_def.enable_linux_uring(&uerr), "env def: enable_linux_uring");
+            CHECK(rd_def.uring_fixed_active(), "env def: DS4_ENGRAM_IOURING_FIXED unset defaults ON");
+            rd_def.stop();
+
+            ::setenv("DS4_ENGRAM_IOURING_FIXED", "0", 1);
+            EgReader rd_off;
+            CHECK(rd_off.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes}) == 1u, "env off: odirect");
+            CHECK(rd_off.enable_linux_uring(&uerr), "env off: enable_linux_uring");
+            CHECK(!rd_off.uring_fixed_active(), "env off: DS4_ENGRAM_IOURING_FIXED=0 disables");
+            rd_off.stop();
+
+            ::setenv("DS4_ENGRAM_IOURING_FIXED", "1", 1);
+            EgReader rd_on;
+            CHECK(rd_on.enable_linux_odirect({spath}, {1}, {kWeightOff}, {kWeightBytes}) == 1u, "env on: odirect");
+            CHECK(rd_on.enable_linux_uring(&uerr), "env on: enable_linux_uring");
+            CHECK(rd_on.uring_fixed_active(), "env on: DS4_ENGRAM_IOURING_FIXED=1 enables");
+            rd_on.stop();
+            ::unsetenv("DS4_ENGRAM_IOURING_FIXED");
+        }
+    }
+
+    std::remove(spath.c_str());
+    if (created_dir) (void) ::rmdir(dir.c_str());
+#endif
+}
+
 void test_eg_dedup_table() {
     EgDedupTable tbl;
     CHECK(tbl.capacity() == 0u && tbl.size() == 0u, "initial table allocates 0 slots");
@@ -1332,6 +1715,7 @@ int main() {
     test_exact_8way_lru_and_64stripe_stress();
     test_odirect_parity_pinned_scales_and_fallback();
     test_linux_uring_odirect_overlapping_and_fallbacks();
+    test_linux_uring_fixed_buffers_parity_and_stress();
     test_eg_dedup_table();
     test_engram_async_inserter();
     test_end_to_end_reader_dedup_async_lru();
