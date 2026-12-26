@@ -412,6 +412,56 @@ static void test_split() {
            "split: two groups going back");
 }
 
+static void test_pipeline_split_dspark_budget() {
+    // layer_expert_vram_bytes clamps [0, n_exp] and honors DS4_DRAFT_VRAM cap
+    constexpr size_t kMtpBlob = 9123840u;   // IQ2_XXS DSpark expert on kdesk lossless pack
+    expect(place::layer_expert_vram_bytes(kMtpBlob, 128, 64) == (double) kMtpBlob * 64.0,
+           "dspark budget: cap 64 charges 64 of 128 experts");
+    expect(place::layer_expert_vram_bytes(kMtpBlob, 128, 128) == (double) kMtpBlob * 128.0,
+           "dspark budget: cap 128 charges all 128 experts");
+    expect(place::layer_expert_vram_bytes(kMtpBlob, 128, 256) == (double) kMtpBlob * 128.0,
+           "dspark budget: cap > n_exp clamps to n_exp");
+    expect(place::layer_expert_vram_bytes(kMtpBlob, 128, 0) == 0.0, "dspark budget: cap 0 charges 0");
+    expect(place::layer_expert_vram_bytes(kMtpBlob, 128, -5) == 0.0, "dspark budget: negative cap clamps to 0");
+
+    // 2x 96 GiB kdesk pipeline (40 trunk layers @ 18.8 MB x 384 = 7.219 GB experts + 0.36 GB dense,
+    // 3 DSpark blocks @ 128 experts, head_b = 1.44 GB, CUDA0 has 6.0 GB startup overhead/vision).
+    // Over-budgeting all 128 DSpark experts strands VRAM on GPU0 and pushes the cut to 19+21;
+    // budgeting with MAYA_DS4_DRAFT_VRAM=64 recovers 1.75 GB on cap[0] and balances to 20+20.
+    constexpr int kNL = 40;
+    std::vector<place::SplitLayer> trunk((size_t) kNL, {0.36e9, 18800640.0 * 384.0});
+    const double base0 = 96.0e9 - 6.0e9 - 1.5e9;   // CUDA0 after startup overhead + chunk buffers
+    const double base1 = 96.0e9 - 1.5e9;           // CUDA1 after chunk buffers
+    const double mtp_dense = 3.0 * 0.27e9;
+    const double head_b = 1.44e9;
+    const double mtp_exp_128 = 3.0 * place::layer_expert_vram_bytes(kMtpBlob, 128, 128);
+    const double mtp_exp_64 = 3.0 * place::layer_expert_vram_bytes(kMtpBlob, 128, 64);
+
+    std::vector<int> grp_uncapped, grp_capped;
+    expect(place::pipeline_split_dp({base0 - mtp_dense - mtp_exp_128, base1 - head_b}, {1, 1}, trunk, grp_uncapped),
+           "dspark budget: uncapped 128 DP succeeds");
+    expect(place::pipeline_split_dp({base0 - mtp_dense - mtp_exp_64, base1 - head_b}, {1, 1}, trunk, grp_capped),
+           "dspark budget: capped 64 DP succeeds");
+    const int c0_uncapped = (int) std::count(grp_uncapped.begin(), grp_uncapped.end(), 0);
+    const int c0_capped = (int) std::count(grp_capped.begin(), grp_capped.end(), 0);
+    expect(c0_uncapped == 19 && (kNL - c0_uncapped) == 21, "dspark budget: uncapped 128 yields 19+21 split");
+    expect(c0_capped == 20 && (kNL - c0_capped) == 20, "dspark budget: capped 64 restores balanced 20+20 split");
+
+    // Clean boot on symmetric 2x 96 GiB cards stays 20+20 even at cap=128 (unlocking host_free DS4_MTP_GRAPH=1).
+    std::vector<int> grp_clean128;
+    expect(place::pipeline_split_dp({94.5e9 - mtp_dense - mtp_exp_128, 94.5e9 - head_b}, {1, 1}, trunk, grp_clean128),
+           "dspark budget: clean boot cap 128 DP succeeds");
+    expect((int) std::count(grp_clean128.begin(), grp_clean128.end(), 0) == 20,
+           "dspark budget: clean boot cap 128 stays balanced 20+20");
+
+    // Invalid inputs rejected cleanly
+    std::vector<int> bad;
+    expect(!place::pipeline_split_dp({}, {}, trunk, bad), "dspark budget: empty groups rejected");
+    expect(!place::pipeline_split_dp({1e9, 1e9}, {1, 0}, trunk, bad), "dspark budget: zero nm rejected");
+    expect(!place::pipeline_split_dp({1e9, 1e9, 1e9}, {1, 1, 1}, {{1.0, 1.0}, {1.0, 1.0}}, bad),
+           "dspark budget: NL < G rejected");
+}
+
 static void test_edges() {
     expect(place::recent_slots(34, 32, true, 0) == 32, "edge: 34 slots keep 32 (today)");
     expect(place::recent_slots(33, 32, true, 0) == 0, "edge: 33 slots keep none (today)");
@@ -479,6 +529,7 @@ int main(int argc, char** argv) {
     }
     test_edges();
     test_split();
+    test_pipeline_split_dspark_budget();
     test_engine_parity();
     test_box(prof, table);
     test_sweep(prof);

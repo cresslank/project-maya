@@ -206,4 +206,58 @@ inline bool layers_back(const std::vector<int>& grp, int n_groups, int& at, std:
     return true;
 }
 
+// Effective expert VRAM bytes for split budgeting: honors a layer's cap (DS4_DRAFT_VRAM on DSpark blocks)
+// clamped to [0, n_exp] so capped drafter blocks do not reserve VRAM for experts that stay on the CPU lane.
+inline double layer_expert_vram_bytes(size_t blob, int n_exp, int vram_cap) {
+    return (double) blob * (double) std::max(0, std::min(n_exp, vram_cap));
+}
+
+struct SplitLayer {
+    double dense_bytes = 0.0;
+    double expert_bytes = 0.0;
+};
+
+// Contiguous pipeline DP split for the chunked prompt path: assigns each trunk layer [0, NL) to a group in [0, G)
+// minimizing the busiest member's streaming deficit max_gi(max(0, experts - (cap[gi] - dense)) / nm[gi]).
+// group_cap[0] should already have DSpark blocks subtracted (using layer_expert_vram_bytes with vram_cap),
+// and group_cap[G - 1] should already have head_b subtracted.
+inline bool pipeline_split_dp(const std::vector<double>& group_cap, const std::vector<int>& group_nm,
+                              const std::vector<SplitLayer>& trunk, std::vector<int>& layer_grp) {
+    const int G = (int) group_cap.size();
+    const int NL = (int) trunk.size();
+    if (G <= 0 || NL <= 0 || (int) group_nm.size() != G || NL < G) return false;
+    for (int nm : group_nm)
+        if (nm <= 0) return false;
+    std::vector<double> pe((size_t) NL + 1, 0.0), pd((size_t) NL + 1, 0.0);
+    for (int il = 0; il < NL; ++il) {
+        pe[(size_t) il + 1] = pe[(size_t) il] + trunk[(size_t) il].expert_bytes;
+        pd[(size_t) il + 1] = pd[(size_t) il] + trunk[(size_t) il].dense_bytes;
+    }
+    auto cost = [&](int gi, int a, int b) {
+        const int nm = group_nm[(size_t) gi];
+        const double dense = (pd[(size_t) b] - pd[(size_t) a]) * (nm > 1 ? 1.3 : 1.0);
+        return std::max(0.0, pe[(size_t) b] - pe[(size_t) a] - (group_cap[(size_t) gi] - dense)) / (double) nm;
+    };
+    std::vector<std::vector<double>> best((size_t) G, std::vector<double>((size_t) NL + 1, 1e300));
+    std::vector<std::vector<int>> cut((size_t) G, std::vector<int>((size_t) NL + 1, 0));
+    for (int b = 1; b <= NL; ++b) best[0][(size_t) b] = cost(0, 0, b);
+    for (int gi = 1; gi < G; ++gi)
+        for (int b = gi + 1; b <= NL; ++b)
+            for (int a = gi; a < b; ++a) {
+                const double v = std::max(best[(size_t) gi - 1][(size_t) a], cost(gi, a, b));
+                if (v < best[(size_t) gi][(size_t) b]) {
+                    best[(size_t) gi][(size_t) b] = v;
+                    cut[(size_t) gi][(size_t) b] = a;
+                }
+            }
+    layer_grp.assign((size_t) NL, 0);
+    int b = NL;
+    for (int gi = G - 1; gi >= 0; --gi) {
+        const int a = gi > 0 ? cut[(size_t) gi][(size_t) b] : 0;
+        for (int il = a; il < b; ++il) layer_grp[(size_t) il] = gi;
+        b = a;
+    }
+    return true;
+}
+
 }  // namespace maya::ds4::place
