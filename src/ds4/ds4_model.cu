@@ -11309,15 +11309,37 @@ struct Model::Impl {
                                               std::atoi(std::getenv("MAYA_DS4_FAT_MXFP4")) != 0;
                 const bool fat_type_ok = fat_mxfp4 || (gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
                                                        gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4);
-                if (sa.lay.fmt == gg::kFmtMXFP4 && fat_type_ok && sa.mix.n == 0 && sa.eptr == nullptr &&
+                // sa.eptr is a device pointer table (e.g. Global Pool v2 gp_pf_eptr_dev + i0); read device blob
+                // addresses from its host-pinned mirror (gp_pf_eptr_pin[i] == eptr[i] == sa.eptr[i - i0]).
+                const unsigned long long* const fat_eptr_host =
+                    (eptr != nullptr && eptr == l.gp_pf_eptr_dev) ? l.gp_pf_eptr_pin : nullptr;
+                auto fat_blob = [&](int idx) -> const uint8_t* {
+                    if (sa.eptr != nullptr) {
+                        if (fat_eptr_host == nullptr || idx < 0 || idx >= l.n_exp) return nullptr;
+                        return reinterpret_cast<const uint8_t*>(fat_eptr_host[idx]);
+                    }
+                    return sa.wbase != nullptr ? sa.wbase + (size_t) (idx - i0) * stride : nullptr;
+                };
+                const bool fat_eptr_ok = (sa.eptr == nullptr) || (fat_eptr_host != nullptr);
+                if (sa.lay.fmt == gg::kFmtMXFP4 && fat_type_ok && sa.mix.n == 0 && fat_eptr_ok &&
                     (!ringed || chunk_par()) && fat_ready(d, c, D, FF)) {
                     int rest = 0;
+                    bool blobs_ok = true;
                     for (int i = i0; i < j; ++i) {
                         const int r = b[i + 1] - b[i];
-                        if (r >= fat_rows()) fat.push_back(i);
-                        else rest = std::max(rest, r);
+                        if (r >= fat_rows()) {
+                            if (fat_blob(i) == nullptr) {
+                                blobs_ok = false;
+                                break;
+                            }
+                            fat.push_back(i);
+                        } else {
+                            rest = std::max(rest, r);
+                        }
                     }
-                    if (!fat.empty()) {
+                    if (!blobs_ok) {
+                        fat.clear();
+                    } else if (!fat.empty()) {
                         sa.skip_ge = fat_rows();
                         sa.max_rows = rest;
                     }
@@ -11349,13 +11371,11 @@ struct Model::Impl {
                     if (sa.max_rows > 0)
                         gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);   // (c.x16: rows_f16 of c.x)
                     for (const int i : fat)
-                        if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
-                                         d.st, err))
+                        if (!fat_gate_up(c, sa, fat_blob(i), b[i], b[i + 1] - b[i], a, D, FF, d.st, err))
                             return false;
                     if (sa.max_rows > 0) gg::set_down(sa, c.h16, FF, c.y, D, d.st);
                     for (const int i : fat)
-                        if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
-                                      d.st, err))
+                        if (!fat_down(c, sa, fat_blob(i), b[i] - a, b[i + 1] - b[i], D, FF, d.st, err))
                             return false;
                 } else if (use_fused) {
                     static const bool prerot_on = [] {
