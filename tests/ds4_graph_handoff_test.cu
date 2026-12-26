@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +31,16 @@ using namespace maya::ds4;
 __global__ void stage_transform_kernel(const float* __restrict__ in, float* __restrict__ out, int n, float bias) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = in[i] * 1.25f + bias;
+}
+
+// Simulates head_dev's ungraphed post-forward verify kernel reading/writing DS4_SPEC_HMAP host-mapped d_ints/d_confv.
+__global__ void spec_hmap_verify_kernel(const float* __restrict__ logits, const int* __restrict__ drafts_in,
+                                        int* __restrict__ verdict_out, float* __restrict__ conf_out, int n, int step) {
+    const int i = threadIdx.x;
+    if (i < n) {
+        verdict_out[i] = drafts_in[i] ^ (step * 17 + i * 3);
+        conf_out[i] = logits[i] + 0.5f * (float) i;
+    }
 }
 
 void run_stage_transform(const float* in, float* out, int n, float bias, cudaStream_t s) {
@@ -156,6 +167,20 @@ int main() {
     std::memset(h_stage, 0, kBytes + 64);
     std::memset(h_flag, 0, 32 * sizeof(unsigned));
 
+    // Host-mapped spec_hmap buffers (d_ints & d_confv on head_dev, used outside captured forward graphs).
+    constexpr int kSpecWin = 16;
+    int* hmap_ints = nullptr;
+    float* hmap_conf = nullptr;
+    CHECK(cudaHostAlloc(&hmap_ints, (size_t) 4 * kSpecWin * sizeof(int) + 64,
+                        cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    CHECK(cudaHostAlloc(&hmap_conf, (size_t) kSpecWin * sizeof(float) + 64,
+                        cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    void *dp_ints = nullptr, *dp_conf = nullptr;
+    CHECK(cudaHostGetDevicePointer(&dp_ints, hmap_ints, 0) == cudaSuccess && dp_ints == hmap_ints);
+    CHECK(cudaHostGetDevicePointer(&dp_conf, hmap_conf, 0) == cudaSuccess && dp_conf == hmap_conf);
+    std::memset(hmap_ints, 0, (size_t) 4 * kSpecWin * sizeof(int) + 64);
+    std::memset(hmap_conf, 0, (size_t) kSpecWin * sizeof(float) + 64);
+
     cudaStream_t st_prod = nullptr, st_cons = nullptr;
     CHECK(cudaStreamCreateWithFlags(&st_prod, cudaStreamNonBlocking) == cudaSuccess);
     CHECK(cudaStreamCreateWithFlags(&st_cons, cudaStreamNonBlocking) == cudaSuccess);
@@ -254,6 +279,22 @@ int main() {
 
         // Bit-for-bit parity with eager path!
         CHECK(std::memcmp(h_ref.data(), h_got.data(), kBytes) == 0);
+
+        // Verify DS4_SPEC_HMAP=1 host-mapped d_ints / d_confv read/write ordering right after graphed forward sync
+        // (zero stale reads across both capture and replay steps).
+        constexpr int kDrafts = 6;
+        int drafts_in[kDrafts];
+        for (int i = 0; i < kDrafts; ++i) drafts_in[i] = 1000 + step * 31 + i * 7;
+        std::memcpy(hmap_ints + 3 * kSpecWin, drafts_in, (size_t) kDrafts * sizeof(int));
+        std::atomic_thread_fence(std::memory_order_release);
+        spec_hmap_verify_kernel<<<1, 32, 0, st_cons>>>(d_out, hmap_ints + 3 * kSpecWin, hmap_ints + 2 * kSpecWin,
+                                                       hmap_conf, kDrafts, step);
+        CHECK(cudaStreamSynchronize(st_cons) == cudaSuccess);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        for (int i = 0; i < kDrafts; ++i) {
+            CHECK(hmap_ints[2 * kSpecWin + i] == (drafts_in[i] ^ (step * 17 + i * 3)));
+            CHECK(hmap_conf[i] == h_ref[(size_t) i] + 0.5f * (float) i);
+        }
     }
 
     CHECK(captures == 3);   // initial capture + vram_tab invalidation + kv_vmm invalidation
@@ -263,6 +304,8 @@ int main() {
     g_cons.destroy();
     cudaStreamDestroy(st_prod);
     cudaStreamDestroy(st_cons);
+    cudaFreeHost(hmap_conf);
+    cudaFreeHost(hmap_ints);
     cudaFreeHost(h_stage);
     cudaFreeHost(h_flag);
     cudaFree(d_xcnt);
@@ -270,7 +313,7 @@ int main() {
     cudaFree(d_mid_a);
     cudaFree(d_mid_b);
     cudaFree(d_out);
-    std::puts("ds4_graph_handoff_test: PASS (bit-exact parity, 3 captures / 9 replays)");
+    std::puts("ds4_graph_handoff_test: PASS (bit-exact parity, 3 captures / 9 replays, spec_hmap ordering verified)");
     return 0;
 }
 #else

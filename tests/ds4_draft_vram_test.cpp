@@ -546,6 +546,22 @@ void test_hip_low_reserve_late_floor_and_guard_2162() {
     }
 }
 
+void test_spec_hmap_policy() {
+    using namespace maya::ds4;
+    // Truth table over all inputs: enabled iff env_on && head_nm == 1 && !part_link && can_map && uva.
+    // Covers 1-GPU (bailey) and 2-GPU serial pipeline (kdesk head_dev with head_nm == 1), with or without
+    // MAYA_DS4_GRAPHS=1, while rejecting TP head groups (head_nm > 1) and remote part_link setups.
+    for (bool env_on : {false, true})
+        for (int head_nm : {0, 1, 2, 4})
+            for (bool part_link : {false, true})
+                for (bool can_map : {false, true})
+                    for (bool uva : {false, true}) {
+                        const bool want = env_on && head_nm == 1 && !part_link && can_map && uva;
+                        check(spec_hmap_allowed(env_on, head_nm, part_link, can_map, uva) == want,
+                              "spec_hmap_allowed matches multi-GPU serial head_dev contract");
+                    }
+}
+
 }  // namespace
 
 int main() {
@@ -559,6 +575,7 @@ int main() {
     test_checkpoint_snap_default_reserve_and_warmed_drafting();
     test_dspark_auto_yield_policy();
     test_hip_low_reserve_late_floor_and_guard_2162();
+    test_spec_hmap_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_draft_vram_test: %d failure(s)\n", g_fail);
         return 1;
