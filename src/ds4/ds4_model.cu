@@ -1923,6 +1923,14 @@ struct Model::Impl {
     int* h_mk_top_tok = nullptr;        // host-mapped top-3 tokens [12 * 3]
     float* h_mk_top_val = nullptr;      // host-mapped top-3 logits [12 * 3]
     unsigned mk_seq = 0;
+    // DICE tree drafting scratch (16 slots x 4 candidates = 64 entries, lazily allocated on first DICE+TREE draft)
+    static constexpr int kDiceTreeSlots = 16;
+    static constexpr int kDiceTreeK = 4;
+    static constexpr int kDiceTreeRootSlot = 15;
+    int* d_dice_tree_tok = nullptr;
+    float* d_dice_tree_rhat = nullptr;
+    int* h_dice_tree_tok = nullptr;
+    float* h_dice_tree_rhat = nullptr;
     // Opt-in DS4_TREE_PROBE=1 & DS4_ROUND_TIMING=1 diagnostics (zero overhead when off)
     struct TreeProbe {
         int64_t rounds = 0, d0_hit = 0, d0_miss = 0, a0_hit = 0, b0_hit = 0;
@@ -1971,18 +1979,26 @@ struct Model::Impl {
     }
     struct DraftTree {
         bool valid = false;
+        bool dice_mode = false;
+        int seq = 0;
         int y = -1;
         int64_t p0 = -1;
+        uint64_t seed = 0, counter = 0;
         int ntok = 0;
         int d[5] = {-1, -1, -1, -1, -1};
         int alt1[5] = {-1, -1, -1, -1, -1};
         int alt2[5] = {-1, -1, -1, -1, -1};
+        int alt3[5] = {-1, -1, -1, -1, -1};
         float m1[5] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
         float m2[5] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
         float conf[5] = {};
-        // Continuation chains: a0->a1->a2->a3, b0->b1, c1->c2->c3, e2->e3, f3->f4
-        int a1 = -1, a2 = -1, a3 = -1, b1 = -1, c2 = -1, c3 = -1, e3 = -1, f4 = -1;
+        // DICE draw-informed posterior match probabilities r_hat for each step's top-4 candidates (Eq. 3-4)
+        float r_main[5] = {}, r_alt1[5] = {}, r_alt2[5] = {}, r_alt3[5] = {};
+        // Continuation chains: a0->a1(a1_alt)->a2->a3, b0->b1->b2, g0->g1, c1->c2->c3, e2->e3, f3->f4
+        int a1 = -1, a1_alt = -1, a2 = -1, a3 = -1, b1 = -1, b2 = -1, c2 = -1, c3 = -1, e3 = -1, f4 = -1, g0 = -1, g1 = -1;
         float ma1 = 0.0f, ma2 = 0.0f, ma3 = 0.0f, mb1 = 0.0f, mc2 = 0.0f, mc3 = 0.0f, me3 = 0.0f, mf4 = 0.0f;
+        float ra1 = 0.0f, ra1_alt = 0.0f, ra2 = 0.0f, ra3 = 0.0f;
+        float rb1 = 0.0f, rb2 = 0.0f, rc2 = 0.0f, rc3 = 0.0f, re3 = 0.0f, rf4 = 0.0f, rg1 = 0.0f;
         // Back-compat aliases
         int d0 = -1, a0 = -1, b0 = -1, d1 = -1, c1 = -1;
         float m0_2 = 1e9f, m0_3 = 1e9f, m1_2 = 1e9f;
@@ -2040,7 +2056,19 @@ struct Model::Impl {
         int64_t rounds = 0, alt_wins = 0, alt_toks = 0, nodes_tot = 0, acc_tot = 0;
     } tstats;
     bool has_tree_draft() const {
-        if (!(tree_spec_on() && dtree.valid && dtree.p0 == pos && dtree.d0 >= 0 && dtree.a0 >= 0)) return false;
+        const int cur_seq = sqs.empty() ? 0 : sq_bound;
+        if (!(tree_spec_on() && dtree.valid && dtree.seq == cur_seq && dtree.p0 == pos && dtree.d0 >= 0 && dtree.a0 >= 0))
+            return false;
+        if (dtree.dice_mode) {
+            const float p0 = std::min(0.99f, std::max(0.0f, dtree.r_main[0]));
+            const float pa0 = std::min(0.99f, std::max(0.0f, dtree.r_alt1[0]));
+            const float pb0 = std::min(0.99f, std::max(0.0f, dtree.r_alt2[0]));
+            const float pa1 = pa0 * std::min(0.99f, std::max(0.0f, dtree.ra1));
+            const double r1 = 1.0 / tree_cost_ms[1];
+            const double r3 = (1.0 + p0 + pa0) / tree_cost_ms[3];
+            const double r4 = (1.0 + p0 + pa0 + std::max(pa1, pb0)) / tree_cost_ms[4];
+            return std::max(r3, r4) > r1 * (double) tree_ev_thresh();
+        }
         const float p0 = std::min(0.99f, std::max(0.05f, dtree.conf[0]));
         const float pa0 = (1.0f - p0) * tree_alt_share(dtree.m0_2, dtree.m0_2, dtree.m0_3);
         const float pa1 = pa0 * tree_cont_p(dtree.ma1);
@@ -16715,6 +16743,7 @@ struct Model::Impl {
     }
     void seq_bind(int s) {
         if (sqs.empty() || s == sq_bound || s < 0 || s >= (int) sqs.size()) return;
+        dtree.valid = false;
         seq_park();
         sq_bound = s;
         seq_point(s);
@@ -16982,6 +17011,7 @@ struct Model::Impl {
         fed_n = 0;
         slot_held = false;
         taps_on_dev = false;
+        dtree.valid = false;
         ck[0].pos = ck[1].pos = ck[2].pos = -1;
         mk.clear();
         mark_prio_hints.clear();
@@ -17194,6 +17224,7 @@ struct Model::Impl {
         logits_all = false;
         chunk_logits.clear();
         slot_held = false;
+        dtree.valid = false;
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
@@ -26815,8 +26846,13 @@ struct Model::Impl {
         const bool use_dice = dice_cfg.enabled && temperature > 0.0f;
         if (use_dice && !dice_logged) {
             dice_logged = true;
-            std::fprintf(stderr, "ds4: DICE sampler active (alpha=%.3f, sigma=%.3f, conf=%d)\n", dice_cfg.alpha,
-                         dice_cfg.sigma, dice_cfg.conf_mode);
+            if (tree_spec_on())
+                std::fprintf(stderr,
+                             "ds4: DICE sampler active (alpha=%.3f, sigma=%.3f, conf=%d, tree_spec=on max_t=%d ev_thresh=%.2f)\n",
+                             dice_cfg.alpha, dice_cfg.sigma, dice_cfg.conf_mode, tree_max_t(), tree_ev_thresh());
+            else
+                std::fprintf(stderr, "ds4: DICE sampler active (alpha=%.3f, sigma=%.3f, conf=%d)\n", dice_cfg.alpha,
+                             dice_cfg.sigma, dice_cfg.conf_mode);
         }
         drafts_dice = use_dice;
         drafts_q = !use_dice && temperature > 0.0f && sample_drafts && pen_n <= 0 && min_n <= 0;
@@ -27101,11 +27137,14 @@ struct Model::Impl {
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
         const bool mk = mk_split && !drafts_q && !drafts_dice;   // (sampled/DICE drafts: the lead's whole rows, gathered)
+        // Lossless DICE tree drafting (DS4_TREE_SPEC=1 + DS4_DICE=1 at T > 0): requires all T base logit rows on head_dev
+        // and 4 scratch rows past L_base[0..T-1] inside hd.logits[kWin][V].
+        bool want_dice_tree = drafts_dice && tree_spec_on() && dump_d == nullptr && T >= 2 && T + 4 <= kWin;
         // (lazy: a head alone on its device; conf t reads x_t and draft t-1 only, and every row of the head, the markov
         //  steps and the confidence head is its own sum - a row computed later is the same bits; only with a cut that
         //  can stop it early - a caller without one, --parallel's and --spec-eval's, keeps the one pass and one wait)
-        const bool lazy = draft_lazy && hg.size() == 1 && dump_d == nullptr && !(drafts_dice && dice_cfg.solo_dice_conf()) &&
-                          (conf_min > 0.0f || cum_min > 0.0f);
+        const bool lazy = draft_lazy && hg.size() == 1 && dump_d == nullptr && !want_dice_tree &&
+                          !(drafts_dice && dice_cfg.solo_dice_conf()) && (conf_min > 0.0f || cum_min > 0.0f);
         h_idx[0] = y;
         const bool par_draft = !lazy && mk && par && hg.size() > 1 && workers.size() == devs.size();
         if (par_draft) {
@@ -27363,18 +27402,110 @@ struct Model::Impl {
         } else {
             if (spec_hmap) d_ints[0] = h_idx[0];
             else CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
-            picks(0, T);
+            if (want_dice_tree) {
+                const size_t n_tree_ent = (size_t) kDiceTreeSlots * (size_t) kDiceTreeK;
+                if (h_dice_tree_rhat == nullptr) {
+                    std::string ae;
+                    const bool ok_d =
+                        spec_hmap
+                            ? ((d_dice_tree_tok != nullptr || hmap(d_dice_tree_tok, n_tree_ent, ae)) &&
+                               (d_dice_tree_rhat != nullptr || hmap(d_dice_tree_rhat, n_tree_ent, ae)))
+                            : ((d_dice_tree_tok != nullptr || dalloc(hd, d_dice_tree_tok, n_tree_ent, ae)) &&
+                               (d_dice_tree_rhat != nullptr || dalloc(hd, d_dice_tree_rhat, n_tree_ent, ae)));
+                    const bool ok_h = (h_dice_tree_tok != nullptr || halloc(h_dice_tree_tok, n_tree_ent, ae)) &&
+                                      halloc(h_dice_tree_rhat, n_tree_ent, ae);
+                    if (!ok_d || !ok_h) want_dice_tree = false;
+                }
+            }
+            if (want_dice_tree) {
+                const int root_off = kDiceTreeRootSlot * kDiceTreeK;
+                h_dice_tree_tok[root_off + 0] = y;
+                h_dice_tree_tok[root_off + 1] = -1;
+                h_dice_tree_tok[root_off + 2] = -1;
+                h_dice_tree_tok[root_off + 3] = -1;
+                if (spec_hmap) {
+                    std::memcpy(d_dice_tree_tok + root_off, h_dice_tree_tok + root_off, 4 * sizeof(int));
+                } else {
+                    CK(cudaMemcpyAsync(d_dice_tree_tok + root_off, h_dice_tree_tok + root_off, 4 * sizeof(int),
+                                       cudaMemcpyHostToDevice, hd.st));
+                }
+                auto run_dice_depth = [&](int step, const int* p_offs, const int* dst_slots, int B) {
+                    const float* base_row = hd.logits + (size_t) step * V;
+                    float* scratch_rows = hd.logits + (size_t) T * V;
+                    MarkovBatchOff mcfg{};
+                    mcfg.n = B;
+                    DiceDraftTopkCfg dcfg{};
+                    dcfg.n = B;
+                    for (int b = 0; b < B; ++b) {
+                        mcfg.off[b] = p_offs[b];
+                        dcfg.slot[b] = dst_slots[b];
+                        dcfg.parent_off[b] = p_offs[b];
+                    }
+                    if (markov_q8)
+                        markov_add_q8_batch_out(base_row, scratch_rows, d_mk_embed, d_mk_head_q8, d_dice_tree_tok, mcfg,
+                                                V, R, hd.st);
+                    else
+                        markov_add_batch_out(base_row, scratch_rows, d_mk_embed, d_mk_head, d_dice_tree_tok, mcfg, V, R,
+                                             hd.st);
+                    sp.counter = dq_counter + (uint64_t) step;
+                    dice_sample_draft_topk(scratch_rows, V, sp, dice_cfg.alpha, dice_cfg.sigma, dcfg, d_dice_tree_tok,
+                                           d_dice_tree_rhat, d_ints + step + 1,
+                                           dice_cfg.solo_dice_conf() ? (d_confv + step) : nullptr, hd.st);
+                };
+                // Depth 0: y -> slot 0 {d0(0), a0(1), b0(2), g0(3)}
+                const int p0_off[1] = {root_off};
+                const int s0_dst[1] = {0};
+                run_dice_depth(0, p0_off, s0_dst, 1);
+                // Depth 1: {d0, a0, b0, g0} -> slots {1(d1,c1), 5(a1,a1_alt), 8(b1), 13(g1)}
+                if (T >= 2) {
+                    const int p1_off[4] = {0, 1, 2, 3};
+                    const int s1_dst[4] = {1, 5, 8, 13};
+                    run_dice_depth(1, p1_off, s1_dst, 4);
+                }
+                // Depth 2: {d1(4), a1(20), c1(5), b1(32)} -> slots {2(d2,e2), 6(a2), 9(c2), 14(b2)}
+                if (T >= 3) {
+                    const int p2_off[4] = {4, 20, 5, 32};
+                    const int s2_dst[4] = {2, 6, 9, 14};
+                    run_dice_depth(2, p2_off, s2_dst, 4);
+                }
+                // Depth 3: {d2(8), a2(24), c2(36), e2(9)} -> slots {3(d3,f3), 7(a3), 10(c3), 11(e3)}
+                if (T >= 4) {
+                    const int p3_off[4] = {8, 24, 36, 9};
+                    const int s3_dst[4] = {3, 7, 10, 11};
+                    run_dice_depth(3, p3_off, s3_dst, 4);
+                }
+                // Depth 4: {d3(12), f3(13)} -> slots {4(d4), 12(f4)}
+                if (T >= 5) {
+                    const int p4_off[2] = {12, 13};
+                    const int s4_dst[2] = {4, 12};
+                    run_dice_depth(4, p4_off, s4_dst, 2);
+                }
+                if (T > 5) picks(5, T);
+            } else {
+                picks(0, T);
+            }
         }
         if (!lazy) {
             if (!(drafts_dice && dice_cfg.solo_dice_conf()))
                 confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+            const size_t n_tree_ent = (size_t) kDiceTreeSlots * (size_t) kDiceTreeK;
             if (spec_hmap) {
                 CK(cudaStreamSynchronize(hd.st));
                 std::memcpy(h_idx, d_ints, (size_t) (T + 1) * 4);
                 std::memcpy(h_w, d_confv, (size_t) T * 4);
+                if (want_dice_tree) {
+                    std::memcpy(h_dice_tree_tok, d_dice_tree_tok, n_tree_ent * sizeof(int));
+                    std::memcpy(h_dice_tree_rhat, d_dice_tree_rhat, n_tree_ent * sizeof(float));
+                }
             } else {
                 CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                if (want_dice_tree) {
+                    CK(cudaMemcpyAsync(h_dice_tree_tok, d_dice_tree_tok, n_tree_ent * sizeof(int),
+                                       cudaMemcpyDeviceToHost, hd.st));
+                    CK(cudaMemcpyAsync(h_dice_tree_rhat, d_dice_tree_rhat, n_tree_ent * sizeof(float),
+                                       cudaMemcpyDeviceToHost, hd.st));
+                }
                 CK(cudaStreamSynchronize(hd.st));
             }
         }
@@ -27388,6 +27519,8 @@ struct Model::Impl {
         if ((tree_probe_post || tree_spec_on()) && par_draft && h_mk_top_tok != nullptr) {
             dtree = DraftTree{};
             dtree.valid = true;
+            dtree.dice_mode = false;
+            dtree.seq = sqs.empty() ? 0 : sq_bound;
             dtree.y = y;
             dtree.p0 = p0;
             dtree.ntok = std::min(T, 5);
@@ -27437,6 +27570,63 @@ struct Model::Impl {
                 tprobe.last_c1 = dtree.c1;
                 tprobe.last_a1 = dtree.a1;
                 tprobe.last_a2 = dtree.a2;
+            }
+        } else if (want_dice_tree && !lazy && !par_draft && !mk && h_dice_tree_tok != nullptr) {
+            dtree = DraftTree{};
+            dtree.valid = true;
+            dtree.dice_mode = true;
+            dtree.seq = sqs.empty() ? 0 : sq_bound;
+            dtree.y = y;
+            dtree.p0 = p0;
+            dtree.seed = dq_seed;
+            dtree.counter = dq_counter;
+            dtree.ntok = std::min(T, 5);
+            for (int i = 0; i < dtree.ntok; ++i) {
+                dtree.d[i] = h_dice_tree_tok[i * 4 + 0];
+                dtree.alt1[i] = h_dice_tree_tok[i * 4 + 1];
+                dtree.alt2[i] = h_dice_tree_tok[i * 4 + 2];
+                dtree.alt3[i] = h_dice_tree_tok[i * 4 + 3];
+                dtree.r_main[i] = h_dice_tree_rhat[i * 4 + 0];
+                dtree.r_alt1[i] = h_dice_tree_rhat[i * 4 + 1];
+                dtree.r_alt2[i] = h_dice_tree_rhat[i * 4 + 2];
+                dtree.r_alt3[i] = h_dice_tree_rhat[i * 4 + 3];
+                dtree.conf[i] = h_w[i];
+            }
+            dtree.d0 = dtree.d[0];
+            dtree.a0 = dtree.alt1[0];
+            dtree.b0 = dtree.alt2[0];
+            dtree.g0 = dtree.alt3[0];
+            dtree.d1 = dtree.d[1];
+            dtree.c1 = dtree.alt1[1];
+            if (T >= 2) {
+                dtree.a1 = h_dice_tree_tok[5 * 4 + 0];
+                dtree.ra1 = h_dice_tree_rhat[5 * 4 + 0];
+                dtree.a1_alt = h_dice_tree_tok[5 * 4 + 1];
+                dtree.ra1_alt = h_dice_tree_rhat[5 * 4 + 1];
+                dtree.b1 = h_dice_tree_tok[8 * 4 + 0];
+                dtree.rb1 = h_dice_tree_rhat[8 * 4 + 0];
+                dtree.g1 = h_dice_tree_tok[13 * 4 + 0];
+                dtree.rg1 = h_dice_tree_rhat[13 * 4 + 0];
+            }
+            if (T >= 3) {
+                dtree.a2 = h_dice_tree_tok[6 * 4 + 0];
+                dtree.ra2 = h_dice_tree_rhat[6 * 4 + 0];
+                dtree.c2 = h_dice_tree_tok[9 * 4 + 0];
+                dtree.rc2 = h_dice_tree_rhat[9 * 4 + 0];
+                dtree.b2 = h_dice_tree_tok[14 * 4 + 0];
+                dtree.rb2 = h_dice_tree_rhat[14 * 4 + 0];
+            }
+            if (T >= 4) {
+                dtree.a3 = h_dice_tree_tok[7 * 4 + 0];
+                dtree.ra3 = h_dice_tree_rhat[7 * 4 + 0];
+                dtree.c3 = h_dice_tree_tok[10 * 4 + 0];
+                dtree.rc3 = h_dice_tree_rhat[10 * 4 + 0];
+                dtree.e3 = h_dice_tree_tok[11 * 4 + 0];
+                dtree.re3 = h_dice_tree_rhat[11 * 4 + 0];
+            }
+            if (T >= 5) {
+                dtree.f4 = h_dice_tree_tok[12 * 4 + 0];
+                dtree.rf4 = h_dice_tree_rhat[12 * 4 + 0];
             }
         }
         int tok[kWin + 1];
@@ -27796,6 +27986,7 @@ struct Model::Impl {
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
         bool any_dice = false;
+        dtree.valid = false;
         if (dice_cfg.enabled && sample != nullptr) {
             for (int c = 0; c < n; ++c)
                 if (sample[c].temperature > 0.0f) any_dice = true;
@@ -27957,6 +28148,43 @@ struct Model::Impl {
         return d_pen;
     }
 
+    // Exact per-node ancestor-path penalty rows for lossless DICE tree verification:
+    // node t at depth d uses committed toks[0 .. p0) || [ts.tok[ts.anc[t][0]], ..., ts.tok[ts.anc[t][d]]].
+    const int* pen_rows_tree(int64_t p0, const TreeSpec& ts, maya::kernels::SamplerParams& sp, int& h) {
+        h = 0;
+        if (pen_n <= 0 || ts.T < 1 || ts.T > kWin) return nullptr;
+        Dev& d = devs[(size_t) head_dev];
+        if (d_pen == nullptr) {
+            std::string e;
+            if (!halloc(h_pen, (size_t) kWin * kPenCap, e) || !dalloc(d, d_pen, (size_t) kWin * kPenCap, e)) {
+                std::fprintf(stderr, "ds4: the penalty rows: %s - picks without the penalties\n", e.c_str());
+                pen_n = 0;
+                return nullptr;
+            }
+        }
+        cudaSetDevice(d.id);
+        h = std::min(pen_n, kPenCap);
+        const int64_t base_n = std::min<int64_t>(p0, (int64_t) toks.size());
+        for (int t = 0; t < ts.T; ++t) {
+            int32_t* row = h_pen + (size_t) t * (size_t) h;
+            const int anc_n = ts.depth[t] + 1;
+            const int take_anc = std::min(h, anc_n);
+            const int rem = h - take_anc;
+            const int take_base = (int) std::min<int64_t>(rem, std::max<int64_t>(0, base_n));
+            const int pad = h - take_anc - take_base;
+            std::fill(row, row + pad, -1);
+            if (take_base > 0) std::copy(toks.begin() + (base_n - take_base), toks.begin() + base_n, row + pad);
+            const int anc_start = anc_n - take_anc;
+            for (int j = 0; j < take_anc; ++j) row[pad + take_base + j] = ts.tok[(int) ts.anc[t][anc_start + j]];
+        }
+        cudaMemcpyAsync(d_pen, h_pen, (size_t) ts.T * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice, d.st);
+        sp.penalty_last_n = h;
+        sp.penalty_repeat = pen_repeat;
+        sp.penalty_freq = pen_freq;
+        sp.penalty_present = pen_present;
+        return d_pen;
+    }
+
     // the token sample_tokens left in d.tok; -1 on a CUDA error, printed here (the callers reject a -1)
     int tok_back(Dev& d) {
         int t = -1;
@@ -28092,12 +28320,18 @@ struct Model::Impl {
     // Clean-room 100%-lossless Adaptive Top-K Markov Tree commit (ring, compressor state, ckv/ik compaction, taps, history).
     bool commit_tree(int64_t p0, const TreePath& path, std::string& err) {
         const int keep = path.n;
+        dtree.valid = false;
         // 1. Commit winning ring rows bak[path.p[t]] -> ring[(p0 + t) % win]
         std::vector<RingBatch> rb(devs.size());
         for (int il = 0; il < g.nl; ++il)
             for (int m = 0; m < L[(size_t) il].nm; ++m) {
                 Layer& l = member(L[(size_t) il], m);
                 RingBatch& b = rb[(size_t) l.dev];
+                if (b.n == kMaxRingBatch) {
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    ring_commit_tree_batch(b, p0, g.win, path, g.hd, devs[(size_t) l.dev].st);
+                    b.n = 0;
+                }
                 b.ring[b.n] = l.win;
                 b.bak[b.n++] = l.ring_bak;
             }
@@ -28113,6 +28347,11 @@ struct Model::Impl {
                 Layer& l = member(L[(size_t) il], m);
                 if (l.c_snap == nullptr || away(l.il)) continue;
                 CompBatch& b = cb[(size_t) l.dev];
+                if (b.n == kMaxRingBatch) {
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    comp_commit_tree_batch(b, p0, path, g.hd, devs[(size_t) l.dev].st);
+                    b.n = 0;
+                }
                 b.kv_state[b.n] = l.c_kv;
                 b.score_state[b.n] = l.c_score;
                 b.kv[b.n] = l.c_rows;
@@ -28149,13 +28388,37 @@ struct Model::Impl {
                 if (sr.ik[di] != nullptr) compact_kv_rows(sr.ik[di], ik_rb(), g0, gmap, devs[di].st);
             }
         }
-        // 4. Compact host taps [path.p[0..keep-1]] -> [0..keep-1] and seed drafter
+        // 4. Compact taps [path.p[0..keep-1]] -> [0..keep-1] (device d_taps on 1-GPU or host h_taps on multi-GPU) and seed drafter
         if (g.n_mtp > 0) {
             const size_t row_floats = g.d_targets.size() * (size_t) g.dim;
-            for (int t = 0; t < keep; ++t) {
-                if (path.p[t] != t)
-                    std::memcpy(h_taps + (size_t) t * row_floats, h_taps + (size_t) path.p[t] * row_floats,
-                                row_floats * sizeof(float));
+            const bool dev_taps = taps_on_dev && devs.size() == 1 && !part_link() && dump_d == nullptr &&
+                                  devs[0].d_taps != nullptr;
+            if (dev_taps) {
+                Dev& d0 = devs[0];
+                cudaSetDevice(d0.id);
+                for (int t = 0; t < keep; ++t) {
+                    if (path.p[t] != t)
+                        CK(cudaMemcpyAsync(d0.d_taps + (size_t) t * row_floats,
+                                           d0.d_taps + (size_t) path.p[t] * row_floats, row_floats * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, d0.st));
+                }
+            } else {
+                std::vector<char> synced(devs.size(), 0);
+                synced[(size_t) head_dev] = 1;
+                for (int tl : g.d_targets) {
+                    if (tl < 0 || tl >= g.nl) continue;
+                    const int di = L[(size_t) tl].dev;
+                    if (di >= 0 && (size_t) di < devs.size() && !synced[(size_t) di]) {
+                        cudaSetDevice(devs[(size_t) di].id);
+                        CK(cudaStreamSynchronize(devs[(size_t) di].st));
+                        synced[(size_t) di] = 1;
+                    }
+                }
+                for (int t = 0; t < keep; ++t) {
+                    if (path.p[t] != t)
+                        std::memcpy(h_taps + (size_t) t * row_floats, h_taps + (size_t) path.p[t] * row_floats,
+                                    row_floats * sizeof(float));
+                }
             }
             if (!seed_drafter(p0, keep, 0, err)) return false;
         }
@@ -28168,6 +28431,12 @@ struct Model::Impl {
         pos = p0 + keep;
         st.tokens += keep;
         slot_held = false;
+        if (graphs_armed && graphs_on && !part_link()) {
+            for (size_t di = 0; di < devs.size(); ++di) {
+                CK(cudaSetDevice(devs[di].id));
+                CK(cudaStreamSynchronize(devs[di].st));
+            }
+        }
         return true;
     }
 
@@ -28184,14 +28453,31 @@ struct Model::Impl {
         lk_alt_match = 0;
         last_vt = n + 1;
         last_was_tree = false;
-        // Clean-room 100%-lossless EV-Optimal Compact Adaptive Markov Tree Speculative Verification (DS4_TREE_SPEC=1)
-        const bool can_tree = tree_spec_on() && accepted_out != nullptr && temperature <= 0.0f && dtree.valid &&
-                              dtree.p0 == p0 && dtree.y == y && n >= 1 && max_depth >= 1 && drafts[0] == dtree.d0 &&
-                              p0 >= 4 && p0 + kWin + 8 < o.max_context && !drafts_q && lp_k < 0 &&
-                              cur_bias == nullptr && pen_n <= 0 && fly_cfg().window <= 0 && !graphs_on &&
-                              head_nm() > 1 && hg_slots != nullptr;
+        // Clean-room 100%-lossless EV-Optimal Compact Adaptive Markov Tree Speculative Verification (DS4_TREE_SPEC=1):
+        // - T <= 0: exact greedy argmax tree (bit-identical to v1.2.40-kdesk.5)
+        // - T > 0 + DS4_DICE=1: strictly lossless Gumbel-max DICE tree coupling (Proposition 1 & Algorithm 1)
+        const int cur_seq = sqs.empty() ? 0 : sq_bound;
+        bool tree_ratios_ok = true;
+        for (const Src& sr : srcs)
+            if (sr.ratio > 2) tree_ratios_ok = false;
+        const bool can_tree_greedy =
+            tree_spec_on() && accepted_out != nullptr && temperature <= 0.0f && dtree.valid && !dtree.dice_mode &&
+            dtree.seq == cur_seq && dtree.p0 == p0 && dtree.y == y && n >= 1 && max_depth >= 1 &&
+            drafts[0] == dtree.d0 && p0 >= 4 && p0 + kWin + 8 < o.max_context && !drafts_q && lp_k < 0 &&
+            cur_bias == nullptr && pen_n <= 0 && fly_cfg().window <= 0 && !graphs_on &&
+            head_nm() > 1 && hg_slots != nullptr;
+        const bool can_tree_dice =
+            tree_spec_on() && accepted_out != nullptr && dice_cfg.enabled && temperature > 0.0f && dtree.valid &&
+            dtree.dice_mode && dtree.seq == cur_seq && dtree.p0 == p0 && dtree.y == y &&
+            dtree.seed == seed && dtree.counter == counter && n >= 1 && max_depth >= 1 &&
+            drafts[0] == dtree.d0 && p0 >= 4 && p0 + 2 * kWin + 8 < o.max_context && tree_ratios_ok &&
+            !drafts_q && lp_k < 0 && fly_cfg().window <= 0;
+        const bool can_tree = can_tree_greedy || can_tree_dice;
+        const bool use_dice_tree = can_tree_dice;
         if (can_tree) {
-            const int max_t = std::min(tree_max_t(), (int) std::min<int64_t>(kWin, o.max_context - p0 - 2));
+            const int max_t = use_dice_tree
+                                  ? std::min(tree_max_t(), (int) std::min<int64_t>(kWin, (o.max_context - p0 - 4) / 2))
+                                  : std::min(tree_max_t(), (int) std::min<int64_t>(kWin, o.max_context - p0 - 2));
             const float mthr = tree_margin();
             struct Cand {
                 int tok;
@@ -28201,7 +28487,7 @@ struct Model::Impl {
                 bool is_main;
                 int main_idx;
             };
-            Cand cands[32];
+            Cand cands[32] = {};
             int nc = 0;
             auto add_cand = [&](int tk_v, int par_c, float prob, bool is_main, int midx) -> int {
                 const int dep = par_c < 0 ? 0 : (cands[par_c].depth + 1);
@@ -28220,85 +28506,173 @@ struct Model::Impl {
             int main_prev = 0;
             float cum_p = 1.0f;
             float lin_e = 1.0f;
-            for (int i = 0; i < n; ++i) {
-                const float ci = (i < dtree.ntok && drafts[(size_t) i] == dtree.d[i])
-                                     ? std::min(0.99f, std::max(0.05f, dtree.conf[i]))
-                                     : 0.72f;
-                cum_p *= ci;
-                lin_e += cum_p;
-                main_p[i] = cum_p;
-                main_id[i] = add_cand(drafts[(size_t) i], main_prev, cum_p, true, i);
-                if (main_id[i] < 0) break;
-                main_prev = main_id[i];
-            }
-            // Also offer remaining DSpark main-chain nodes past n if any (e.g. if keep==1 was forced)
-            if (n < dtree.ntok && main_prev >= 0 && (n == 0 || drafts[(size_t) (n - 1)] == dtree.d[n - 1])) {
-                float cp2 = cum_p;
-                int mp2 = main_prev;
-                for (int i = n; i < dtree.ntok; ++i) {
-                    cp2 *= std::min(0.99f, std::max(0.05f, dtree.conf[i]));
-                    main_p[i] = cp2;
-                    main_id[i] = add_cand(dtree.d[i], mp2, cp2, false, -1);
+            if (use_dice_tree) {
+                // DICE Algorithm 1 cumulative path probabilities w_hat(x v) = w_hat(x) * r_hat_x(v).
+                auto clamp_r = [](float r) { return std::min(0.99f, std::max(0.0f, r)); };
+                for (int i = 0; i < n; ++i) {
+                    const float ci = (i < dtree.ntok && drafts[(size_t) i] == dtree.d[i])
+                                         ? clamp_r(dtree.r_main[i])
+                                         : 0.50f;
+                    cum_p *= ci;
+                    lin_e += cum_p;
+                    main_p[i] = cum_p;
+                    main_id[i] = add_cand(drafts[(size_t) i], main_prev, cum_p, true, i);
                     if (main_id[i] < 0) break;
-                    mp2 = main_id[i];
+                    main_prev = main_id[i];
                 }
-            }
-            // Root alt branches: a0->a1->a2->a3 and b0->b1
-            const float p_d0 = std::min(0.99f, std::max(0.05f, dtree.conf[0]));
-            if (dtree.m0_2 < mthr) {
-                const float pa0 = (1.0f - p_d0) * tree_alt_share(dtree.m0_2, dtree.m0_2, dtree.m0_3);
-                const int ia0 = add_cand(dtree.a0, 0, pa0, false, -1);
-                if (ia0 > 0) {
-                    const float pa1 = pa0 * tree_cont_p(dtree.ma1);
-                    const int ia1 = add_cand(dtree.a1, ia0, pa1, false, -1);
-                    if (ia1 > 0) {
-                        const float pa2 = pa1 * tree_cont_p(dtree.ma2);
-                        const int ia2 = add_cand(dtree.a2, ia1, pa2, false, -1);
-                        if (ia2 > 0 && dtree.a3 >= 0) {
-                            add_cand(dtree.a3, ia2, pa2 * tree_cont_p(dtree.ma3), false, -1);
-                        }
+                if (n < dtree.ntok && main_prev >= 0 && (n == 0 || drafts[(size_t) (n - 1)] == dtree.d[n - 1])) {
+                    float cp2 = cum_p;
+                    int mp2 = main_prev;
+                    for (int i = n; i < dtree.ntok; ++i) {
+                        cp2 *= clamp_r(dtree.r_main[i]);
+                        main_p[i] = cp2;
+                        main_id[i] = add_cand(dtree.d[i], mp2, cp2, false, -1);
+                        if (main_id[i] < 0) break;
+                        mp2 = main_id[i];
                     }
                 }
-                if (dtree.m0_3 < mthr) {
-                    const float pb0 = (1.0f - p_d0) * tree_alt_share(dtree.m0_3, dtree.m0_2, dtree.m0_3);
-                    const int ib0 = add_cand(dtree.b0, 0, pb0, false, -1);
-                    if (ib0 > 0) add_cand(dtree.b1, ib0, pb0 * tree_cont_p(dtree.mb1), false, -1);
+                // Root alt branches (up to 4 branches at depth 1): A (a0->a1(a1_alt)->a2->a3), B (b0->b1->b2), G (g0->g1)
+                const float pa0 = clamp_r(dtree.r_alt1[0]);
+                const int ia0 = add_cand(dtree.a0, 0, pa0, false, -1);
+                if (ia0 > 0) {
+                    const float pa1 = pa0 * clamp_r(dtree.ra1);
+                    const int ia1 = add_cand(dtree.a1, ia0, pa1, false, -1);
+                    if (ia1 > 0) {
+                        const float pa2 = pa1 * clamp_r(dtree.ra2);
+                        const int ia2 = add_cand(dtree.a2, ia1, pa2, false, -1);
+                        if (ia2 > 0 && dtree.a3 >= 0) {
+                            add_cand(dtree.a3, ia2, pa2 * clamp_r(dtree.ra3), false, -1);
+                        }
+                    }
+                    if (dtree.a1_alt >= 0) add_cand(dtree.a1_alt, ia0, pa0 * clamp_r(dtree.ra1_alt), false, -1);
                 }
-            }
-            // Step-1 alt branch: d0 -> c1 -> c2 -> c3
-            if (main_id[0] > 0 && dtree.ntok >= 2 && dtree.m1[1] < mthr) {
-                const float c1_base = main_p[0] * (1.0f - std::min(0.99f, std::max(0.05f, dtree.conf[1])));
-                const float pc1 = c1_base * tree_alt_share(dtree.m1[1], dtree.m1[1], dtree.m2[1]);
-                const int ic1 = add_cand(dtree.alt1[1], main_id[0], pc1, false, -1);
-                if (ic1 > 0) {
-                    const float pc2 = pc1 * tree_cont_p(dtree.mc2);
-                    const int ic2 = add_cand(dtree.c2, ic1, pc2, false, -1);
-                    if (ic2 > 0 && dtree.c3 >= 0) add_cand(dtree.c3, ic2, pc2 * tree_cont_p(dtree.mc3), false, -1);
+                const float pb0 = clamp_r(dtree.r_alt2[0]);
+                const int ib0 = add_cand(dtree.b0, 0, pb0, false, -1);
+                if (ib0 > 0) {
+                    const float pb1 = pb0 * clamp_r(dtree.rb1);
+                    const int ib1 = add_cand(dtree.b1, ib0, pb1, false, -1);
+                    if (ib1 > 0 && dtree.b2 >= 0) add_cand(dtree.b2, ib1, pb1 * clamp_r(dtree.rb2), false, -1);
                 }
-            }
-            // Step-2 alt branch: d1 -> e2 -> e3
-            if (main_id[1] > 0 && dtree.ntok >= 3 && dtree.m1[2] < mthr) {
-                const float e2_base = main_p[1] * (1.0f - std::min(0.99f, std::max(0.05f, dtree.conf[2])));
-                const float pe2 = e2_base * tree_alt_share(dtree.m1[2], dtree.m1[2], dtree.m2[2]);
-                const int ie2 = add_cand(dtree.alt1[2], main_id[1], pe2, false, -1);
-                if (ie2 > 0 && dtree.e3 >= 0) add_cand(dtree.e3, ie2, pe2 * tree_cont_p(dtree.me3), false, -1);
-            }
-            // Step-3 alt branch: d2 -> f3 -> f4
-            if (main_id[2] > 0 && dtree.ntok >= 4 && dtree.m1[3] < mthr) {
-                const float f3_base = main_p[2] * (1.0f - std::min(0.99f, std::max(0.05f, dtree.conf[3])));
-                const float pf3 = f3_base * tree_alt_share(dtree.m1[3], dtree.m1[3], dtree.m2[3]);
-                const int if3 = add_cand(dtree.alt1[3], main_id[2], pf3, false, -1);
-                if (if3 > 0 && dtree.f4 >= 0) add_cand(dtree.f4, if3, pf3 * tree_cont_p(dtree.mf4), false, -1);
-            }
-            // Optional suffix-lookup alternative branch under root when lookup disagrees with d0
-            if (lk_n_cur > 0 && lk_m_cur >= 4 && lk_alt[0] != dtree.d0) {
-                float plk = (1.0f - p_d0) * std::min(0.85f, 0.30f + 0.08f * (float) lk_m_cur);
-                int lpar = 0;
-                for (int i = 0; i < std::min(lk_n_cur, 4); ++i) {
-                    const int il = add_cand(lk_alt[i], lpar, plk, false, -1);
-                    if (il < 0) break;
-                    lpar = il;
-                    plk *= 0.85f;
+                const float pg0 = clamp_r(dtree.r_alt3[0]);
+                const int ig0 = add_cand(dtree.g0, 0, pg0, false, -1);
+                if (ig0 > 0 && dtree.g1 >= 0) add_cand(dtree.g1, ig0, pg0 * clamp_r(dtree.rg1), false, -1);
+                // Step-1 alt branches: d0 -> c1 -> c2 -> c3, plus d0 -> alt2[1]
+                if (main_id[0] > 0 && dtree.ntok >= 2) {
+                    const float pc1 = main_p[0] * clamp_r(dtree.r_alt1[1]);
+                    const int ic1 = add_cand(dtree.alt1[1], main_id[0], pc1, false, -1);
+                    if (ic1 > 0) {
+                        const float pc2 = pc1 * clamp_r(dtree.rc2);
+                        const int ic2 = add_cand(dtree.c2, ic1, pc2, false, -1);
+                        if (ic2 > 0 && dtree.c3 >= 0) add_cand(dtree.c3, ic2, pc2 * clamp_r(dtree.rc3), false, -1);
+                    }
+                    if (dtree.alt2[1] >= 0)
+                        add_cand(dtree.alt2[1], main_id[0], main_p[0] * clamp_r(dtree.r_alt2[1]), false, -1);
+                }
+                // Step-2 alt branch: d1 -> e2 -> e3
+                if (main_id[1] > 0 && dtree.ntok >= 3) {
+                    const float pe2 = main_p[1] * clamp_r(dtree.r_alt1[2]);
+                    const int ie2 = add_cand(dtree.alt1[2], main_id[1], pe2, false, -1);
+                    if (ie2 > 0 && dtree.e3 >= 0) add_cand(dtree.e3, ie2, pe2 * clamp_r(dtree.re3), false, -1);
+                }
+                // Step-3 alt branch: d2 -> f3 -> f4
+                if (main_id[2] > 0 && dtree.ntok >= 4) {
+                    const float pf3 = main_p[2] * clamp_r(dtree.r_alt1[3]);
+                    const int if3 = add_cand(dtree.alt1[3], main_id[2], pf3, false, -1);
+                    if (if3 > 0 && dtree.f4 >= 0) add_cand(dtree.f4, if3, pf3 * clamp_r(dtree.rf4), false, -1);
+                }
+                // Optional suffix-lookup alternative branch under root when lookup disagrees with d0
+                if (lk_n_cur > 0 && lk_m_cur >= 4 && lk_alt[0] != dtree.d0) {
+                    const float p_d0 = clamp_r(dtree.r_main[0]);
+                    float plk = (1.0f - p_d0) * std::min(0.65f, 0.25f + 0.06f * (float) lk_m_cur);
+                    int lpar = 0;
+                    for (int i = 0; i < std::min(lk_n_cur, 4); ++i) {
+                        const int il = add_cand(lk_alt[i], lpar, plk, false, -1);
+                        if (il < 0) break;
+                        lpar = il;
+                        plk *= 0.80f;
+                    }
+                }
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    const float ci = (i < dtree.ntok && drafts[(size_t) i] == dtree.d[i])
+                                         ? std::min(0.99f, std::max(0.05f, dtree.conf[i]))
+                                         : 0.72f;
+                    cum_p *= ci;
+                    lin_e += cum_p;
+                    main_p[i] = cum_p;
+                    main_id[i] = add_cand(drafts[(size_t) i], main_prev, cum_p, true, i);
+                    if (main_id[i] < 0) break;
+                    main_prev = main_id[i];
+                }
+                // Also offer remaining DSpark main-chain nodes past n if any (e.g. if keep==1 was forced)
+                if (n < dtree.ntok && main_prev >= 0 && (n == 0 || drafts[(size_t) (n - 1)] == dtree.d[n - 1])) {
+                    float cp2 = cum_p;
+                    int mp2 = main_prev;
+                    for (int i = n; i < dtree.ntok; ++i) {
+                        cp2 *= std::min(0.99f, std::max(0.05f, dtree.conf[i]));
+                        main_p[i] = cp2;
+                        main_id[i] = add_cand(dtree.d[i], mp2, cp2, false, -1);
+                        if (main_id[i] < 0) break;
+                        mp2 = main_id[i];
+                    }
+                }
+                // Root alt branches: a0->a1->a2->a3 and b0->b1
+                const float p_d0 = std::min(0.99f, std::max(0.05f, dtree.conf[0]));
+                if (dtree.m0_2 < mthr) {
+                    const float pa0 = (1.0f - p_d0) * tree_alt_share(dtree.m0_2, dtree.m0_2, dtree.m0_3);
+                    const int ia0 = add_cand(dtree.a0, 0, pa0, false, -1);
+                    if (ia0 > 0) {
+                        const float pa1 = pa0 * tree_cont_p(dtree.ma1);
+                        const int ia1 = add_cand(dtree.a1, ia0, pa1, false, -1);
+                        if (ia1 > 0) {
+                            const float pa2 = pa1 * tree_cont_p(dtree.ma2);
+                            const int ia2 = add_cand(dtree.a2, ia1, pa2, false, -1);
+                            if (ia2 > 0 && dtree.a3 >= 0) {
+                                add_cand(dtree.a3, ia2, pa2 * tree_cont_p(dtree.ma3), false, -1);
+                            }
+                        }
+                    }
+                    if (dtree.m0_3 < mthr) {
+                        const float pb0 = (1.0f - p_d0) * tree_alt_share(dtree.m0_3, dtree.m0_2, dtree.m0_3);
+                        const int ib0 = add_cand(dtree.b0, 0, pb0, false, -1);
+                        if (ib0 > 0) add_cand(dtree.b1, ib0, pb0 * tree_cont_p(dtree.mb1), false, -1);
+                    }
+                }
+                // Step-1 alt branch: d0 -> c1 -> c2 -> c3
+                if (main_id[0] > 0 && dtree.ntok >= 2 && dtree.m1[1] < mthr) {
+                    const float c1_base = main_p[0] * (1.0f - std::min(0.99f, std::max(0.05f, dtree.conf[1])));
+                    const float pc1 = c1_base * tree_alt_share(dtree.m1[1], dtree.m1[1], dtree.m2[1]);
+                    const int ic1 = add_cand(dtree.alt1[1], main_id[0], pc1, false, -1);
+                    if (ic1 > 0) {
+                        const float pc2 = pc1 * tree_cont_p(dtree.mc2);
+                        const int ic2 = add_cand(dtree.c2, ic1, pc2, false, -1);
+                        if (ic2 > 0 && dtree.c3 >= 0) add_cand(dtree.c3, ic2, pc2 * tree_cont_p(dtree.mc3), false, -1);
+                    }
+                }
+                // Step-2 alt branch: d1 -> e2 -> e3
+                if (main_id[1] > 0 && dtree.ntok >= 3 && dtree.m1[2] < mthr) {
+                    const float e2_base = main_p[1] * (1.0f - std::min(0.99f, std::max(0.05f, dtree.conf[2])));
+                    const float pe2 = e2_base * tree_alt_share(dtree.m1[2], dtree.m1[2], dtree.m2[2]);
+                    const int ie2 = add_cand(dtree.alt1[2], main_id[1], pe2, false, -1);
+                    if (ie2 > 0 && dtree.e3 >= 0) add_cand(dtree.e3, ie2, pe2 * tree_cont_p(dtree.me3), false, -1);
+                }
+                // Step-3 alt branch: d2 -> f3 -> f4
+                if (main_id[2] > 0 && dtree.ntok >= 4 && dtree.m1[3] < mthr) {
+                    const float f3_base = main_p[2] * (1.0f - std::min(0.99f, std::max(0.05f, dtree.conf[3])));
+                    const float pf3 = f3_base * tree_alt_share(dtree.m1[3], dtree.m1[3], dtree.m2[3]);
+                    const int if3 = add_cand(dtree.alt1[3], main_id[2], pf3, false, -1);
+                    if (if3 > 0 && dtree.f4 >= 0) add_cand(dtree.f4, if3, pf3 * tree_cont_p(dtree.mf4), false, -1);
+                }
+                // Optional suffix-lookup alternative branch under root when lookup disagrees with d0
+                if (lk_n_cur > 0 && lk_m_cur >= 4 && lk_alt[0] != dtree.d0) {
+                    float plk = (1.0f - p_d0) * std::min(0.85f, 0.30f + 0.08f * (float) lk_m_cur);
+                    int lpar = 0;
+                    for (int i = 0; i < std::min(lk_n_cur, 4); ++i) {
+                        const int il = add_cand(lk_alt[i], lpar, plk, false, -1);
+                        if (il < 0) break;
+                        lpar = il;
+                        plk *= 0.85f;
+                    }
                 }
             }
             // Best-first greedy selection by expected token probability vs measured wall ms/round
@@ -28359,8 +28733,10 @@ struct Model::Impl {
                 bool ok = false;
                 {
                     PriorScope ps(prior_now, route_prior);
-                    head_fast_greedy = true;
-                    head_greedy_seq = ++hg_seq;
+                    if (!use_dice_tree) {
+                        head_fast_greedy = true;
+                        head_greedy_seq = ++hg_seq;
+                    }
                     ok = forward(tspec.tok, tspec.T, tspec.T, err, 0);
                     head_fast_greedy = false;
                 }
@@ -28369,44 +28745,66 @@ struct Model::Impl {
                 spec_win = false;
                 if (!ok) {
                     tspec.active = false;
+                    dtree.valid = false;
                     return false;
                 }
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
                 if (any_window_peer() && !check_peer_ar(err, true)) {
                     tspec.active = false;
+                    dtree.valid = false;
                     return false;
                 }
 #endif
-                cudaSetDevice(devs[(size_t) head_dev].id);
-                if (!read_hg_argmax(tspec.T, h_idx, err)) {
-                    tspec.active = false;
-                    return false;
-                }
-                TreePath path{};
-                path.p[path.n++] = 0;
-                int cur = 0;
-                bool took_alt = false;
-                while (true) {
-                    const int tgt = h_idx[cur];
-                    if (path.n - 1 >= max_depth) {
-                        next = tgt;
-                        break;
-                    }
-                    int hit = -1;
-                    for (int ch = cur + 1; ch < tspec.T; ++ch) {
-                        if (tspec.parent[ch] == cur && tspec.tok[ch] == tgt) {
-                            hit = ch;
-                            break;
+                Dev& hd_t = devs[(size_t) head_dev];
+                cudaSetDevice(hd_t.id);
+                if (use_dice_tree) {
+                    // Lossless DICE Proposition 1 tree verification: node u at depth d uses Gumbel counter + d
+                    // and exact ancestor-path penalty history (zero cross-branch bias or leakage).
+                    maya::kernels::SamplerParams sp;
+                    sp.greedy = false;
+                    sp.temperature = temperature;
+                    sp.top_p = top_p;
+                    sp.top_k = top_k;
+                    sp.min_p = min_p;
+                    sp.seed = seed;
+                    sp.counter = counter;
+                    sp.logit_bias = cur_bias;
+                    DiceTreeDepths td{};
+                    for (int t = 0; t < tspec.T; ++t) td.depth[t] = tspec.depth[t];
+                    int h = 0;
+                    const int* hr = pen_rows_tree(p0, tspec, sp, h);
+                    dice_sample_verify_tree(hd_t.logits, tspec.T, g.vocab, hr, h, sp, td, d_ints + 2 * kWin, hd_t.st);
+                    if (spec_hmap) {
+                        if (cudaStreamSynchronize(hd_t.st) != cudaSuccess) {
+                            err = cudaGetErrorString(cudaGetLastError());
+                            tspec.active = false;
+                            dtree.valid = false;
+                            return false;
+                        }
+                        std::memcpy(h_idx, d_ints + 2 * kWin, (size_t) tspec.T * 4);
+                    } else {
+                        if (cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) tspec.T * 4, cudaMemcpyDeviceToHost,
+                                            hd_t.st) != cudaSuccess ||
+                            cudaStreamSynchronize(hd_t.st) != cudaSuccess) {
+                            err = cudaGetErrorString(cudaGetLastError());
+                            tspec.active = false;
+                            dtree.valid = false;
+                            return false;
                         }
                     }
-                    if (hit < 0) {
-                        next = tgt;
-                        break;
+                } else {
+                    if (!read_hg_argmax(tspec.T, h_idx, err)) {
+                        tspec.active = false;
+                        dtree.valid = false;
+                        return false;
                     }
-                    if (!cands[order[hit]].is_main) took_alt = true;
-                    path.p[path.n++] = hit;
-                    cur = hit;
                 }
+                TreePath path{};
+                path.n = maya::spec::dice_walk_tree_picks(tspec.parent, tspec.tok, tspec.T, h_idx, max_depth, path.p,
+                                                          next);
+                bool took_alt = false;
+                for (int i = 1; i < path.n; ++i)
+                    if (!cands[order[path.p[i]]].is_main) took_alt = true;
                 accepted_out->clear();
                 for (int i = 1; i < path.n; ++i) accepted_out->push_back(tspec.tok[path.p[i]]);
                 const bool cok = commit_tree(p0, path, err);
@@ -28434,6 +28832,7 @@ struct Model::Impl {
                 return true;
             }
         }
+        dtree.valid = false;
         const int T = n + 1, V = g.vocab;
         int tk[kWin];
         tk[0] = y;
@@ -28501,26 +28900,6 @@ struct Model::Impl {
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd);
                 next = h_idx[m];
             }
-        } else if (dice_cfg.enabled) {
-            // DS4_DICE=1 (Proposition 1): exact Gumbel-max target picks y*_0..y*_n in one launch; accept iff draft == y*.
-            maya::kernels::SamplerParams sp;
-            sp.greedy = false;
-            sp.temperature = temperature;
-            sp.top_p = top_p;
-            sp.top_k = top_k;
-            sp.min_p = min_p;
-            sp.seed = seed;
-            sp.counter = counter;
-            sp.logit_bias = cur_bias;
-            int h = 0;
-            const int* hr = pen_rows(p0 + 1, T, sp, h);
-            dice_sample_verify(hd.logits, T, V, hr, h, sp, d_ints + 2 * kWin, hd.st);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) T * 4, cudaMemcpyDefault, hd.st));
-            if (!peer_ok()) return false;
-            CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
-            next = h_idx[m];
         } else if (dice_cfg.enabled) {
             // DS4_DICE=1 (Proposition 1): exact Gumbel-max target picks y*_0..y*_n in one launch; accept iff draft == y*.
             maya::kernels::SamplerParams sp;
@@ -36047,7 +36426,8 @@ struct Model::Impl {
             err = "the context is full";
             return false;
         }
-        if (kv_elastic && !ensure_kv_mapped(sqs.empty() ? 0 : sq_bound, pos + T + 16, err)) return false;
+        if (kv_elastic && !ensure_kv_mapped(sqs.empty() ? 0 : sq_bound, pos + (tspec.active ? 2 * T : T) + 16, err))
+            return false;
         for (int t = 0; t < T; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";

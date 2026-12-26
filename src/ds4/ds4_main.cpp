@@ -558,7 +558,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             }
         }
         // When DS4_TREE_SPEC is active and DraftCost cut keep==0, verify the tree only if room allows a branch.
-        if (keep == 0 && room > 1 && !from_lk && !drafts.empty() && temperature <= 0.0f && m.has_tree_draft()) keep = 1;
+        if (keep == 0 && room > 1 && !from_lk && !drafts.empty() && (temperature <= 0.0f || m.dice_enabled()) &&
+            m.has_tree_draft())
+            keep = 1;
         if (keep > 0) {
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
@@ -3959,11 +3961,12 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
                 continue;
             }
             if ((int) drafts.size() > m.verify_max() - 1) drafts.resize((size_t) (m.verify_max() - 1));
-            if (!m.verify(y, drafts, c.t, c.top_p, c.top_k, c.min_p, seed, ctr, acc, next, err)) {
+            std::vector<int> acc_toks;
+            if (!m.verify(y, drafts, c.t, c.top_p, c.top_k, c.min_p, seed, ctr, acc, next, err, &acc_toks)) {
                 std::fprintf(stderr, "maya-ds4: --sampler-test: %s\n", err.c_str());
                 return 1;
             }
-            spec.push_back(acc > 0 ? drafts[0] : next);
+            spec.push_back(acc > 0 ? (!acc_toks.empty() ? acc_toks[0] : drafts[0]) : next);
             first_kept += acc > 0;
         }
         const Chi x = two_sample(plain, spec);
