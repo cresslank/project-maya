@@ -48,14 +48,23 @@ struct PartSrc {
     int sidx = -1;
 };
 std::vector<PartSrc> part_srcs;   // the KV sources before K that layers from K on read
+std::vector<int> part_front_taps;   // d_targets indices whose layer < K (DSpine2-b8 layer 21)
 // a front's run of chunks: two pinned slots, a sender thread
+struct PartTxJob {
+    int64_t k = 0;
+    int slot = 0;
+    size_t hdr_idx = 0;
+    size_t raw_bytes = 0;
+    size_t tap_off = 0;
+    int tap_nr = 0;
+};
 struct PartTx {
     uint8_t* slot[2] = {nullptr, nullptr};
     size_t cap = 0;
     cudaEvent_t ev[2] = {nullptr, nullptr};
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::array<int64_t, 4>> q;   // k, slot, hdr index, raw bytes
+    std::deque<PartTxJob> q;
     std::vector<std::vector<uint8_t>> hdr;  // a header a chunk
     std::atomic<int> busy[2];
     std::atomic<bool> bad{false};
@@ -66,6 +75,10 @@ struct PartTx {
     double send_ms = 0;
     bool shm = false;   // the slots are the shared block's (pshm): the part copies the rows out of them itself
 } ptx;
+// a part server's fixed pinned staging buffer for decode windows (CUDA-graph-safe H2D before graphs_run)
+uint8_t* part_in_pin = nullptr;
+size_t part_in_pin_cap = 0;
+bool part_cur_preloaded = false;
 // a front and its part on one PC: the block of host memory both map (the front: created and pinned; the part: opened)
 part::Shm pshm;
 static bool part_trace() {   // MAYA_MIXED_TRACE=1: a line a prompt run on each side (where its time went)
@@ -81,7 +94,13 @@ struct PartRows {
         int ng;
         const uint8_t *ckv, *ik;
     };
+    struct Tap {
+        int j = 0;
+        const float* data = nullptr;
+    };
     std::vector<S> src;
+    std::vector<Tap> taps;
+    int tap_nr = 0;
     const uint8_t* hand = nullptr;
     int T = 0, r0 = 0;   // the hand-off's rows: [r0, T) of the window / chunk
     int k = -1;
@@ -115,8 +134,9 @@ struct DraftArgs {
 };
 DraftArgs part_dargs;   // the part: the last draft()'s; the front: the args its pre-draft was made with
 struct PreDraft {
-    bool have = false, q = false;
+    bool have = false, q = false, dice = false;
     int y = -1;
+    uint64_t counter = 0;
     std::vector<int> d;
     std::vector<float> c;
 } part_pre;
@@ -136,12 +156,15 @@ bool part_link() const { return pc != nullptr && pc->ok() && part_hi < g.nl; }
 size_t part_hand_row() const { return (size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
 void part_src_list(int K) {
     part_srcs.clear();
+    part_front_taps.clear();
     for (size_t s = 0; s < srcs.size(); ++s) {
         if (srcs[s].layer >= K) continue;
         bool used = false;
         for (int il = K; il < g.nl; ++il) used = used || L[(size_t) il].src == (int) s || L[(size_t) il].ik_src == (int) s;
         if (used) part_srcs.push_back({(int) s});
     }
+    for (int j = 0; j < (int) g.d_targets.size(); ++j)
+        if (g.d_targets[(size_t) j] < K) part_front_taps.push_back(j);
 }
 // a run's / window's rows of the sources: g_first, ng of source s for positions [p0, p0 + T)
 void part_src_rows(int s, int64_t p0, int T, int64_t& g_first, int& ng) const {
@@ -149,8 +172,8 @@ void part_src_rows(int s, int64_t p0, int T, int64_t& g_first, int& ng) const {
     g_first = p0 / sr.ratio;
     ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
 }
-// the header of a rows block (sources, then the hand-off of T rows or none) and its raw bytes
-size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0) const {
+// the header of a rows block (sources, then the hand-off of T rows or none, then front taps) and its raw bytes
+size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0, int tap_nr = 0) const {
     size_t raw = 0;
     w.put<uint32_t>((uint32_t) part_srcs.size());
     for (const PartSrc& ps : part_srcs) {
@@ -169,7 +192,23 @@ size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int
     w.put<int32_t>(hand ? T : 0);
     w.put<int32_t>(hand ? r0 : 0);
     if (hand) raw += (size_t) (T - r0) * part_hand_row();
+    const uint32_t nt_send = tap_nr > 0 ? (uint32_t) part_front_taps.size() : 0u;
+    w.put<uint32_t>(nt_send);
+    w.put<int32_t>(nt_send > 0 ? tap_nr : 0);
+    for (uint32_t i = 0; i < nt_send; ++i) w.put<int32_t>(part_front_taps[i]);
+    if (nt_send > 0) raw += (size_t) nt_send * (size_t) tap_nr * (size_t) g.dim * sizeof(float);
     return raw;
+}
+void part_taps_pack(uint8_t* dst, int tap_nr) const {
+    if (tap_nr <= 0 || part_front_taps.empty() || h_taps == nullptr) return;
+    const size_t nt = g.d_targets.size(), D = (size_t) g.dim, row_b = D * sizeof(float);
+    float* out = reinterpret_cast<float*>(dst);
+    for (int j : part_front_taps) {
+        for (int r = 0; r < tap_nr; ++r) {
+            std::memcpy(out + (size_t) r * D, h_taps + ((size_t) r * nt + (size_t) j) * D, row_b);
+        }
+        out += (size_t) tap_nr * D;
+    }
 }
 // the raw bytes after it, from device dev into dst on stream s: each source's KV rows, its index keys, then the four
 // parts of the hand-off (x: the window's or the chunk's buffers)
@@ -221,7 +260,14 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     }
     pr.T = r.get<int32_t>();
     pr.r0 = r.get<int32_t>();
-    if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T)) return false;
+    const uint32_t nt_send = r.get<uint32_t>();
+    pr.tap_nr = r.get<int32_t>();
+    std::vector<int> tap_js;
+    tap_js.reserve(nt_send);
+    for (uint32_t i = 0; i < nt_send && !r.bad; ++i) tap_js.push_back(r.get<int32_t>());
+    if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T) || pr.tap_nr < 0 ||
+        (nt_send > 0 && (pr.tap_nr <= 0 || pr.tap_nr > tap_cap)))
+        return false;
     pr.src.clear();
     for (const M& m : ms) {
         if (m.sidx < 0 || m.sidx >= (int) srcs.size()) return false;
@@ -231,6 +277,14 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
         pr.src.push_back(s);
     }
     pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row()) : nullptr;
+    pr.taps.clear();
+    for (uint32_t i = 0; i < nt_send; ++i) {
+        const int j = tap_js[i];
+        if (j < 0 || j >= (int) g.d_targets.size()) return false;
+        const uint8_t* ptr = r.bytes((size_t) pr.tap_nr * (size_t) g.dim * sizeof(float));
+        if (ptr == nullptr) return false;
+        pr.taps.push_back({j, reinterpret_cast<const float*>(ptr)});
+    }
     return !r.bad;
 }
 // a part server: the sources' rows of pr into this device's copies (before the first layer reads them)
@@ -258,6 +312,97 @@ bool part_hand_h2d(const PartRows& pr, const Xfer& x, int T, cudaStream_t s, std
         CK(cudaMemcpyAsync((uint8_t*) x.dst[i] + (size_t) pr.r0 * row, q, n, cudaMemcpyHostToDevice, s));
         q += n;
     }
+    return true;
+}
+bool part_taps_apply(const PartRows& pr, int di, cudaStream_t s, bool from_chunk, std::string& err) {
+    if (pr.taps.empty() || pr.tap_nr <= 0 || g.n_mtp == 0) return true;
+    const size_t nt = g.d_targets.size(), D = (size_t) g.dim, row_b = D * sizeof(float);
+    Dev& d = devs[(size_t) di];
+    const bool to_dev = !from_chunk && devs.size() == 1 && !part_link() && dump_d == nullptr &&
+                        d.d_taps != nullptr && pr.tap_nr <= kWin;
+    if (!from_chunk && h_taps != nullptr) {
+        if (!wait_seed(s, err)) return false;
+    }
+    for (const PartRows::Tap& tp : pr.taps) {
+        if (to_dev) {
+            CK(cudaMemcpy2DAsync(d.d_taps + (size_t) tp.j * D, nt * row_b, tp.data, row_b, row_b, (size_t) pr.tap_nr,
+                                 cudaMemcpyHostToDevice, s));
+        } else if (h_taps != nullptr) {
+            for (int row = 0; row < pr.tap_nr; ++row)
+                std::memcpy(h_taps + ((size_t) row * nt + (size_t) tp.j) * D, tp.data + (size_t) row * D, row_b);
+        }
+    }
+    return true;
+}
+// a part server: copy decode-window inputs into a fixed pinned buffer and issue H2D BEFORE CUDA graph capture/replay
+bool part_preload_window(int T, std::string& err) {
+    if (!part_srv || part_cur == nullptr || part_lo >= g.nl) return true;
+    const PartRows& pr = *part_cur;
+    const int di = L[(size_t) part_lo].dev;
+    Dev& d = devs[(size_t) di];
+    CK(cudaSetDevice(d.id));
+    size_t need = 0;
+    for (const PartRows::S& x : pr.src) {
+        if (x.ng <= 0) continue;
+        if (x.ckv != nullptr) need += (size_t) x.ng * ckv_rb();
+        if (x.ik != nullptr) need += (size_t) x.ng * ik_rb();
+    }
+    const Xfer hx = hand_xfer(nullptr, d, T, false);
+    if (pr.hand == nullptr || pr.T != T) {
+        err = "pool: a hand-off of " + std::to_string(pr.T) + " rows for a window of " + std::to_string(T);
+        return false;
+    }
+    for (int i = 0; i < hx.n; ++i) {
+        const size_t row = hx.bytes[i] / (size_t) T;
+        need += (size_t) (T - pr.r0) * row;
+    }
+    const size_t tap_bytes = (size_t) pr.tap_nr * (size_t) g.dim * sizeof(float);
+    need += pr.taps.size() * tap_bytes;
+    if (need > part_in_pin_cap) {
+        const size_t alloc = std::max(need, (size_t) 8u << 20);
+        if (part_in_pin != nullptr) {
+            (void) cudaStreamSynchronize(d.st);
+            part_in_pin = nullptr;
+            part_in_pin_cap = 0;
+        }
+        if (!halloc(part_in_pin, alloc, err)) return false;
+        part_in_pin_cap = alloc;
+    }
+    PartRows staged;
+    staged.T = pr.T;
+    staged.r0 = pr.r0;
+    staged.tap_nr = pr.tap_nr;
+    uint8_t* p = part_in_pin;
+    for (const PartRows::S& x : pr.src) {
+        PartRows::S sx{x.sidx, x.g_first, x.ng, nullptr, nullptr};
+        if (x.ng > 0 && x.ckv != nullptr) {
+            const size_t nb = (size_t) x.ng * ckv_rb();
+            std::memcpy(p, x.ckv, nb);
+            sx.ckv = p;
+            p += nb;
+        }
+        if (x.ng > 0 && x.ik != nullptr) {
+            const size_t nb = (size_t) x.ng * ik_rb();
+            std::memcpy(p, x.ik, nb);
+            sx.ik = p;
+            p += nb;
+        }
+        staged.src.push_back(sx);
+    }
+    size_t hand_total = 0;
+    for (int i = 0; i < hx.n; ++i) hand_total += (size_t) (T - pr.r0) * (hx.bytes[i] / (size_t) T);
+    std::memcpy(p, pr.hand, hand_total);
+    staged.hand = p;
+    p += hand_total;
+    for (const PartRows::Tap& tp : pr.taps) {
+        std::memcpy(p, tp.data, tap_bytes);
+        staged.taps.push_back({tp.j, reinterpret_cast<const float*>(p)});
+        p += tap_bytes;
+    }
+    if (!part_src_h2d(staged, di, d.st, err) || !part_hand_h2d(staged, hx, T, d.st, err) ||
+        !part_taps_apply(staged, di, d.st, false, err))
+        return false;
+    part_cur_preloaded = true;
     return true;
 }
 
@@ -318,7 +463,7 @@ bool part_connect(std::string& err) {
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
     part::Writer w;
-    w.put<uint32_t>(1);
+    w.put<uint32_t>(2);
     w.put<int32_t>(g.nl);
     w.put<int32_t>(g.dim);
     w.put<int32_t>(g.vocab);
@@ -372,13 +517,26 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
     w.put<int32_t>(logits_rows);
     w.put<int32_t>(seed_rows);
     w.put_bytes(tk, (size_t) T * 4);
-    const size_t raw = part_rows_hdr(w, p0, T, true, dl);
+    const size_t tap_nr = part_front_taps.empty() ? 0u : (size_t) T;
+    const size_t tap_bytes = tap_nr * part_front_taps.size() * (size_t) g.dim * sizeof(float);
+    const size_t raw = part_rows_hdr(w, p0, T, true, dl, 0, (int) tap_nr);
     const size_t at = w.b.size();
     w.b.resize(at + raw);
     const Xfer x = hand_xfer(nullptr, d, T, true);
     Xfer hx = x;   // (the device side of the hand-off: x.src)
     if (!part_rows_d2h(w.b.data() + at, p0, T, &hx, dl, d.st, err)) return false;
     CK(cudaStreamSynchronize(d.st));
+    if (tap_bytes > 0) {
+        for (int j : part_front_taps) {
+            const int td = L[(size_t) g.d_targets[(size_t) j]].dev;
+            if (td != dl) {
+                CK(cudaSetDevice(devs[(size_t) td].id));
+                CK(cudaStreamSynchronize(devs[(size_t) td].st));
+            }
+        }
+        CK(cudaSetDevice(d.id));
+        part_taps_pack(w.b.data() + at + (raw - tap_bytes), (int) tap_nr);
+    }
     part_local_ms += 0;
     if (part_defer) {
         part_w = std::move(w);
@@ -400,8 +558,10 @@ bool part_verify(int y, const std::vector<int>& drafts, float temperature, float
     for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
     part_defer = true;
     spec_win = true;
+    graphs_step = true;
     const double tv = now_ms();
     const bool ok = forward(tk, T, T, err, 0);
+    graphs_step = false;
     spec_win = false;
     part_defer = false;
     if (!ok) return false;
@@ -465,8 +625,11 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
     a_cut.conf_min = part_dargs.conf_min;
     a_cut.cum_min = part_dargs.cum_min;
     a_cut.min_n = part_dargs.min_n;
+    const bool need_counter = part_pre.q || part_pre.dice || dice_cfg.enabled;
+    const bool min_n_ok = !(min_n > 0 && part_pre.d.empty());
     bool pre_hit = false;
-    if (part_pre.have && part_pre.y == y && a_cut.same(part_dargs, part_pre.q)) {   // (drafted with the last answer)
+    if (part_pre.have && part_pre.y == y && a_cut.same(part_dargs, /*counter_too=*/false) &&
+        (!need_counter || part_pre.counter == a.counter) && min_n_ok) {   // (drafted with the last answer)
         pre_hit = true;
         out.clear();
         conf.clear();
@@ -670,6 +833,8 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
         (void) ps;
         need += (size_t) (rows + 2) * (ckv_rb() + ik_rb());
     }
+    if (!part_front_taps.empty())
+        need += part_front_taps.size() * (size_t) tap_cap * (size_t) g.dim * sizeof(float);
     const int dl = L[(size_t) part_hi - 1].dev;
     cudaSetDevice(devs[(size_t) dl].id);
     if (ptx.cap < need) {
@@ -721,7 +886,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
 void part_tx_loop() {
     cudaSetDevice(ptx.dev_id);
     for (;;) {
-        std::array<int64_t, 4> j;
+        PartTxJob j;
         {
             std::unique_lock<std::mutex> lk(ptx.mu);
             ptx.cv.wait(lk, [this] { return !ptx.q.empty() || ptx.done; });
@@ -729,7 +894,7 @@ void part_tx_loop() {
             j = ptx.q.front();
             ptx.q.pop_front();
         }
-        const int sl = (int) j[1];
+        const int sl = j.slot;
         if (!ptx.bad.load()) {
             const auto ev_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(part_timeout_ms * 6);
             cudaError_t ev_err = cudaErrorNotReady;
@@ -744,17 +909,28 @@ void part_tx_loop() {
                 ptx.err = "pool: a chunk's rows could not be read back";
                 ptx.bad.store(true);
             } else {
+                if (j.tap_nr > 0 && !part_front_taps.empty()) {
+                    for (int tj : part_front_taps) {
+                        const int td = L[(size_t) g.d_targets[(size_t) tj]].dev;
+                        if (devs[(size_t) td].id != ptx.dev_id) {
+                            (void) cudaSetDevice(devs[(size_t) td].id);
+                            (void) cudaStreamSynchronize(devs[(size_t) td].st);
+                        }
+                    }
+                    (void) cudaSetDevice(ptx.dev_id);
+                    part_taps_pack(ptx.slot[sl] + j.tap_off, j.tap_nr);
+                }
                 std::vector<uint8_t> h;
                 {   // (the sender's own copy: the devices' thread adds headers meanwhile)
                     std::lock_guard<std::mutex> lk(ptx.mu);
-                    h = ptx.hdr[(size_t) j[2]];
+                    h = ptx.hdr[j.hdr_idx];
                 }
                 const double t0 = now_ms();
                 if (ptx.shm) {   // (the rows wait in the block: the part copies them out and frees the slot)
                     pshm.set_full(sl, true);
                     part::Writer w;
                     w.put<int32_t>(sl);
-                    w.put<uint64_t>((uint64_t) j[3]);
+                    w.put<uint64_t>((uint64_t) j.raw_bytes);
                     if (!pc->send_frame(part::kChunkShm, w.b.data(), w.b.size(), h.data(), h.size())) {
                         ptx.err = "pool: sending a chunk: " + pc->last_error();
                         ptx.bad.store(true);
@@ -767,19 +943,19 @@ void part_tx_loop() {
                         }
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
                     }
-                } else if (!pc->send_frame(part::kChunk, h.data(), h.size(), ptx.slot[sl], (size_t) j[3])) {
+                } else if (!pc->send_frame(part::kChunk, h.data(), h.size(), ptx.slot[sl], j.raw_bytes)) {
                     ptx.err = "pool: sending a chunk: " + pc->last_error();
                     ptx.bad.store(true);
                 }
                 ptx.send_ms += now_ms() - t0;
-                part_tx_bytes += (int64_t) (h.size() + (ptx.shm ? 0 : (size_t) j[3]));
+                part_tx_bytes += (int64_t) (h.size() + (ptx.shm ? 0 : j.raw_bytes));
             }
         }
         ptx.busy[sl].store(0, std::memory_order_release);
     }
 }
 // run_dev_chunks on a front, after chunk k's layers here: its rows into slot k % 2 and on to the sender
-bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_t s, std::string& err) {
+bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k, cudaStream_t s, std::string& err) {
     const int sl = k % 2;
     while (ptx.busy[sl].load(std::memory_order_acquire) != 0) {
         if (ptx.bad.load()) break;
@@ -793,12 +969,14 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     const int T = run.T[(size_t) k];
     const bool hand = run.runs(k, part_hi);
     const int r0 = hand ? std::max(0, std::min(run.r0(k, part_hi), T - 1)) : 0;
+    const int tap_nr = (last_k && !part_front_taps.empty()) ? std::min(T, tap_cap) : 0;
+    const size_t tap_bytes = (size_t) tap_nr * part_front_taps.size() * (size_t) g.dim * sizeof(float);
     std::vector<uint8_t> h;
     size_t raw = 0;
     {
         part::Writer w;
         w.put<int32_t>(k);
-        raw = part_rows_hdr(w, p0, T, hand, di, r0);
+        raw = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr);
         if (raw > ptx.cap) {
             err = "pool: a chunk larger than its slot";
             return false;
@@ -812,7 +990,7 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     {
         std::lock_guard<std::mutex> lk(ptx.mu);
         ptx.hdr.push_back(std::move(h));
-        ptx.q.push_back({k, sl, (int64_t) ptx.hdr.size() - 1, (int64_t) raw});
+        ptx.q.push_back({k, sl, ptx.hdr.size() - 1, raw, raw - tap_bytes, tap_nr});
     }
     ptx.cv.notify_one();
     (void) d;
@@ -1060,17 +1238,19 @@ std::string part_session() {
         switch (op) {
         case part::kHello: {
             reply = true;
-            (void) r.get<uint32_t>();
+            const uint32_t ver = r.get<uint32_t>();
             const int nl = r.get<int32_t>(), dim = r.get<int32_t>(), vocab = r.get<int32_t>();
             const int64_t ctx = r.get<int64_t>();
             const int ch = r.get<int32_t>();
             (void) r.get<int32_t>();
-            if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
+            if (ver != 2) ok = false, err = "pool protocol version mismatch (got " + std::to_string(ver) + ", need 2)";
+            else if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
             else if (ctx > o.max_context) ok = false, err = "the front's context " + std::to_string(ctx) + " > " +
                                                          std::to_string(o.max_context);
             else if (ch > chunk) ok = false, err = "the front's prompt chunk " + std::to_string(ch) + " > " +
                                                       std::to_string(chunk);
             if (ok) {
+                part_src_list(part_lo);
                 char b[128];
                 std::snprintf(b, sizeof b, "layers %d-%d, chunk %d", part_lo, g.nl - 1, chunk);
                 part::Writer h;
@@ -1093,7 +1273,9 @@ std::string part_session() {
                 std::vector<int> t((size_t) T);
                 std::memcpy(t.data(), tk, (size_t) T * 4);
                 part_cur = &pr;
+                graphs_step = (lr > 0 && T <= kWin);
                 ok = forward(t.data(), T, lr, err, sr);
+                graphs_step = false;
                 part_cur = nullptr;
                 pp_mark(1);
             }
@@ -1124,7 +1306,7 @@ std::string part_session() {
                 if (ok) {
                     w.put<int32_t>(acc);
                     w.put<int32_t>(next);
-                    part_predraft(next, w, err);
+                    part_predraft(next, counter + (uint64_t) acc + 1, w, err);
                 }
             }
             break;
@@ -1140,7 +1322,7 @@ std::string part_session() {
                 pp_mark(10);
                 if (x < 0) ok = false, err = "the sample failed";
                 w.put<int32_t>(x);
-                part_predraft(x, w, err);
+                part_predraft(x, counter + 1, w, err);
             }
             break;
         }
@@ -1359,33 +1541,43 @@ std::string part_session() {
 }
 // the part: the next round's drafts after token y, with the last draft call's arguments, into an answer (n -1: none) -
 // the front takes them when its draft() asks the same, a round trip fewer a round
-void part_predraft(int y, part::Writer& w, std::string& err) {
+void part_predraft(int y, uint64_t next_counter, part::Writer& w, std::string& err) {
     std::vector<int> nd;
     std::vector<float> nc;
-    const DraftArgs& a = part_dargs;
+    DraftArgs a = part_dargs;
+    if (a.set) {
+        a.counter = next_counter;
+        part_dargs.counter = next_counter;
+    }
     // (with the last call's cut: the lazy head makes only the rows that cut can keep - none at a cut first draft, the
     //  head's 5 rows a third of a round; MAYA_POOL_FULL_DRAFT=1: the whole block, cut by the front alone)
     static const bool full = std::getenv("MAYA_POOL_FULL_DRAFT") != nullptr;
     if (a.set && g.n_mtp > 0 && y >= 0 &&
-        (full ? draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, a.counter, 0, 0.0f, 0.0f, 0)
-              : draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, a.counter, a.max_n, a.conf_min, a.cum_min,
+        (full ? draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, next_counter, 0, 0.0f, 0.0f, 0)
+              : draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, next_counter, a.max_n, a.conf_min, a.cum_min,
                       a.min_n))) {
+        const uint8_t flags = (uint8_t) ((drafts_q ? 1 : 0) | ((dice_cfg.enabled && a.t > 0.0f) ? 2 : 0));
         w.put<int32_t>((int32_t) nd.size());
-        w.put<uint8_t>(drafts_q ? 1 : 0);
+        w.put<uint8_t>(flags);
+        w.put<uint64_t>(next_counter);
         for (int x : nd) w.put<int32_t>(x);
         for (float x : nc) w.put<float>(x);
     } else {
         err.clear();
         w.put<int32_t>(-1);
         w.put<uint8_t>(0);
+        w.put<uint64_t>(next_counter);
     }
 }
 // the front: an answer's drafts for the round after token y
 void part_take_pre(part::Reader& r, int y) {
     const int nd = r.get<int32_t>();
+    const uint8_t flags = r.get<uint8_t>();
     part_pre.have = nd >= 0;
     part_pre.y = y;
-    part_pre.q = r.get<uint8_t>() != 0;
+    part_pre.q = (flags & 1) != 0;
+    part_pre.dice = (flags & 2) != 0;
+    part_pre.counter = r.get<uint64_t>();
     part_pre.d.assign((size_t) std::max(0, nd), 0);
     part_pre.c.assign((size_t) std::max(0, nd), 0.0f);
     for (int i = 0; i < nd; ++i) part_pre.d[(size_t) i] = r.get<int32_t>();

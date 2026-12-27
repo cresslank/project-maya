@@ -73,6 +73,11 @@ void test_gate_eligibility() {
     {
         auto g = serial2;
         g.part_link = true;
+        CHECK(graph_gate_reject_reason(g) == nullptr);
+    }
+    {
+        auto g = serial2;
+        g.pool_prof = true;
         CHECK(graph_gate_reject_reason(g) != nullptr);
     }
     {

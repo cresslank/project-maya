@@ -36,7 +36,8 @@ inline YocoSrcPutRange yoco_src_put_range(int64_t p0, int T, int ratio, bool src
 // single-GPU and multi-GPU layouts (#2212).
 inline bool yoco_multi_cone_enabled(int cone_env, bool yoco_mcut, bool any_flow, bool part_srv, bool part_link,
                                     size_t n_groups, int skip, int k_yoco_min, int keep, int chunk) {
-    return (cone_env == 1) && yoco_mcut && !any_flow && !part_srv && !part_link &&
+    (void) part_link;
+    return (cone_env == 1) && yoco_mcut && !any_flow && !part_srv &&
            n_groups >= 2 && skip >= k_yoco_min && keep <= chunk;
 }
 

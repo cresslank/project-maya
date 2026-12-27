@@ -7048,7 +7048,11 @@ struct Model::Impl {
                                                  ? (size_t) g.vocab * (size_t) (g.d_rank / 32) * gg::kQ8Bytes
                                                  : (size_t) th->bytes;
         }
-        const size_t head_b = mat_bytes("head") + (size_t) g.vocab * 4 + (16u << 20) + mtp_preload_head_bytes(head_vram_in);
+        const bool front_skip_tail = front_only && part_hi > 0 && part_hi < g.nl && part_skip_dense();
+        const size_t head_b = front_skip_tail
+                                  ? 0u
+                                  : (mat_bytes("head") + (size_t) g.vocab * 4 + (16u << 20) +
+                                     mtp_preload_head_bytes(head_vram_in));
         // (each device's reserve: keep_b - the asked one plus what this PC's start measured it takes after the plan)
         const size_t kv_per_src_dev = 0;   // counted after the split
         (void) kv_per_src_dev;
@@ -7061,17 +7065,31 @@ struct Model::Impl {
         }
         if (!draft_caps(err)) return false;   // (DS4_DRAFT_VRAM: parse caps before split budgeting and placement)
         double need_sum = (double) head_b;
-        for (const Layer& l : L)
+        for (const Layer& l : L) {
+            if (front_skip_tail && (l.mtp || l.il >= part_hi)) continue;
             need_sum += (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
+        }
         {
             // contiguous layer ranges, each group's share of the total by its free memory
             size_t d = 0;
             double cum = 0, target = avail[0] / avail_sum * need_sum;
             std::vector<Layer*> order;   // the drafter's blocks first (the first GPU), then the trunk's layers
-            for (Layer& l : L)
-                if (l.mtp) order.push_back(&l);
-            for (Layer& l : L)
-                if (!l.mtp) order.push_back(&l);
+            for (Layer& l : L) {
+                if (!l.mtp) continue;
+                if (front_skip_tail) {
+                    l.grp = (int) groups.size() - 1;
+                    continue;
+                }
+                order.push_back(&l);
+            }
+            for (Layer& l : L) {
+                if (l.mtp) continue;
+                if (front_skip_tail && l.il >= part_hi) {
+                    l.grp = (int) groups.size() - 1;
+                    continue;
+                }
+                order.push_back(&l);
+            }
             for (Layer* lp : order) {
                 Layer& l = *lp;
                 const double lb = (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
@@ -7086,7 +7104,7 @@ struct Model::Impl {
             // VRAM short of its layers' experts, per member) - a chunk's groups run as a pipeline, its slowest stage
             // sets the pace; a token's decode passes every layer either way, the experts in VRAM the same in all
             if (chunk > 0 && groups.size() > 1 && groups.size() <= 6 && std::getenv("DS4_SPLIT") == nullptr) {
-                const int G = (int) groups.size(), NL = g.nl;
+                const int G = (int) groups.size(), NL = front_skip_tail ? part_hi : g.nl;
                 std::vector<double> cap(groups.size());
                 std::vector<int> nm_v(groups.size());
                 for (int gi = 0; gi < G; ++gi) {
@@ -7098,9 +7116,11 @@ struct Model::Impl {
                                                             400.0 * (1 << 20) - 1.1 * (1 << 30)));   // (the chunk's buffers)
                     cap[(size_t) gi] = mn * nm;
                 }
-                for (const Layer& l : L)
-                    if (l.mtp) cap[0] -= (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
-                cap[(size_t) G - 1] -= (double) head_b;
+                if (!front_skip_tail) {
+                    for (const Layer& l : L)
+                        if (l.mtp) cap[0] -= (double) l.dense_bytes + place::layer_expert_vram_bytes(l.blob, l.n_exp, vram_cap(l));
+                    cap[(size_t) G - 1] -= (double) head_b;
+                }
                 std::vector<place::SplitLayer> trunk((size_t) NL);
                 for (int il = 0; il < NL; ++il) {
                     trunk[(size_t) il].dense_bytes = (double) L[(size_t) il].dense_bytes;
@@ -7109,6 +7129,8 @@ struct Model::Impl {
                 std::vector<int> dp_grp;
                 if (place::pipeline_split_dp(cap, nm_v, trunk, dp_grp)) {
                     for (int il = 0; il < NL; ++il) L[(size_t) il].grp = dp_grp[(size_t) il];
+                    if (front_skip_tail)
+                        for (int il = NL; il < g.nl; ++il) L[(size_t) il].grp = G - 1;
                 }
             }
             // Setup can compare this measured split with the ordinary memory split. Each
@@ -7202,14 +7224,17 @@ struct Model::Impl {
         // cannot run them: said here, before anything loads, instead of a cudaMalloc failure part way in (Maya-XS on
         // an 8 GB card: 8.46 GB of dense weights).  A device with layers of a tensor parallel group holds a part of
         // them, so only the devices whose layers are whole are checked.
+        const bool skip_head_d = rh_only() || (front_only && part_skip_dense());
         for (size_t di = 0; di < devs.size(); ++di) {
-            double need = di == (size_t) head_dev ? (double) head_b : 0.0;
-            if (g.n_mtp > 0 && block_dev((int) di) && di != (size_t) L[(size_t) g.nl].dev)
+            double need = (!skip_head_d && di == (size_t) head_dev) ? (double) head_b : 0.0;
+            if (g.n_mtp > 0 && !skip_head_d && block_dev((int) di) && di != (size_t) L[(size_t) g.nl].dev)
                 need += (double) mtp_preload_proj_bytes(draft_vram_input((int) di));
             int first = -1, last = -1;
             bool whole = true;
             for (const Layer& l : L) {
                 if (l.dev != (int) di) continue;
+                if (rh_only()) continue;
+                if ((part_srv || front_only) && (away(l.il) || (front_only && l.mtp)) && part_skip_dense()) continue;
                 whole = whole && groups[(size_t) l.grp].mem.size() == 1;
                 need += (double) l.dense_bytes;
                 if (!l.mtp) {
@@ -7440,7 +7465,7 @@ struct Model::Impl {
                     if (l0.grp != L[(size_t) srcs[(size_t) l.ik_src].layer].grp) srcs[(size_t) l.ik_src].remote = true;
                 }
             }
-        if (g.dsp2.active) {
+        if (g.dsp2.active && !(front_only && part_skip_dense())) {
             dsp2_src_glob = -1;
             for (size_t j = 0; j < srcs.size(); ++j)
                 if (srcs[j].layer == g.dsp2.global_kv_layer) dsp2_src_glob = (int) j;
@@ -7951,7 +7976,7 @@ struct Model::Impl {
                 err = "embed.weight: not a BF16, F16, Q8_0, Q4_K, Q5_K, Q6_K, or FITQ_INT8ROW [vocab][dim] table";
                 return false;
             }
-            if (g.dsp2.active) {
+            if (g.dsp2.active && !(front_only && part_skip_dense())) {
                 std::string merr;
                 if (!hmap(embed_pinned, nv, merr)) {
                     if (!halloc(embed_pinned, nv, err)) return false;
@@ -8028,7 +8053,7 @@ struct Model::Impl {
                 return false;
             }
         }
-        if (g.dsp2.active && !dsp2_bind_embed(err)) return false;
+        if (g.dsp2.active && !(front_only && part_skip_dense()) && !dsp2_bind_embed(err)) return false;
         // the host side of the CPU lane and the Engram rows
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * kPicks, err) ||
@@ -8087,16 +8112,21 @@ struct Model::Impl {
 
             const bool ram_mode = (std::getenv("DS4_ENGRAM_RAM") != nullptr && std::atoi(std::getenv("DS4_ENGRAM_RAM")) != 0);
             const uint64_t lru_mb = ram_mode ? 0ULL : EngramIo::parse_lru_mb(ds4_env("DS4_ENGRAM_LRU_MB"), 0ULL);
+            const bool lru_thp = EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_LRU_THP"), lru_mb >= 4096ULL);
+            const bool lru_prefault = EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_LRU_PREFAULT"), false);
+            double lru_init_ms = 0.0;
             uint64_t mb = 0;
             bool lru_alloc_failed = false;
             if (lru_mb > 0ULL) {
-                if (!eg_lru.init(lru_mb << 20, row, total_eg_rows)) {
+                const double t_lru0 = now_ms();
+                if (!eg_lru.init(lru_mb << 20, row, total_eg_rows, lru_thp, lru_prefault)) {
                     lru_alloc_failed = true;
                     std::fprintf(stderr,
                                  "ds4: WARNING - failed to allocate %llu MiB for Engram LRU (DS4_ENGRAM_LRU_MB=%llu); "
                                  "falling back to legacy row cache\n",
                                  (unsigned long long) lru_mb, (unsigned long long) lru_mb);
                 }
+                lru_init_ms = now_ms() - t_lru0;
             }
             if (!eg_lru.enabled()) {
                 const uint64_t avail = ram_room();
@@ -8307,10 +8337,11 @@ struct Model::Impl {
             if (eg_lru.enabled()) {
                 std::fprintf(stderr,
                              "ds4: engram LRU: active (DS4_ENGRAM_LRU_MB=%llu, %.1f MiB, %llu rows, %llu sets x %zu ways, "
-                             "%zu stripes, %zu B/row)\n",
+                             "%zu stripes, %zu B/row, thp=%d, prefault=%d, init=%.0f ms)\n",
                              (unsigned long long) lru_mb, (double) eg_lru.budget_bytes() / 1048576.0,
                              (unsigned long long) eg_lru.capacity(), (unsigned long long) eg_lru.n_sets(),
-                             EngramLruCache::kWays, EngramLruCache::kStripes, eg_lru.entry_bytes());
+                             EngramLruCache::kWays, EngramLruCache::kStripes, eg_lru.entry_bytes(),
+                             lru_thp ? 1 : 0, lru_prefault ? 1 : 0, lru_init_ms);
                 if (eg_async_lru.running()) {
                     std::fprintf(stderr,
                                  "ds4: engram async LRU: active (queue=%zu, %.2f MiB, DS4_ENGRAM_ASYNC_LRU=1)\n",
@@ -11931,7 +11962,7 @@ struct Model::Impl {
           for (int mi = 0; mi < l0.nm; ++mi) {
             Layer& l = member(l0, mi);
             if (l.dev != di) continue;
-            if (((part_srv || front_only) && away(l.il) && part_skip_dense()) || rh_only()) {   // (a part server: the front's layers' weights stay on
+            if (((part_srv || front_only) && (away(l.il) || (front_only && l.mtp)) && part_skip_dense()) || rh_only()) {   // (a part server or front_only: unused layers' weights stay on
                 if (!layer_state(d, l, err, acct)) return false;    //  disk; their state buffers - every loop over the
                 continue;                                           //  layers (reset, undo, checkpoints) touches them)
             }
@@ -12083,7 +12114,8 @@ struct Model::Impl {
             if (nm > 1) d.tp_w += (d.weights - w0) / (size_t) nm * (size_t) (nm - 1);
             d.weights += sp;
           }
-        if (d.grp == devs[(size_t) head_dev].grp && !rh_only()) {   // the head: each member of its group a share of the columns
+        const bool skip_head = rh_only() || (front_only && part_skip_dense());
+        if (d.grp == devs[(size_t) head_dev].grp && !skip_head) {   // the head: each member of its group a share of the columns
             const int hn = head_nm();
             if (!mat(d, "head", d.head, err, acct, d.mi, hn, true) || !f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
                 return false;
@@ -12124,7 +12156,7 @@ struct Model::Impl {
                 }
             }
         }
-        if (di == head_dev) {
+        if (di == head_dev && !skip_head) {
             head = d.head;
             norm_w = d.norm_w;
             d_norm = d.d_norm;
@@ -12147,7 +12179,7 @@ struct Model::Impl {
                 if (!dsp2_load(d, err, acct)) return false;
             }
         }
-        if (g.n_mtp > 0 && !g.dsp2.active && block_dev(di)) {   // (every device with a block seeds its own: DS4_DRAFT_DEV)
+        if (g.n_mtp > 0 && !g.dsp2.active && !skip_head && block_dev(di)) {   // (every device with a block seeds its own: DS4_DRAFT_DEV)
             if (!mat(d, "mtp.0.main_proj", d.d_proj, err, acct) ||
                 !f32(d, "mtp.0.main_norm.weight", d.d_proj_norm, err, acct, (size_t) g.dim))
                 return false;
@@ -12489,8 +12521,12 @@ struct Model::Impl {
         draft_vram.clear();
         const char* v = ds4_env("DS4_DRAFT_VRAM");
         // (MAYA_MIXED_FRONT: the part drafts - this front keeps none of the drafter's experts in VRAM, its own layers
-        //  take the room: a V100 holds 10 layers of a ~112 GB quant instead of 8)
-        if (v == nullptr && front_only && g.n_mtp > 0) v = "0";
+        //  take the room even if DS4_DRAFT_VRAM is set in the environment)
+        if (front_only && g.n_mtp > 0) {
+            if (v != nullptr && std::strcmp(v, "0") != 0)
+                std::fprintf(stderr, "ds4: MAYA_MIXED_FRONT: ignoring DS4_DRAFT_VRAM=%s (front never drafts; forcing 0)\n", v);
+            v = "0";
+        }
         if (v == nullptr) return true;
         std::vector<long> n;
         bool ok = *v != '\0';
@@ -12792,10 +12828,10 @@ struct Model::Impl {
         gp_all_eligible = gp_all_eligible && (gp_exl3_mode || gp_mx_mode);
         for (const Group& G : groups) gp_all_eligible = gp_all_eligible && G.mem.size() == 1;
         for (const Layer& l : L) {
-            if (!gp_all_eligible || l.mtp) continue;
+            if (!gp_all_eligible || l.mtp || away(l.il)) continue;
             const bool fmt_ok = gp_exl3_mode ? (l.lay.fmt == 0) : (l.lay.fmt == gg::kFmtMXFP4);
             const int di = (l.grp >= 0 && (size_t) l.grp < groups.size()) ? groups[(size_t) l.grp].mem[0] : -1;
-            gp_all_eligible = l.nm == 1 && l.dev == di && l.n_cls <= 1 && !l.vram_mxp2 && fmt_ok && !away(l.il) &&
+            gp_all_eligible = l.nm == 1 && l.dev == di && l.n_cls <= 1 && !l.vram_mxp2 && fmt_ok &&
                               l.blob > 0 && (unit(l) & 255u) == 0u;
         }
         std::vector<double> gp_group_budget(groups.size(), 0.0);
@@ -13011,7 +13047,7 @@ struct Model::Impl {
                              auto_yield ? "move DSpark experts to CPU/RAM" : "keep current placement");
             }
             // (DS4_DRAFT_VRAM: each block's hottest up to its cap, as room goes - the profile's rule below not asked)
-            if (rh_only()) {   // (MAYA_MIXED_HELPER's experts-only helper: the lead runs its drafter, none here)
+            if (rh_only() || front_only) {   // (helper or front_only: the lead/part runs its drafter, none here)
                 for (Layer& l : L)
                     if (l.grp == (int) gi && l.mtp && l.n_cls == 1) l.n_vram = 0;
             } else if (auto_yield) {
@@ -13102,7 +13138,7 @@ struct Model::Impl {
                 const int di = groups[gi].mem[0];
                 std::vector<GpLayerSpec> specs;
                 for (const Layer& l : L) {
-                    if (l.mtp || l.grp != (int) gi) continue;
+                    if (l.mtp || l.grp != (int) gi || away(l.il)) continue;
                     // On MXFP4, key geometry classes by per-role ggml types too so every layer in a class shares
                     // identical cp_lay and trellis offsets for cross-layer static swaps.
                     const size_t hl_key =
@@ -30577,7 +30613,7 @@ struct Model::Impl {
         pos = p0 + keep;
         st.tokens += keep;
         slot_held = false;
-        if (graphs_armed && graphs_on && !part_link()) {
+        if (graphs_armed && graphs_on) {
             for (size_t di = 0; di < devs.size(); ++di) {
                 CK(cudaSetDevice(devs[di].id));
                 CK(cudaStreamSynchronize(devs[di].st));
@@ -35028,6 +35064,8 @@ struct Model::Impl {
                 c.at.store("waiting for the front's rows", std::memory_order_relaxed);
                 if (!part_chunk_in(k, err)) return err == kHalted ? halt_end(di, err) : false;
                 if (!part_src_h2d(*prx_hold[k % 2], di, s, err)) return false;
+                if (!prx_hold[k % 2]->taps.empty() && !part_taps_apply(*prx_hold[k % 2], di, s, true, err))
+                    return false;
             }
             for (int il = 0; il < g.nl; ++il) {
                 if (chunk_sig.is_aborted()) {
@@ -35348,7 +35386,7 @@ struct Model::Impl {
                 }
             }
             // (a front: chunk k's rows to the part, read back on this stream, sent by the sender thread)
-            if (part_link() && L[(size_t) part_hi - 1].dev == di && !part_chunk_out(d, di, c, run, k, s, err))
+            if (part_link() && L[(size_t) part_hi - 1].dev == di && !part_chunk_out(d, di, c, run, k, last_k, s, err))
                 return false;
             if (trace && !c.flow && tr_ev.size() == 3 + 2 * (size_t) k) tr_rec(s);   // (DS4_RUN_TRACE: chunk k's end)
             if (eg_late && eg_src == di && nk == 1) {
@@ -37639,7 +37677,7 @@ struct Model::Impl {
             if (cone.back() <= 0) cone.clear();
         }
         const int a = !cone.empty() ? cone[0] : yl > 0 && skip >= kYocoMin ? skip : 0;
-        const bool cut_rows = a > 0 && (yoco_one_gpu() || yoco_suffix_gpu(yl) || yoco_tp_group() || (yoco_mcut && !any_flow && !part_srv && !part_link()));
+        const bool cut_rows = a > 0 && (yoco_one_gpu() || yoco_suffix_gpu(yl) || yoco_tp_group() || (yoco_mcut && !any_flow && !part_srv));
         if (a > 0 && yoco_tp_group()) {   // (DS4_YOCO_TP: once)
             static bool said = false;
             if (!said)
@@ -39748,6 +39786,11 @@ struct Model::Impl {
         //  answered at once - and the lane goes on; a seq whose request was published already gets its own
         //  answer.  The abort, the fill and the quiet - the how and why on lane_recover_seq.)
         const double tl = now_ms();
+        struct PartPreloadGuard {
+            bool& flag;
+            ~PartPreloadGuard() { flag = false; }
+        } part_preload_guard_{part_cur_preloaded};
+        if (part_srv && part_cur != nullptr && !part_preload_window(T, err)) return window_failed();
         if (!tspec.active && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
             for (Dev& e : devs)
                 if (e.ev_seed != nullptr) CK(cudaEventSynchronize(e.ev_seed));
@@ -39782,7 +39825,7 @@ struct Model::Impl {
             if (seed_rows != 0 && !part_link() && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
         }
         cache_tick(T);
-        if (graphs_armed && graphs_on && !part_link()) {
+        if (graphs_armed && graphs_on) {
             // (the graphs' windows cannot wait the seeding's events - a captured window waits no uncaptured record,
             //  and this stack's driver refuses the external record flag - so the host waits the seeding's streams
             //  itself before the next window: the taps' h_taps ordering it guaranteed, once a window.  Every member
@@ -40007,6 +40050,7 @@ struct Model::Impl {
         gi.worker_count = workers.size();
         gi.helper_n = helper_n;
         gi.part_link = part_link();
+        gi.pool_prof = pp_on;
         gi.prof_on = prof_on;
         gi.has_dump = (dump_h != nullptr || dump_l != nullptr || acc_dump != nullptr);
 #if defined(MAYA_USE_HIP)
@@ -40048,6 +40092,7 @@ struct Model::Impl {
         uint64_t hf = kGraphHashBasis;
         uint64_t ph = graph_hash_ptr(kGraphHashBasis, h_emb);
         for (int il = 0; il < g.nl; ++il) {
+            if (away(il)) continue;
             const Layer& l = L[(size_t) il];
             hf = graph_hash_mix(hf, host_free(l) ? 1ull : 0ull);
             ph = graph_hash_ptr(ph, l.win);
@@ -41127,9 +41172,12 @@ struct Model::Impl {
                         err = "pool: a window without the front's rows";
                         return false;
                     }
-                    if (!part_src_h2d(*part_cur, di, s, err) ||
-                        !part_hand_h2d(*part_cur, hand_xfer(nullptr, d, T, false), T, s, err))
-                        return false;
+                    if (!part_cur_preloaded) {
+                        if (!part_src_h2d(*part_cur, di, s, err) ||
+                            !part_hand_h2d(*part_cur, hand_xfer(nullptr, d, T, false), T, s, err) ||
+                            !part_taps_apply(*part_cur, di, s, false, err))
+                            return false;
+                    }
                 } else if (il == 0) {
                     embed(h_emb, T, d.h, D, H, s);
                     init_pre(d.pre, T, s);
@@ -41175,7 +41223,7 @@ struct Model::Impl {
             }
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+            if (last && mi == 0 && il + 1 < g.nl && !away(il + 1)) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
             if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty() &&
                 graphs::t_mode == graphs::Mode::kEager) {   // (idle until the group between is through)
                 CK(cudaEventRecord(idle_ev[(size_t) di], s));

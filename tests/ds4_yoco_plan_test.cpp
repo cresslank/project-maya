@@ -135,8 +135,8 @@ void test_multi_cone_opt_in() {
           "flow disables multi-GPU cone");
     check(!maya::ds4::yoco_multi_cone_enabled(1, true, false, true, false, 3, 2000, 1024, 2668, 8192),
           "part_srv disables multi-GPU cone");
-    check(!maya::ds4::yoco_multi_cone_enabled(1, true, false, false, true, 3, 2000, 1024, 2668, 8192),
-          "part_link disables multi-GPU cone");
+    check(maya::ds4::yoco_multi_cone_enabled(1, true, false, false, true, 3, 2000, 1024, 2668, 8192),
+          "part_link allows multi-GPU cone");
     check(!maya::ds4::yoco_multi_cone_enabled(1, true, false, false, false, 1, 2000, 1024, 2668, 8192),
           "single group disables multi-GPU cone");
     check(!maya::ds4::yoco_multi_cone_enabled(1, true, false, false, false, 3, 512, 1024, 2668, 8192),

@@ -514,19 +514,50 @@ public:
         return x;
     }
 
-    bool init(uint64_t budget_bytes, size_t entry_bytes, uint64_t max_rows = 0) {
+    bool init(uint64_t budget_bytes, size_t entry_bytes, uint64_t max_rows = 0,
+              bool use_thp = false, bool prefault = false) {
         close();
         if (budget_bytes == 0 || entry_bytes == 0) return true;  // disabled: zero bytes allocated
         const EngramLruSizing s = compute_sizing(budget_bytes, static_cast<uint64_t>(entry_bytes), max_rows);
         if (s.overflow) return false;
         if (s.n_sets == 0) return true;
 
-        void* meta_mem = os::anon_alloc(static_cast<size_t>(s.meta_bytes), -1, 1, /*thp=*/false);
+        void* meta_mem = os::anon_alloc(static_cast<size_t>(s.meta_bytes), -1, 1, use_thp);
         if (meta_mem == nullptr) return false;
-        void* pay_mem = os::anon_alloc(static_cast<size_t>(s.payload_bytes), -1, 1, /*thp=*/false);
+        void* pay_mem = os::anon_alloc(static_cast<size_t>(s.payload_bytes), -1, 1, use_thp);
         if (pay_mem == nullptr) {
             os::anon_free(meta_mem, static_cast<size_t>(s.meta_bytes));
             return false;
+        }
+        if (prefault) {
+            auto prefault_buf = [](void* ptr, size_t bytes) {
+                if (ptr == nullptr || bytes == 0) return;
+                constexpr size_t kAlign = 2ULL << 20;
+                const unsigned hw = std::thread::hardware_concurrency();
+                const size_t nt = (std::min)(static_cast<size_t>(16u),
+                                             (std::max)(static_cast<size_t>(1u), static_cast<size_t>(hw == 0 ? 4u : hw)));
+                const size_t nchunks = (bytes + kAlign - 1u) / kAlign;
+                const size_t workers = (std::min)(nt, (std::max)(static_cast<size_t>(1u), nchunks));
+                if (workers <= 1u) {
+                    os::populate_fresh(ptr, static_cast<uint64_t>(bytes));
+                    return;
+                }
+                const size_t per = ((nchunks + workers - 1u) / workers) * kAlign;
+                std::vector<std::thread> th;
+                th.reserve(workers);
+                uint8_t* base = static_cast<uint8_t*>(ptr);
+                for (size_t i = 0; i < workers; ++i) {
+                    const size_t off = i * per;
+                    if (off >= bytes) break;
+                    const size_t len = (std::min)(per, bytes - off);
+                    th.emplace_back([base, off, len] {
+                        os::populate_fresh(base + off, static_cast<uint64_t>(len));
+                    });
+                }
+                for (auto& t : th) t.join();
+            };
+            prefault_buf(meta_mem, static_cast<size_t>(s.meta_bytes));
+            prefault_buf(pay_mem, static_cast<size_t>(s.payload_bytes));
         }
 
         sets_ = static_cast<SetMeta*>(meta_mem);
