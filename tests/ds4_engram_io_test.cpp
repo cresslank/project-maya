@@ -1613,7 +1613,7 @@ void test_end_to_end_reader_dedup_async_lru() {
 
         EngramLruCache lru;
         const uint64_t budget = 256ULL * (sizeof(EngramLruCache::SetMeta) + 8ULL * kEntry);
-        CHECK(lru.init(budget, kEntry), "e2e lru init");
+        CHECK(lru.init(budget, kEntry, 0, /*use_thp=*/true, /*prefault=*/true), "e2e lru init (thp+prefault)");
         EngramAsyncInserter ins;
         CHECK(ins.start(&lru, kEntry, 1024u), "e2e async inserter start");
 

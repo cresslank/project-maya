@@ -16,6 +16,7 @@ struct GraphGateInput {
     size_t worker_count = 0;
     int helper_n = 0;
     bool part_link = false;
+    bool pool_prof = false;
     bool prof_on = false;
     bool has_dump = false;
     bool hip_exl3 = false;
@@ -38,7 +39,7 @@ inline const char* graph_gate_reject_reason(const GraphGateInput& in) {
     if (in.n_devs > 1 && in.host_xfer_on) return "host-side hand-offs (no device flag spins)";
     if (in.n_devs > 1 && in.worker_count != (size_t) in.n_devs) return "no per-device worker threads";
     if (in.helper_n > 0) return "a helper engine";
-    if (in.part_link) return "a pool link";
+    if (in.pool_prof) return "DS4_POOL_PROF";
     if (in.prof_on) return "DS4_PROF";
     if (in.has_dump) return "a dump";
     if (in.hip_exl3) return "an EXL3 pack on HIP";
