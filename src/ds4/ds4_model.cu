@@ -61,6 +61,9 @@
 #include "ds4_mv_any.hpp"
 #include "ds4_os.hpp"
 #include "ds4_part_net.hpp"
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include "ds4_pcie.cuh"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
@@ -8259,7 +8262,25 @@ struct Model::Impl {
                     eg_io.direct_active_files() > 0 && EngramIo::parse_bool_env(ds4_env("DS4_ENGRAM_IOURING"), true);
                 if (want_uring) {
                     int uerr = 0;
-                    if (!eg_io.enable_linux_uring(&uerr)) {
+                    decltype(eg_io)::UringOptions uopts{};
+                    const bool rdma_wanted =
+                        (!o.remote_part.empty() &&
+                         part::rdma_mode_from_env(std::getenv("MAYA_POOL_RDMA"), false) != part::RdmaMode::kOff) ||
+                        (part_srv &&
+                         part::rdma_mode_from_env(std::getenv("MAYA_POOL_RDMA"), true) != part::RdmaMode::kOff);
+                    if (rdma_wanted) {
+                        struct rlimit rl {};
+                        if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+                            rl.rlim_cur <= (32ull << 20)) {
+                            constexpr size_t kRdmaReserve = 4ull << 20;
+                            if (rl.rlim_cur > kRdmaReserve + (256ull << 10)) {
+                                uopts.max_fixed_bytes = (size_t) rl.rlim_cur - kRdmaReserve;
+                            } else {
+                                uopts.fixed_bufs = 0;
+                            }
+                        }
+                    }
+                    if (!eg_io.enable_linux_uring(&uerr, uopts)) {
                         std::fprintf(stderr,
                                      "ds4: engram io_uring unavailable (errno %d: %s) - using O_DIRECT pread threads\n",
                                      uerr, std::strerror(uerr));

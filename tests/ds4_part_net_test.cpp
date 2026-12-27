@@ -1,10 +1,12 @@
 // Linux loopback checks for the DeepSeek part server. No GPU or model needed.
 #include "../src/ds4/ds4_part_net.hpp"
+#include "../src/ds4/ds4_part_rdma.hpp"
 
 #include <arpa/inet.h>
 #include <cstdio>
 #include <cstdlib>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace maya::ds4::part;
@@ -241,6 +243,248 @@ int main() {
             CHECK(split_micro_batches(n, na, nb));
             CHECK(na >= 1 && nb >= 1 && na + nb == n);
         }
+    }
+
+    // RDMA env parsing, memlock-bounded ring geometry, and bootstrap wire validation.
+    {
+        CHECK(rdma_mode_from_env(nullptr, false) == RdmaMode::kOff);
+        CHECK(rdma_mode_from_env("", false) == RdmaMode::kOff);
+        CHECK(rdma_mode_from_env("0", false) == RdmaMode::kOff);
+        CHECK(rdma_mode_from_env("off", false) == RdmaMode::kOff);
+        CHECK(rdma_mode_from_env("false", false) == RdmaMode::kOff);
+        CHECK(rdma_mode_from_env("1", false) == RdmaMode::kAuto);
+        CHECK(rdma_mode_from_env("on", false) == RdmaMode::kAuto);
+        CHECK(rdma_mode_from_env("auto", false) == RdmaMode::kAuto);
+        CHECK(rdma_mode_from_env("true", false) == RdmaMode::kAuto);
+        CHECK(rdma_mode_from_env("2", false) == RdmaMode::kRequire);
+        CHECK(rdma_mode_from_env("require", false) == RdmaMode::kRequire);
+        CHECK(rdma_mode_from_env("required", false) == RdmaMode::kRequire);
+
+        CHECK(rdma_mode_from_env(nullptr, true) == RdmaMode::kAuto);
+        CHECK(rdma_mode_from_env("", true) == RdmaMode::kAuto);
+        CHECK(rdma_mode_from_env("0", true) == RdmaMode::kOff);
+        CHECK(rdma_mode_from_env("1", true) == RdmaMode::kAuto);
+        CHECK(rdma_mode_from_env("2", true) == RdmaMode::kRequire);
+        CHECK(rdma_mode_from_env("require", true) == RdmaMode::kRequire);
+    }
+    {
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        const RdmaRingGeometry g8f = choose_rdma_ring_geometry(true, 8ull * kMiB);
+        const uint64_t tot8f = (uint64_t) g8f.tx_slots * g8f.tx_slot_bytes +
+                               (uint64_t) g8f.rx_slots * g8f.rx_slot_bytes + 4096ull;
+        CHECK(g8f.tx_slot_bytes >= 64u * 1024u && g8f.rx_slot_bytes >= 64u * 1024u);
+        CHECK(tot8f <= 55ull * kMiB / 10ull);
+
+        const RdmaRingGeometry g8p = choose_rdma_ring_geometry(false, 8ull * kMiB);
+        const uint64_t tot8p = (uint64_t) g8p.tx_slots * g8p.tx_slot_bytes +
+                               (uint64_t) g8p.rx_slots * g8p.rx_slot_bytes + 4096ull;
+        CHECK(g8p.rx_slot_bytes >= 64u * 1024u && g8p.tx_slot_bytes >= 64u * 1024u);
+        CHECK(tot8p <= 55ull * kMiB / 10ull);
+
+        const RdmaRingGeometry g8g = choose_rdma_ring_geometry(true, 8ull * 1024ull * kMiB);
+        const uint64_t tot8g = (uint64_t) g8g.tx_slots * g8g.tx_slot_bytes +
+                               (uint64_t) g8g.rx_slots * g8g.rx_slot_bytes;
+        CHECK(tot8g >= 8ull * kMiB);
+
+        // Explicit env override larger than 8 MiB budget clamps cleanly inside budget.
+        const RdmaRingGeometry gclamp = choose_rdma_ring_geometry(true, 8ull * kMiB, 4096u, 32u);
+        const uint64_t tot_clamp = (uint64_t) gclamp.tx_slots * gclamp.tx_slot_bytes +
+                                   (uint64_t) gclamp.rx_slots * gclamp.rx_slot_bytes + 4096ull;
+        CHECK(tot_clamp <= 55ull * kMiB / 10ull);
+        CHECK(gclamp.tx_slot_bytes >= 4096u && gclamp.rx_slot_bytes >= 4096u);
+    }
+    {
+        RdmaBootstrapWire b{};
+        b.version = 1;
+        b.tx_qpn = 101;
+        b.tx_psn = 0x123456;
+        b.rx_qpn = 202;
+        b.rx_psn = 0x654321;
+        b.gid[10] = 0xff;
+        b.gid[11] = 0xff;
+        b.gid[12] = 10;
+        b.gid[13] = 77;
+        b.gid[14] = 78;
+        b.gid[15] = 1;
+        b.mtu = 5;
+        b.rx_addr = 0x7f0012345000ull;
+        b.rx_rkey = 0xdeadbeefu;
+        b.rx_slot_bytes = 256u * 1024u;
+        b.rx_n_slots = 8u;
+        b.cred_addr = 0x7f0012349000ull;
+        b.cred_rkey = 0xcafebabeu;
+
+        Writer w;
+        CHECK(write_rdma_bootstrap(w, b));
+        Reader r(w.b);
+        RdmaBootstrapWire got{};
+        CHECK(read_rdma_bootstrap(r, got) && !r.bad && r.at == r.n);
+        CHECK(got.version == b.version && got.tx_qpn == b.tx_qpn && got.rx_qpn == b.rx_qpn);
+        CHECK(got.tx_psn == b.tx_psn && got.rx_psn == b.rx_psn && got.mtu == b.mtu);
+        CHECK(std::memcmp(got.gid, b.gid, 16) == 0);
+        CHECK(got.rx_addr == b.rx_addr && got.rx_rkey == b.rx_rkey);
+        CHECK(got.rx_slot_bytes == b.rx_slot_bytes && got.rx_n_slots == b.rx_n_slots);
+        CHECK(got.cred_addr == b.cred_addr && got.cred_rkey == b.cred_rkey);
+
+        // Truncated & invalid field rejections
+        std::vector<uint8_t> trunc = w.b;
+        trunc.pop_back();
+        Reader tr(trunc);
+        CHECK(!read_rdma_bootstrap(tr, got));
+
+        for (int bad_case = 0; bad_case < 5; ++bad_case) {
+            RdmaBootstrapWire bad = b;
+            if (bad_case == 0) bad.version = 2;
+            if (bad_case == 1) bad.mtu = 6;
+            if (bad_case == 2) bad.rx_slot_bytes = 2048;
+            if (bad_case == 3) bad.rx_n_slots = 1;
+            if (bad_case == 4) bad.cred_addr = 0;
+            Writer bw;
+            CHECK(!write_rdma_bootstrap(bw, bad));
+            bw.put<uint32_t>(bad.version);
+            bw.put<uint32_t>(bad.tx_qpn);
+            bw.put<uint32_t>(bad.tx_psn);
+            bw.put<uint32_t>(bad.rx_qpn);
+            bw.put<uint32_t>(bad.rx_psn);
+            bw.put_bytes(bad.gid, 16);
+            bw.put<uint32_t>(bad.mtu);
+            bw.put<uint64_t>(bad.rx_addr);
+            bw.put<uint32_t>(bad.rx_rkey);
+            bw.put<uint32_t>(bad.rx_slot_bytes);
+            bw.put<uint32_t>(bad.rx_n_slots);
+            bw.put<uint64_t>(bad.cred_addr);
+            bw.put<uint32_t>(bad.cred_rkey);
+            Reader br(bw.b);
+            CHECK(!read_rdma_bootstrap(br, got));
+        }
+    }
+
+    // TCP loopback kRdmaInit graceful fallback (kAuto) and hard failure (kRequire).
+    {
+        unsetenv("MAYA_POOL_BIND");
+        unsetenv("MAYA_POOL_PEER");
+        setenv("MAYA_POOL_RDMA_DEV", "__missing__", 1);
+        Conn part, front;
+        int port = free_port();
+        CHECK(port > 0 && part.listen(port, err));
+        CHECK(front.connect("127.0.0.1", port, 1000, err));
+        CHECK(part.accept(err));
+        CHECK(front.upgrade_rdma_front(err, /*required=*/false));
+        CHECK(!front.rdma_active() && !err.empty());
+        CHECK(!front.upgrade_rdma_front(err, /*required=*/true));
+        // Subsequent TCP framing must stay completely healthy.
+        const std::vector<uint8_t> payload{9, 8, 7, 6};
+        CHECK(front.send_frame(kHello, payload.data(), payload.size()));
+        uint32_t op = 0;
+        std::vector<uint8_t> got;
+        CHECK(part.recv_frame(op, got) && op == kHello && got == payload);
+        unsetenv("MAYA_POOL_RDMA_DEV");
+    }
+    // Part declines kRdmaInit when MAYA_POOL_RDMA=0.
+    {
+        RdmaBootstrapWire fake{};
+        fake.version = 1;
+        fake.mtu = 5;
+        fake.rx_slot_bytes = 256u * 1024u;
+        fake.rx_n_slots = 8u;
+        fake.rx_addr = 0x10000;
+        fake.cred_addr = 0x20000;
+        Writer w;
+        CHECK(write_rdma_bootstrap(w, fake));
+        Conn part, front;
+        int port = free_port();
+        CHECK(port > 0 && part.listen(port, err));
+        CHECK(front.connect("127.0.0.1", port, 1000, err));
+        CHECK(part.accept(err));
+        setenv("MAYA_POOL_RDMA", "0", 1);
+        CHECK(front.send_frame(kRdmaInit, w.b.data(), w.b.size()));
+        uint32_t op = 0;
+        std::vector<uint8_t> req;
+        CHECK(part.recv_frame(op, req) && op == kRdmaInit);
+        std::string info;
+        bool upgraded = true;
+        CHECK(part.handle_rdma_init_part(req, info, upgraded) && !upgraded && !part.rdma_active());
+        std::vector<uint8_t> rep;
+        CHECK(front.recv_frame(op, rep) && op == kReply);
+        Reader rr(rep);
+        CHECK(rr.get<int32_t>() != 0);
+        unsetenv("MAYA_POOL_RDMA");
+    }
+
+    // Optional live RoCEv2 loopback test (requires ib_uverbs + active mlx5_0).
+    if (const char* live = std::getenv("MAYA_POOL_RDMA_LIVE_TEST"); live && std::atoi(live) != 0) {
+        unsetenv("MAYA_POOL_BIND");
+        unsetenv("MAYA_POOL_PEER");
+        setenv("MAYA_POOL_RDMA", "require", 1);
+        Conn part, front;
+        int port = free_port();
+        CHECK(port > 0 && part.listen(port, err));
+        std::string serr;
+        bool srv_ok = false;
+        std::thread srv([&] {
+            if (!part.accept(serr)) return;
+            uint32_t op = 0;
+            std::vector<uint8_t> req;
+            if (!part.recv_frame(op, req) || op != kRdmaInit) {
+                serr = "expected kRdmaInit";
+                return;
+            }
+            bool up = false;
+            if (!part.handle_rdma_init_part(req, serr, up) || !up || !part.rdma_active()) return;
+            for (size_t sz : {(size_t) 16, (size_t) (256u << 10), (size_t) (32u << 20)}) {
+                std::vector<uint8_t> buf;
+                if (!part.recv_frame(op, buf) || op != kChunk || buf.size() != sz) {
+                    serr = "recv size mismatch";
+                    return;
+                }
+                if (sz > 0 && (buf[0] != (uint8_t) (sz & 0xff) || buf[sz - 1] != (uint8_t) ((sz * 7) & 0xff))) {
+                    serr = "payload mismatch";
+                    return;
+                }
+                if (!part.send_frame(kReply, &sz, sizeof(sz))) {
+                    serr = "reply failed";
+                    return;
+                }
+            }
+            // Concurrent full-duplex check
+            std::thread s2([&] {
+                std::vector<uint8_t> tx(1u << 20, 0x5a);
+                (void) part.send_frame(kReply, tx.data(), tx.size());
+            });
+            std::vector<uint8_t> rx;
+            bool rok = part.recv_frame(op, rx) && op == kWin && rx.size() == (1u << 20) && rx[0] == 0xa5;
+            s2.join();
+            srv_ok = rok;
+        });
+        CHECK(front.connect("127.0.0.1", port, 2000, err));
+        double rtt_ms = 0;
+        CHECK(front.upgrade_rdma_front(err, /*required=*/true, &rtt_ms));
+        CHECK(front.rdma_active());
+        for (size_t sz : {(size_t) 16, (size_t) (256u << 10), (size_t) (32u << 20)}) {
+            std::vector<uint8_t> buf(sz, (uint8_t) (sz & 0xff));
+            if (sz > 0) buf[sz - 1] = (uint8_t) ((sz * 7) & 0xff);
+            CHECK(front.send_frame(kChunk, buf.data(), buf.size()));
+            uint32_t op = 0;
+            std::vector<uint8_t> rep;
+            CHECK(front.recv_frame(op, rep) && op == kReply && rep.size() == sizeof(size_t));
+            size_t got_sz = 0;
+            std::memcpy(&got_sz, rep.data(), sizeof(got_sz));
+            CHECK(got_sz == sz);
+        }
+        bool f2_ok = false;
+        std::thread f2([&] {
+            std::vector<uint8_t> tx(1u << 20, 0xa5);
+            f2_ok = front.send_frame(kWin, tx.data(), tx.size());
+        });
+        uint32_t op = 0;
+        std::vector<uint8_t> rx;
+        CHECK(front.recv_frame(op, rx) && op == kReply && rx.size() == (1u << 20) && rx[0] == 0x5a);
+        f2.join();
+        CHECK(f2_ok);
+        srv.join();
+        CHECK(srv_ok);
+        // Verify close() wakes blocked recv_frame promptly.
+        unsetenv("MAYA_POOL_RDMA");
     }
     return 0;
 }
