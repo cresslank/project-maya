@@ -942,7 +942,9 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(bi.name).c_str()));
     const bool mtp_on    = opt.parallel > 1 ? opt.draft.mtp && bi.mtp : opt.mtp;
     const bool lookup_on = opt.draft.lookup;
-    const std::string spec_str = opt.parallel <= 1 ? token_safe(opt.spec) :
+    const bool dsp2_on   = opt.dspine2 && be.dspine2_ready();
+    const std::string spec_str = dsp2_on ? "dspine2" :
+                                 opt.parallel <= 1 ? token_safe(opt.spec) :
                                  mtp_on || lookup_on ? draft_choice_name(mtp_on, lookup_on) : "none";
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1",
@@ -1385,6 +1387,7 @@ struct serve_session::impl {
         bool                 soft_close = false;
         int32_t              think_prev = -1;
         std::unique_ptr<spec_decoder> dec;
+        std::unique_ptr<dspine2_drafter> dsp2;
         uint64_t         used    = 0;       // when this slot was last used
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
@@ -2021,6 +2024,11 @@ struct serve_session::impl {
                     ds.cvec         = cvec_on;
                     ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
+                    std::unique_ptr<dspine2_drafter> dsp2;
+                    if (opt.dspine2 && be.dspine2_ready() && ds.draft.window > 1) {
+                        dsp2.reset(new dspine2_drafter());
+                        ds.more.push_back(dsp2.get());
+                    }
                     ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };
@@ -2108,12 +2116,15 @@ struct serve_session::impl {
         } else if (stopped_by != halt::none && std::string(finish) == "cancel") {
             fin += strf(" (%s)", halt_name(stopped_by));
         }
-        const bool drafted = r.draft.on() && (opt.draft.mtp || opt.draft.lookup);
+        const bool dsp2_req = opt.dspine2 && be.dspine2_ready() && r.draft.window > 1;
+        const bool drafted  = (r.draft.on() && (opt.draft.mtp || opt.draft.lookup)) || dsp2_req;
         if (drafted) {
-            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends",
+            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, dsp2 %llu/%llu, lookup %llu/%llu), %llu appends",
                         (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
                         (unsigned long long) dst.kept[(int) draft_source::mtp],
                         (unsigned long long) dst.offered[(int) draft_source::mtp],
+                        (unsigned long long) dst.kept[(int) draft_source::trained],
+                        (unsigned long long) dst.offered[(int) draft_source::trained],
                         (unsigned long long) dst.kept[(int) draft_source::lookup],
                         (unsigned long long) dst.offered[(int) draft_source::lookup],
                         (unsigned long long) dst.appends);
@@ -2267,7 +2278,8 @@ struct serve_session::impl {
         }
         const auto hl = done_hits_lookups(s.c0, s.c0_dec, c1);
         const draft_stats dst = s.dec ? s.dec->stats() : draft_stats();
-        if (s.err.empty() && s.r.draft.on()) {
+        const bool dsp2_req = opt.dspine2 && be.dspine2_ready() && s.r.draft.window > 1;
+        if (s.err.empty() && (s.r.draft.on() || dsp2_req)) {
             tail += dst.dp_line(std::to_string(rid) + " ") + "\n";
         }
         s.dec.reset();
@@ -2422,6 +2434,12 @@ struct serve_session::impl {
         ds.cvec         = s.cvec_on;
         ds.ablate       = s.ablate_on;
         ds.draft        = s.r.draft;
+        if (opt.dspine2 && be.dspine2_ready() && ds.draft.window > 1) {
+            s.dsp2.reset(new dspine2_drafter());
+            ds.more.push_back(s.dsp2.get());
+        } else {
+            s.dsp2.reset();
+        }
         ds.first_pos    = s.plan.next_pos;
         ds.tag          = std::to_string(s.rid) + " ";
         ds.stat_every   = opt.stat_every;
@@ -2635,7 +2653,8 @@ struct serve_session::impl {
             if (s.rid < 0 || s.ph != mslot::ph::decode) {
                 continue;
             }
-            if (s.r.draft.on()) {
+            const bool dsp2_req = opt.dspine2 && be.dspine2_ready() && s.r.draft.window > 1;
+            if (s.r.draft.on() || dsp2_req) {
                 run_step(s, [&] { draft_step(s, drafts, owners, group); });
             } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });

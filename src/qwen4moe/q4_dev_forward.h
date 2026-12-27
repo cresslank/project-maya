@@ -250,6 +250,15 @@ struct q4_fwd {
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
     bool tap_mixed = false; // capture the attention HC mixer output instead of the stream mean
+    // Dedicated DSpine2 target taps (kept separate from tap_layers so CUDA graphs stay enabled).
+    struct dspine2_taps_ptrs {
+        float * aux[5] = {};  // [T_cap][E] at layers {20,24,28,32,36} (B_CUR after hc_mix)
+        float * qsa[5] = {};  // [T_cap][E] at layers {23,27,31,35,39} (B_CUR after hc_mix)
+        float * gdn[2] = {};  // [T_cap][E] at layers {34,38} (B_CUR after hc_mix)
+        float * h_last = nullptr;  // [T_cap][E] head input (hc_dst before lm_head)
+        bool    active() const { return h_last != nullptr; }
+    };
+    dspine2_taps_ptrs dspine2_taps;
     // optional hook invoked right before the PLE layer runs (overlaps host PLE decode + H2D with earlier layers)
     std::function<void()> before_ple;
 };

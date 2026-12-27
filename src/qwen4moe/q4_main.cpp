@@ -17,6 +17,7 @@
 #include "q4_dev_tiers.h"
 #include "q4_draft.h"
 #include "q4_dflash_drafter.h"
+#include "q4_dspine2_gpu.h"
 #include "q4_draft_cal.h"
 #include "q4_gguf.h"
 #include "q4_kv_config.h"
@@ -254,6 +255,7 @@ struct args {
     bool                 kv_host_dma = false;
     std::string          drafting    = "auto";
     bool                 dflash2    = false;
+    bool                 dspine2    = false;
     std::string          draft_model;
     int                  draft_window = 0;
     int                  dflash_tree = 0;
@@ -364,8 +366,9 @@ const char * const USAGE =
     "  --kv-host-dma on|off     DMA streamed KV writes on CUDA (eager, default off)\n"
     "  --kv-host-register on|off  register host storage for streamed CUDA pages (default off)\n"
     "                           KVarN, q4_0, k8v4 and tails require CUDA or HIP and 256-wide heads\n"
-    "  --draft dflash2 --draft-model GGUF [--spec 2..8]\n"
-    "                           CPU proposals, GPU verification, greedy single-slot --ids/--tokens only\n"
+    "  --draft dflash2|dspine2 --draft-model PATH [--spec 1..8]\n"
+    "                           dflash2: CPU proposals, GPU verify, greedy single-slot --ids/--tokens;\n"
+    "                           dspine2: GPU proposals & verify, greedy/sampled, --ids/--tokens/--serve\n"
     "  --dflash-tree N          DFlash2 alternatives per level on one GPU, 0..4 (default 0, linear)\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
     "                           drafts checked in one step (greedy tokens unchanged): mtp = the MTP block inside the\n"
@@ -568,12 +571,13 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return why;
             }
         } else if (f == "--draft") {
-            if (!value(v) || v != "dflash2") return "--draft needs dflash2";
-            a.dflash2 = true;
+            if (!value(v) || (v != "dflash2" && v != "dspine2")) return "--draft needs dflash2 or dspine2";
+            a.dflash2 = (v == "dflash2");
+            a.dspine2 = (v == "dspine2");
         } else if (f == "--draft-model") {
-            if (!value(a.draft_model) || a.draft_model.empty()) return "--draft-model needs a GGUF file";
+            if (!value(a.draft_model) || a.draft_model.empty()) return "--draft-model needs a file or directory";
         } else if (f == "--spec") {
-            if (!value(v) || !to_int(v, 2, 8, n)) return "--spec needs a window of 2..8";
+            if (!value(v) || !to_int(v, 1, 8, n)) return "--spec needs a window of 1..8";
             a.draft_window = (int) n;
         } else if (f == "--dflash-tree") {
             if (!value(v) || !to_int(v, 0, 4, n)) return "--dflash-tree needs a width of 0..4";
@@ -1118,7 +1122,8 @@ int run(int argc, char ** argv) {
         }
     }
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
-    q4::register_vision_gpu();  // the vision tower's GPU runner (gpu/q4g_vision.cu); --vision-gpu off skips it
+    q4::register_vision_gpu();   // the vision tower's GPU runner (gpu/q4g_vision.cu); --vision-gpu off skips it
+    q4::register_dspine2_gpu();  // the Qwen4 DSpine2 GPU runner (gpu/q4g_dspine2.cu)
 #endif
     args              a;
     const std::string bad = parse_args(argc, argv, a);
@@ -1234,8 +1239,12 @@ int run(int argc, char ** argv) {
     if (a.dflash_tree && (!a.dflash2 || a.gpus_wanted.size() > 1)) {
         return fail("--dflash-tree needs --draft dflash2 on one GPU", 2);
     }
-    if (a.dflash2 != !a.draft_model.empty() || (a.draft_window && !a.dflash2)) {
-        return fail("use --draft dflash2 --draft-model GGUF [--spec 2..8] together", 2);
+    const bool any_ext_draft = a.dflash2 || a.dspine2;
+    if (any_ext_draft != !a.draft_model.empty() || (a.draft_window && !any_ext_draft)) {
+        return fail("use --draft dflash2|dspine2 --draft-model PATH [--spec 1..8] together", 2);
+    }
+    if (a.dflash2 && a.draft_window == 1) {
+        return fail("DFlash2 needs --spec 2..8", 2);
     }
     if (a.dflash2 && (!a.ids_mode || a.serve || a.parts_check || a.parallel != 1 ||
                       (a.temperature > 0 && !a.greedy) || !a.dump_logits.empty() ||
@@ -1243,6 +1252,10 @@ int run(int argc, char ** argv) {
                       (a.backend != "cuda" && a.backend != "hip"))) {
         return fail("DFlash2 needs greedy single-slot --ids or --tokens on CUDA/HIP without other drafting, "
                     "--parts-check or --dump-logits", 2);
+    }
+    if (a.dspine2 && (a.parts_check || !a.dump_logits.empty() ||
+                      (a.backend != "cuda" && a.backend != "hip"))) {
+        return fail("DSpine2 needs CUDA/HIP without --parts-check or --dump-logits", 2);
     }
     q4::kv_config cfg;
     const auto kv_error = a.kv_options.resolve(a.max_context ? a.max_context : 32768, cfg);
@@ -1731,9 +1744,16 @@ int run(int argc, char ** argv) {
     // the backend
     std::unique_ptr<q4::backend> be;
     try {
-        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup || a.dflash2);
+        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup || a.dflash2 || a.dspine2);
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
+    }
+    if (a.dspine2) {
+        std::string derr;
+        if (!be->dspine2_load(a.draft_model, derr)) {
+            return fail("DSpine2 load failed: " + derr, 1);
+        }
+        say("maya-qwen4moe: DSpine2 loaded from " + a.draft_model);
     }
     const q4::backend_info   bi = be->info();
     if (a.dflash_tree && bi.gpus != 1) {
@@ -1966,15 +1986,22 @@ int run(int argc, char ** argv) {
             m->file().get("tokenizer.ggml.add_space_prefix", space_prefix);
         }
         try {
-            std::unique_ptr<q4::dflash_drafter> draft;
+            std::unique_ptr<q4::drafter> draft;
             if (a.dflash2) {
                 draft.reset(new q4::dflash_drafter(*m, a.draft_model, threads, a.dflash_tree));
                 if (!be->dflash_taps()) return fail("DFlash2 needs mixed HC feature capture", 1);
                 io.trained = draft.get();
                 if (a.draft_window) io.window = a.draft_window;
+            } else if (a.dspine2) {
+                const int w = a.draft_window ? a.draft_window : 8;
+                if (w > 1) {
+                    draft.reset(new q4::dspine2_drafter());
+                    io.trained = draft.get();
+                    io.window  = w;
+                }
             }
             const q4::ids_run_result r = q4::run_ids(*be, io);
-            if (!r.draft_stats.empty()) say("DFlash2: " + r.draft_stats);
+            if (!r.draft_stats.empty()) say(std::string(a.dspine2 ? "DSpine2: " : "DFlash2: ") + r.draft_stats);
             std::string              line = "ids ";
             for (size_t i = 0; i < r.out.size(); ++i) {
                 line += (i ? "," : "") + std::to_string(r.out[i]);
@@ -2048,11 +2075,16 @@ int run(int argc, char ** argv) {
     q4::serve_options so;
     so.arch           = hp.arch;
     so.kv             = a.kv;
-    so.spec           = dc.name();
-    so.mtp            = dc.mtp && bi.mtp;
+    so.spec           = a.dspine2 ? "dspine2" : dc.name();
+    so.dspine2        = a.dspine2;
+    so.mtp            = dc.mtp && bi.mtp && !a.dspine2;
     so.draft.mtp      = so.mtp;
     so.draft.lookup   = dc.lookup;
-    so.draft.window   = dc.window;
+    so.draft.window   = a.dspine2 ? (a.draft_window ? a.draft_window : 8) : dc.window;
+    if (a.dspine2) {
+        so.draft.n_min = 1;
+        so.draft.cum   = 0.20f;
+    }
     so.draft.min_p    = dc.min_p;
     so.n_ctx          = ctx;
     so.prefill_chunk  = (a.prefill_chunk_given || bi.name == "cpu") ? a.prefill_chunk : 4096;

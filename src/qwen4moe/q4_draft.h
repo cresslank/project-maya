@@ -111,20 +111,23 @@ struct draft_query {
     // A request with a sample (temperature above 0): the drafter draws each draft from the head's own row through
     // this sampler (a copy of the request's, so the same settings and history; its distribution is the draft's q)
     // instead of proposing the head's top token, and draws from this generator. Null: a point-mass draft.
-    sampler * q_smp = nullptr;
-    rng256 *  rng   = nullptr;
+    sampler *               q_smp = nullptr;
+    const sampling_params * smp   = nullptr;
+    rng256 *                rng   = nullptr;
 };
 
 struct draft_proposal {
     std::vector<int32_t> tokens;
-    std::vector<float>   cum;  // the confidence that drafts 0..i are all right, non-increasing; one per token: the
-                               // head's probability of each draft (the top token's without q, the drawn one's with)
-    std::vector<float>   q;    // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
-                               // (0 where the sampler gives no chance); empty for point-mass drafts
+    std::vector<float>   cum;     // the confidence that drafts 0..i are all right, non-increasing; one per token: the
+                                  // head's probability of each draft (the top token's without q, the drawn one's with)
+    std::vector<float>   q;       // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
+                                  // (0 where the sampler gives no chance); empty for point-mass drafts
+    std::vector<int32_t> q_ids;   // optional compact sparse proposal distributions: tokens.size() rows of q_k
+    std::vector<float>   q_probs; // probabilities aligned with q_ids
+    int32_t              q_k = 0;
     void                 clear() {
-        tokens.clear();
-        cum.clear();
-        q.clear();
+        tokens.clear(); cum.clear(); q.clear();
+        q_ids.clear(); q_probs.clear(); q_k = 0;
     }
 };
 
@@ -135,6 +138,8 @@ class drafter {
     virtual const char * name() const   = 0;
     // true: propose() reads the backend sequence's state, which must then hold every token before the pending one
     virtual bool reads_sequence() const = 0;
+    // true: propose() emits a fixed block up to n_max immediately (no n_cur_ = 2 ramp)
+    virtual bool fixed_length() const { return false; }
     // a request starts: its prompt
     virtual void begin(const int32_t * prompt, size_t n) {
         (void) prompt;
@@ -143,6 +148,16 @@ class drafter {
     // a token was written (it is hist's new last token at the next propose)
     virtual void wrote(int32_t tok) { (void) tok; }
     virtual void propose(const draft_query & q, draft_proposal & out) = 0;
+};
+
+// Qwen4 DSpine2 drafter through backend::dspine2_propose.
+class dspine2_drafter final : public drafter {
+  public:
+    draft_source source() const override { return draft_source::trained; }
+    const char * name() const override { return "dspine2"; }
+    bool         reads_sequence() const override { return true; }
+    bool         fixed_length() const override { return true; }
+    void         propose(const draft_query & q, draft_proposal & out) override;
 };
 
 // The model's MTP head, through backend::draft_p.

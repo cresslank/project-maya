@@ -418,6 +418,27 @@ class backend {
         return false;
     }
 
+    // --- DSpine2 drafter (optional; GPU backends) ------------------------------------------------------------------
+    // Loads a Qwen4 DSpine2 checkpoint onto the head device and enables dedicated per-sequence graph-safe taps.
+    virtual bool dspine2_load(const std::string & path, std::string & err) {
+        (void) path;
+        err = "this backend does not support DSpine2";
+        return false;
+    }
+    virtual bool dspine2_ready() const { return false; }
+    // Proposes up to n_prop (1..7) draft tokens following `anchor` for `seq`. When smp != nullptr and
+    // smp->temperature > 0 and rng != nullptr, fills sparse q_ids/q_probs (rows = tokens.size(), cols = q_k).
+    virtual bool dspine2_propose(int32_t seq, int32_t anchor, int32_t n_prop,
+                                 const sampling_params * smp, rng256 * rng,
+                                 std::vector<int32_t> & tokens, std::vector<float> & conf,
+                                 std::vector<int32_t> & q_ids, std::vector<float> & q_probs, int32_t & q_k,
+                                 std::string & err) {
+        (void) seq; (void) anchor; (void) n_prop; (void) smp; (void) rng;
+        tokens.clear(); conf.clear(); q_ids.clear(); q_probs.clear(); q_k = 0;
+        err = "this backend does not support DSpine2";
+        return false;
+    }
+
     // Enable mixed HC taps on an empty, single-slot target. Replaces tap_layers().
     // Read [first, seq_len) in token, layer (20,24,28,32,36), embedding order.
     // Only the last 2048 inputs are available. External prefix loads and deep
