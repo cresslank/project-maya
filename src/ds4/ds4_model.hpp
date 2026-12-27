@@ -290,6 +290,17 @@ public:
     bool feed_plan(int n, int logits_rows, int slot, FeedPlan& plan);
     bool feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err);
     bool feed_release(std::string& err);
+    /// Ragged / batched multi-sequence prefill (MAYA_DS4_RAGGED_PREFILL=1): packs multiple text-only slices into one
+    /// shared chunk (sum of tokens <= prompt_chunk()) so all sequences share a single MoE / expert-streaming pass.
+    struct RaggedItem {
+        int seq = 0;
+        const int* tokens = nullptr;
+        int n = 0;
+        bool want_logits = false;
+        int snap_slot = -1;   // -1: none; 0 or 1: keep checkpoint before this item's last token
+    };
+    bool ragged_ready() const;
+    bool feed_ragged(const RaggedItem* items, int count, std::string& err);
     /// The chunked prompt path's chunk (0: windows), and the split's pipeline stages (its groups of GPUs, one after
     /// another): a read of that many chunks keeps them all busy - --parallel's prompt pieces are that many chunks.
     int prompt_chunk() const;
@@ -310,6 +321,13 @@ public:
     /// Stop does, but keeps the chunks read - feed() / feed_mark() return true having taken fed() of their tokens (the
     /// rest a later feed's; feed_mark's checkpoint then not kept).  Not on a run that goes layer by layer.
     void set_yield(std::function<bool()> f);
+    /// DS4_LAYER_YIELD=N (opt-in, one GPU or pure layer-split): while a run of chunks goes through the layers and
+    /// `wants` is true, the chunks wait after every N-th layer (and cooperatively at cross-GPU waits) while `run`
+    /// runs the other conversations' round, then the chunks go on.  `run` must leave the bound conversation as it
+    /// found it and start no run of chunks.  nullptr: off.
+    void set_between(std::function<bool()> wants, std::function<void()> run);
+    /// True when conversation `seq` can grow by `margin` tokens without triggering elastic KV VMM growth.
+    bool kv_has_room(int seq, int margin = 32) const;
     int fed() const;   // the tokens the last feed() / feed_mark() took (all of them unless a yield)
     /// A request starts (before its prompt): DISK_SKIP_AUTO may switch back on here, never mid-answer.
     void begin_request();

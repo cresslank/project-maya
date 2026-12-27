@@ -68,6 +68,8 @@
 #include "ds4_cpu_ccd0.hpp"
 #include "ds4_pool.hpp"
 #include "ds4_path_policy.hpp"
+#include "ds4_layer_yield_state.hpp"
+#include "ds4_ragged_plan.hpp"
 #include "ds4_yoco_plan.hpp"
 #include "ds4_place.hpp"
 #include "ds4_rc_state.hpp"
@@ -1455,9 +1457,17 @@ struct Src {
     uint8_t* x_stage1 = nullptr;
     unsigned* x_flag1 = nullptr;
     unsigned* x_ack = nullptr;
+    // DS4_LAYER_YIELD: dedicated decode staging during between-layer rounds so prefill slot 0 (x_stage/x_flag) is untouched
+    uint8_t* x_stage_ly = nullptr;
+    unsigned* x_flag_ly = nullptr;
     std::vector<int> readers;
     uint8_t* stage(int slot) const { return slot ? x_stage1 : x_stage; }
     unsigned* flag(int slot) const { return slot ? x_flag1 : x_flag; }
+    uint8_t* dec_stage(bool ly) const { return (ly && x_stage_ly != nullptr) ? x_stage_ly : x_stage; }
+    size_t dec_ik_off(bool ly, size_t xcap, size_t ckv_b) const {
+        return ((ly && x_stage_ly != nullptr) ? (size_t) kWin : xcap) * ckv_b;
+    }
+    unsigned* dec_flag(bool ly) const { return (ly && x_flag_ly != nullptr) ? x_flag_ly : x_flag; }
 };
 
 // a host thread that enqueues one device's work (threads mode)
@@ -1740,6 +1750,180 @@ struct Model::Impl {
     // a Stop, but the chunks before it stay read - feed() returns true with fed() the tokens it took.  One GPU too ends
     // at a chunk there, never mid-chunk (halt_now), unless a Stop follows
     std::function<bool()> yield_to;
+    // DS4_LAYER_YIELD=N (Model::set_between): chunks wait after every N-th layer (and cooperatively at cross-GPU
+    // waits) while the main thread runs the other conversations' round - one GPU or pure layer-split (nm==1, !back)
+    // on the flow, no Engram prefetch; a chunk on borrowed slots holds their experts on the CPU lane for the round
+    std::function<bool()> between_wants;
+    std::function<void()> between_run;
+    const int layer_yield = [] {
+        const char* v = ds4_env("DS4_LAYER_YIELD");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    const double layer_yield_ms = [] {
+        const char* v = ds4_env("DS4_LAYER_YIELD_MS");
+        return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+    }();
+    double ly_last = 0.0;
+    bool ly_run = false;
+    bool ly_between = false;
+    bool ly_said = false;
+    LayerYieldBarrier ly_barrier;
+    std::vector<std::future<void>*> ly_eg;
+    std::vector<std::unique_ptr<Worker>> ly_workers;
+    std::vector<float> ly_saved_taps;
+    // Ragged multi-sequence prefill (Model::feed_ragged, MAYA_DS4_RAGGED_PREFILL=1)
+    struct RaggedSlice {
+        int seq = 0, off = 0, n = 0;
+        int64_t p0 = 0;
+        bool want_logits = false;
+        int snap_slot = -1, snap_ix = -1;
+        int tap_off = 0, tap_nr = 0, logit_row = -1;
+    };
+    struct RaggedRun {
+        bool active = false;
+        int T_total = 0, n_logit_items = 0, tap_total = 0;
+        std::vector<RaggedSlice> slices;
+        std::vector<int32_t> flat_toks;
+    };
+    RaggedRun ragged;
+    float* h_taps_rag = nullptr;
+    size_t h_taps_rag_cap = 0;
+    std::vector<int32_t>& seq_toks_mut(int s) { return s == sq_bound ? toks : sqs[(size_t) s].toks; }
+    std::vector<int32_t>& seq_ctoks_mut(int s) { return s == sq_bound ? ctoks : sqs[(size_t) s].ctoks; }
+    const std::vector<int32_t>& seq_ctoks_ref(int s) const { return s == sq_bound ? ctoks : sqs[(size_t) s].ctoks; }
+    int64_t& seq_pos_mut(int s) { return s == sq_bound ? pos : sqs[(size_t) s].pos; }
+    struct Check;
+    Check* seq_ck_mut(int s) { return s == sq_bound ? ck : sqs[(size_t) s].ck; }
+    bool& seq_dirty_mut(int s) { return s == sq_bound ? state_dirty : sqs[(size_t) s].state_dirty; }
+    bool& seq_slot_held_mut(int s) { return s == sq_bound ? slot_held : sqs[(size_t) s].slot_held; }
+    bool ragged_ready() const {
+        if (chunk <= 0 || lend_broken || is_drain_broken() || yc_active || part_srv || part_link() || sqs.empty())
+            return false;
+        for (int il = 0; il < g.nl; ++il)
+            if (L[(size_t) il].nm != 1 || L[(size_t) il].back) return false;
+        for (size_t di = 0; di < devs.size(); ++di)
+            if (di >= chunks.size() || chunks[di] == nullptr) return false;
+        return true;
+    }
+    void ly_setup(bool disallowed) {
+        ly_run = false;
+        if (layer_yield <= 0 || !between_run || !between_wants || disallowed) return;
+        const char* why = nullptr;
+        for (int il = 0; il < g.nl && why == nullptr; ++il) {
+            if (L[(size_t) il].nm != 1) why = "pure layer-split only (nm == 1)";
+            else if (L[(size_t) il].back) why = "no n@g back-split layers";
+        }
+        for (size_t di = 0; di < devs.size() && why == nullptr; ++di) {
+            if (di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->flow)
+                why = "the flow only (DS4_FLOW_COPY_DMA)";
+        }
+        if (why == nullptr && lent && !lend_holdable())
+            why = "a chunk on borrowed expert slots the CPU lane cannot take for a round (an EXL3 pack's)";
+        if (why == nullptr && eg_pf != nullptr)
+            why = "with the Engram prefetch running";
+        if (why != nullptr) {
+            if (!ly_said) {
+                std::fprintf(stderr, "ds4: DS4_LAYER_YIELD=%d not used for this run: %s\n", layer_yield, why);
+                ly_said = true;
+            }
+            return;
+        }
+        ly_barrier.reset(devs.size());
+        ly_eg.assign(devs.size(), nullptr);
+        ly_run = true;
+        ly_last = now_ms();
+    }
+    bool layer_park(int di, cudaStream_t s, std::string& err) {
+        if (di < 0 || (size_t) di >= devs.size()) return true;
+        CK(cudaSetDevice(devs[(size_t) di].id));
+        CK(cudaStreamSynchronize(s));
+        if ((size_t) di < chunks.size() && chunks[(size_t) di] != nullptr && chunks[(size_t) di]->cs != nullptr)
+            CK(cudaStreamSynchronize(chunks[(size_t) di]->cs));
+        if ((size_t) di < ly_eg.size() && ly_eg[(size_t) di] != nullptr && ly_eg[(size_t) di]->valid())
+            ly_eg[(size_t) di]->wait();
+        const bool ok = ly_barrier.park(di, [&] { return chunk_sig.is_aborted(); });
+        if (!ok) {
+            err = chunk_sig.abort_reason();
+            return false;
+        }
+        return true;
+    }
+    bool layer_pause(int di, cudaStream_t s, int il, std::string& err) {
+        if (!ly_run || layer_yield <= 0 || (il + 1) % layer_yield != 0 ||
+            !ly_barrier.req.load(std::memory_order_acquire))
+            return true;
+        return layer_park(di, s, err);
+    }
+    bool ly_wait_flags(int di, cudaStream_t s, unsigned* flags, int n, int stride, unsigned seq, std::string& err) {
+        if (!ly_run || flags == nullptr || n <= 0) {
+            if (!chunk_sig.register_wait(flags, n, stride, seq)) {
+                err = chunk_sig.abort_reason();
+                return false;
+            }
+            return true;
+        }
+        static const int64_t timeout_ms = [] {
+            const char* v = std::getenv("DS4_XFER_TIMEOUT_S");
+            const int s_val = (v != nullptr && *v != '\0') ? std::atoi(v) : 600;
+            return s_val > 0 ? (int64_t) s_val * 1000 : 0;
+        }();
+        bool timed_out = false;
+        const bool ok = ly_cooperative_wait(
+            [flags](int off) { return ds4_flag_load_acquire(flags + off); },
+            n, stride, seq, ly_barrier.req, timeout_ms,
+            [&] { return layer_park(di, s, err); },
+            [&] { return chunk_sig.is_aborted(); },
+            [] { ds4_state_relax(); },
+            timed_out);
+        if (!ok) {
+            if (timed_out) {
+                chunk_sig.timed_out.store(true, std::memory_order_release);
+                std::fprintf(stderr, "ds4: chunk hand-off timed out after %lld ms waiting for %u\n",
+                             (long long) timeout_ms, seq);
+                chunk_sig.abort_and_wake();
+                ly_barrier.notify_all();
+            }
+            if (err.empty()) err = chunk_sig.abort_reason();
+            return false;
+        }
+        return true;
+    }
+    bool ly_run_between_round() {
+        const bool any_parked = ly_barrier.request_and_wait(
+            [&](size_t di) { return workers[di]->idle(); },
+            [&] { return any_run_abort_signal(); });
+        if (any_parked) {
+            main_at.store("a run of chunks: paused between layers, the other answers' round",
+                          std::memory_order_relaxed);
+            const int nl = n_logits;
+            const bool saved_taps_dev = taps_on_dev;
+            const size_t taps_n = (g.n_mtp > 0 && h_taps != nullptr)
+                                      ? (size_t) tap_cap * g.d_targets.size() * (size_t) g.dim
+                                      : 0u;
+            if (taps_n > 0) {
+                ly_saved_taps.resize(taps_n);
+                std::memcpy(ly_saved_taps.data(), h_taps, taps_n * sizeof(float));
+            }
+            const bool held = hold_lent("for a round between layers");
+            ly_between = true;
+            if (!lent || (held && !lend_broken)) between_run();
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (cudaSetDevice(devs[di].id) == cudaSuccess) {
+                    (void) cudaStreamSynchronize(devs[di].st);
+                    if (devs[di].st2 != nullptr) (void) cudaStreamSynchronize(devs[di].st2);
+                }
+            }
+            ly_between = false;
+            if (held) lend_unhold();
+            if (taps_n > 0) std::memcpy(h_taps, ly_saved_taps.data(), taps_n * sizeof(float));
+            taps_on_dev = saved_taps_dev;
+            n_logits = nl;
+            ly_last = now_ms();
+            main_at.store("a run of chunks: waiting for the devices", std::memory_order_relaxed);
+        }
+        ly_barrier.release_and_wait();
+        return any_parked;
+    }
     // a run a yield may end: no device starts chunk k before chunk k - (the stages + kYieldSlack) is through every
     // layer - the stages all still busy, and the chunks a yield waits for no more than that (a device's host otherwise
     // runs chunks ahead of its GPU, and its stage ahead of the next: a yield's cut came 5 chunks past the done ones)
@@ -1752,6 +1936,7 @@ struct Model::Impl {
     bool halt_now() const { return admission.halt_now(devs.size()); }
     void abort_run_waits() {
         chunk_sig.abort_and_wake();
+        ly_barrier.notify_all();
         for (auto& G : groups) {
             if (G.cpre) {
                 G.cpre->sync.mark_abort();
@@ -1765,6 +1950,7 @@ struct Model::Impl {
     }
     void wake_aborted_waits() {
         chunk_sig.wake_if_aborted();
+        if (chunk_sig.is_aborted()) ly_barrier.notify_all();
         for (auto& G : groups) {
             if (G.hred) G.hred->wake_aborted();
             if (G.ix_sync) G.ix_sync->wake_if_aborted(G.ix_flag, G.ix_ack, G.arb.nm);
@@ -3784,8 +3970,11 @@ struct Model::Impl {
         eg_io.clear_pinned_scales();
         eg_lru.close();
         for (auto& w : workers) w->stop();
+        for (auto& w : ly_workers)
+            if (w) w->stop();
         // Drain CpuPrefill and HostReducer cleanly BEFORE releasing either's shared buffers.
         chunk_sig.abort_and_wake();
+        ly_barrier.notify_all();
         for (auto& G : groups) {
             if (G.cpre) {
                 G.cpre->sync.mark_abort();
@@ -3989,6 +4178,11 @@ struct Model::Impl {
     // whatever else the launch holds, and a row left out is not touched
     void ablate(const Dev& d, float* y, int T, const WinPlan& wp, cudaStream_t s, int mi) const {
         if (d.abl_r == nullptr || abl_on.empty()) return;
+        if (ragged.active && wp.nrow == 0) {
+            for (const RaggedSlice& sl : ragged.slices)
+                if (abl_row(sl.seq)) project_out(y + (size_t) sl.off * g.dim, d.abl_r, abl_scale, g.dim, sl.n, s);
+            return;
+        }
         if (wp.nrow <= 0 || wp.nrow != T) {
             if (!abl_on[(size_t) abl_seq()]) return;
             if (maya::ablcap::on()) {   // (a fitting run: read out; in a TP group, only the lead captures)
@@ -7450,10 +7644,16 @@ struct Model::Impl {
                 (!hmap(sr.x_stage1, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag1, 32, err) ||
                  !hmap(sr.x_ack, (size_t) 2 * devs.size() * 32, err)))
                 return false;
+            if (sr.remote && chunk > 0 &&
+                (!hmap(sr.x_stage_ly, (size_t) kWin * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag_ly, 32, err)))
+                return false;
             const int sg = L[(size_t) sr.layer].grp;
             for (size_t di = 0; di < devs.size(); ++di)
                 if ((sr.ckv[di] != nullptr || sr.ik[di] != nullptr) && devs[di].grp != sg) sr.readers.push_back((int) di);
         }
+        if (layer_yield > 0)
+            std::fprintf(stderr, "ds4: layer yield: every %d layer(s), min %.0f ms between rounds (MAYA_DS4_LAYER_YIELD)\n",
+                         layer_yield, layer_yield_ms);
         for (Group& G : groups) {
             G.ar.nm = (int) G.mem.size();
             G.ar.slots = 4;
@@ -17113,6 +17313,16 @@ struct Model::Impl {
         return n_pos;
     }
 
+    bool kv_has_room(int s, int margin = 32) const {
+#if !defined(MAYA_USE_HIP)
+        if (!kv_elastic || s < 0 || (size_t) s >= kv_seq_mapped_toks.size()) return true;
+        return seq_pos(s) + margin <= kv_seq_mapped_toks[(size_t) s];
+#else
+        (void) s;
+        (void) margin;
+        return true;
+#endif
+    }
     bool ensure_kv_mapped(int s, int64_t need_pos, std::string& err) {
 #if !defined(MAYA_USE_HIP)
         if (!kv_elastic || s < 0 || (size_t) s >= kv_seq_mapped_toks.size()) return true;
@@ -17133,6 +17343,10 @@ struct Model::Impl {
             total_need += need_chunks[di];
         }
         if (total_need > 0) {
+            if (ly_between) {
+                err = "elastic KV growth deferred during layer yield";
+                return false;
+            }
             struct Unflush {
                 std::atomic<bool>& f;
                 ~Unflush() { f.store(false, std::memory_order_release); }
@@ -18487,6 +18701,57 @@ struct Model::Impl {
         embed(c.emb, T, c.h, D, H, s);
         return true;
     }
+    bool upload_chunk_embed_ragged(Chunk& c, int slot, const int32_t* flat_toks, int T, int D, int H, cudaStream_t s,
+                                   std::string& err) {
+        (void) err;
+        const size_t row_b = (size_t) D * 2;
+        const size_t cap_b = (size_t) c.C * row_b;
+        const bool try_dedup = T >= 128 && cap_b >= (size_t) T * 4 + 256;
+        if (try_dedup) {
+            int hsz = 256;
+            while (hsz < T * 2) hsz <<= 1;
+            const int hmask = hsz - 1;
+            std::vector<int> hkey((size_t) hsz, -1), hval((size_t) hsz, 0), tmap((size_t) T);
+            std::vector<const uint16_t*> urows;
+            urows.reserve((size_t) T);
+            const int max_u = (T * 4) / 5;
+            bool ok = true;
+            for (int t = 0; t < T; ++t) {
+                const int tk = flat_toks[t];
+                int slot_h = (int) (((uint32_t) tk * 2654435761u) >> 16) & hmask;
+                while (hkey[(size_t) slot_h] != -1 && hkey[(size_t) slot_h] != tk) slot_h = (slot_h + 1) & hmask;
+                if (hkey[(size_t) slot_h] == tk) {
+                    tmap[(size_t) t] = hval[(size_t) slot_h];
+                } else {
+                    const int u = (int) urows.size();
+                    if (u > max_u) { ok = false; break; }
+                    hkey[(size_t) slot_h] = tk;
+                    hval[(size_t) slot_h] = u;
+                    urows.push_back(embed_pinned + (size_t) tk * D);
+                    tmap[(size_t) t] = u;
+                }
+            }
+            const size_t u_cnt = urows.size();
+            const size_t map_off = ((u_cnt * row_b) + 255u) & ~(size_t) 255u;
+            const size_t tot_b = map_off + (size_t) T * 4;
+            if (ok && u_cnt > 0 && tot_b <= cap_b) {
+                uint8_t* hbuf = reinterpret_cast<uint8_t*>(c.emb_host[slot]);
+                for (size_t u = 0; u < u_cnt; ++u) std::memcpy(hbuf + u * row_b, urows[u], row_b);
+                std::memcpy(hbuf + map_off, tmap.data(), (size_t) T * 4);
+                CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], tot_b, cudaMemcpyHostToDevice, s));
+                CK(cudaEventRecord(c.emb_ev[slot], s));
+                const int* d_map = reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(c.emb) + map_off);
+                embed_indexed(c.emb, d_map, T, c.h, D, H, s);
+                return true;
+            }
+        }
+        for (int t = 0; t < T; ++t)
+            std::memcpy(c.emb_host[slot] + (size_t) t * D, embed_pinned + (size_t) flat_toks[t] * D, row_b);
+        CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * row_b, cudaMemcpyHostToDevice, s));
+        CK(cudaEventRecord(c.emb_ev[slot], s));
+        embed(c.emb, T, c.h, D, H, s);
+        return true;
+    }
     bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
     int32_t ctok(int64_t p, int tk) const {
@@ -18803,6 +19068,15 @@ struct Model::Impl {
         EgBatch b;
         eg_issue(p0, T, only, dst, b, account);
         eg_finish(b, account);
+    }
+    void engram_rows_ragged(int only, uint8_t* dst, bool account = true) {
+        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
+        for (const RaggedSlice& sl : ragged.slices) {
+            EgBatch b;
+            eg_issue(sl.p0, sl.n, only, dst + (size_t) sl.off * eg_per, b, account, true, false, nullptr,
+                     seq_ctoks_ref(sl.seq).data(), 0);
+            eg_finish(b, account);
+        }
     }
 
     // ---- the CPU lane: a window's routed experts that live on the host, as entries (an expert and up to 8 of its
@@ -21455,6 +21729,7 @@ struct Model::Impl {
         tick_jobs.clear();
     }
     void cache_tick(int T) {
+        if (ly_between) return;
         tick_begin();
         rc_tick(true, T);
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -30746,8 +31021,10 @@ struct Model::Impl {
             }
             return true;
         };
+        const bool ragged_on = ragged.active && nm == 1 && !kv_only;
         auto cache_attn_weights = [&](size_t off_start) {
-            if (!(attn_w_cache && NHL > 0 && attn_slabs.size() > 1 && OG <= 16)) return;
+            if (!(attn_w_cache && NHL > 0 && (attn_slabs.size() > 1 || (ragged_on && ragged.slices.size() > 1)) && OG <= 16))
+                return;
             if (!can_cache_mat_f16(l.wq_b) || !can_cache_mat_f16(l.wo_b)) return;
             for (int gi = 0; gi < OG; ++gi)
                 if (!can_cache_mat_f16(l.wo_a[gi])) return;
@@ -30890,7 +31167,286 @@ struct Model::Impl {
         };
         int start_asi = 0, start_a0 = 0;
         bool slab0_ar_fused = true;
-        if (xlayer_active) {
+        if (ragged_on) {
+            // Ragged multi-sequence prefill: shared flat [0..T) dense/HC/Engram-GPU/QKV/router/MoE pass,
+            // per-sequence ring, compressor, indexer, sparse attention, and remote KV staging.
+            if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err, nullptr, l.hca_fn16)) return false;
+            hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
+            if (!c.x_pre_valid) hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s, c.x16);
+            c.x_pre_valid = false;
+            if (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
+                !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err))
+                return false;
+            if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
+            if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
+            prof_mark(d, 4, true);
+            Finish fq;
+            fq.w = l.q_norm;
+            fq.eps = g.eps;
+            finish(c.qr, T, g.q_lora, g.q_lora, fq, s);
+            x3::rows_f16(c.qr, g.q_lora, nullptr, T, g.q_lora, c.qr16, s);
+            cache_attn_weights(0);
+            if (l.ratio > 0 && l.ix_src) {
+                if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
+                               1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), c.iw, 64, err))
+                    return false;
+            }
+            const long long ss = (long long) o.max_context + 64;
+            static const bool ai_run = [] {
+                const char* e = std::getenv("DS4_AI_RUN");
+                return e == nullptr || *e == 0 || std::atoi(e) != 0;
+            }();
+            int rag_ng = 0;
+            for (const RaggedSlice& sl : ragged.slices) {
+                const AttnSeq A = attn_seq(L0, mi, sl.seq);
+                const int off = sl.off, Ti = sl.n;
+                const int64_t p0_i = sl.p0;
+                ring_to_ext(A.win, c.ext, p0_i, g.win, HD, s);
+                Finish fk;
+                fk.w = l.kv_norm;
+                fk.eps = g.eps;
+                fk.rd = g.rd;
+                fk.pos = (int) p0_i;
+                fk.freqs = freqs;
+                fk.quant = 1;
+                fk.dst = c.ext + (size_t) g.win * HD;
+                fk.dst_stride = HD;
+                finish(c.kvr + (size_t) off * HD, Ti, HD, HD, fk, s);
+                if (sl.snap_ix >= 0 && mi == 0 && L0.snap_win[sl.snap_ix] != nullptr) {
+                    uint8_t* sw = L0.snap_win[sl.snap_ix];
+                    CK(cudaMemcpyAsync(sw, A.win, (size_t) g.win * win_rb(), cudaMemcpyDeviceToDevice, s));
+                    if (Ti > 1) ext_to_ring(c.ext, sw, p0_i, g.win, Ti - 1, HD, s, nullptr);
+                }
+                ext_to_ring(c.ext, A.win, p0_i, g.win, Ti, HD, s, nullptr);
+                const uint8_t* sl_ckv = nullptr;
+                if (l.ratio > 0) {
+                    Src& sr = srcs[(size_t) l.src];
+                    const int R = l.ratio;
+                    const int64_t g_first = p0_i / R, g_end = (p0_i + Ti) / R;
+                    const int ng = (int) std::max<int64_t>(0, g_end - g_first);
+                    const float* latent = c.latent;
+                    if (l.kv_src) {
+                        if (R == 1) {
+                            Finish fc;
+                            fc.w = l.c_norm;
+                            fc.eps = g.eps;
+                            finish(c.ckr + (size_t) off * HD, Ti, HD, HD, fc, s);
+                            latent = c.ckr + (size_t) off * HD;
+                        } else {
+                            if (sl.snap_ix >= 0 && mi == 0 && L0.snap_kv[sl.snap_ix] != nullptr) {
+                                float* skv = L0.snap_kv[sl.snap_ix];
+                                float* ssc = L0.snap_sc[sl.snap_ix];
+                                const int64_t ps = p0_i + Ti - 1;
+                                for (int slot_r = 0; slot_r < R; ++slot_r) {
+                                    const int64_t q = ps - 1 - (((ps - 1 - slot_r) % R) + R) % R;
+                                    const float* kv = q >= p0_i ? c.ckr + (size_t) (off + (q - p0_i)) * HD
+                                                                : A.c_kv + (size_t) slot_r * HD;
+                                    const float* sc = q >= p0_i ? c.cgr + (size_t) (off + (q - p0_i)) * HD
+                                                                : A.c_score + (size_t) slot_r * HD;
+                                    CK(cudaMemcpyAsync(skv + (size_t) slot_r * HD, kv, (size_t) HD * 4,
+                                                       cudaMemcpyDeviceToDevice, s));
+                                    CK(cudaMemcpyAsync(ssc + (size_t) slot_r * HD, sc, (size_t) HD * 4,
+                                                       cudaMemcpyDeviceToDevice, s));
+                                }
+                            }
+                            compress_win(c.ckr + (size_t) off * HD, c.cgr + (size_t) off * HD, A.c_kv, A.c_score, R,
+                                         (int) p0_i, Ti, HD, l.c_norm, g.eps, c.latent, s);
+                        }
+                    }
+                    const int clen_max = (int) ((p0_i + Ti) / R);
+                    if (l.ix_src) {
+                        uint8_t* ik_dev = (*A.ik)[(size_t) l.dev];
+                        if (l.owns_k && ng > 0) {
+                            x3::rows_f16(latent, HD, nullptr, ng, HD, c.lat16, s);
+                            if (!gemm(d, c, l.i_wk, c.lat16, HD, ng, c.ikr, g.ix_hd, 0.0f, err)) return false;
+                            Finish fi;
+                            fi.w = l.ik_norm;
+                            fi.eps = g.eps;
+                            fi.rd = g.rd;
+                            fi.pos = (int) (g_first * R);
+                            fi.pos_step = R;
+                            fi.freqs = freqs;
+                            fi.quant = 3;
+                            fi.pdst = ik_dev + (size_t) g_first * ik_rb();
+                            fi.pdst_stride = (long long) ik_rb();
+                            finish(c.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
+                        }
+                        if (clen_max > 0) {
+                            long long ssr = ss;
+                            int air = c.AI;
+                            if (ai_run) {
+                                long long keys = (long long) clen_max + 1;
+                                if (l.uses_cand) keys = std::max<long long>(keys, (long long) g.cand_topk * g.cand_blk);
+                                ssr = std::min<long long>(ss, (keys + 64 + 63) / 64 * 64);
+                                air = (int) std::min<long long>(
+                                    c.AIM, std::max<long long>(c.AI, (long long) c.AI * ss / ssr / 32 * 32));
+                            }
+                            uint16_t* iwqb_16 = nullptr;
+                            if (Ti > air && c.w16 != nullptr && can_cache_mat_f16(l.i_wq_b) &&
+                                (size_t) l.i_wq_b.k * (size_t) l.i_wq_b.n <= c.w16_elems &&
+                                reconstruct_cache_mat_f16(l.i_wq_b, 0, l.i_wq_b.n, c.w16, s)) {
+                                iwqb_16 = c.w16;
+                            }
+                            for (int a0 = 0; a0 < Ti; a0 += air) {
+                                const int na = std::min(air, Ti - a0);
+                                const int64_t pa = p0_i + a0;
+                                const int row0 = off + a0;
+                                if (iwqb_16 != nullptr) {
+                                    if (!gemm_cached(iwqb_16, l.i_wq_b.k, l.i_wq_b.n,
+                                                     c.qr16 + (size_t) row0 * g.q_lora, g.q_lora, na, c.iq,
+                                                     g.ix_heads * g.ix_hd))
+                                        return false;
+                                } else if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) row0 * g.q_lora, g.q_lora, na, c.iq,
+                                                 g.ix_heads * g.ix_hd, 0.0f, err))
+                                    return false;
+                                Finish fi;
+                                fi.rd = g.rd;
+                                fi.pos = (int) pa;
+                                fi.vpp = g.ix_heads;
+                                fi.freqs = freqs;
+                                fi.quant = 3;
+                                finish(c.iq, na * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
+                                Rows lim;
+                                lim.gen = 1;
+                                lim.p0 = pa;
+                                lim.R = R;
+                                lim.kcap = g.ix_topk;
+                                lim.ccap = g.cand_topk;
+                                lim.blk = std::max(1, g.cand_blk);
+                                const int nlast = (int) ((pa + na) / R);
+                                int* tk = c.topk + (size_t) row0 * topk_stride();
+                                int* cd = c.cand + (size_t) row0 * cand_stride();
+                                const float* iw = c.iw + (size_t) row0 * 64;
+                                if (nlast <= 0) continue;
+                                if (l.uses_cand && (nlast + g.cand_blk - 1) / g.cand_blk > g.cand_topk) {
+                                    Rows cl = lim;
+                                    cl.gen = 2;
+                                    index_score(c.iq, iw, ik_dev, g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
+                                                cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ssr, s);
+                                    Rows tr = lim;
+                                    tr.gen = 3;
+                                    topk(c.scores, ssr, na, tr, cd, (int) cand_stride(), g.cand_blk, tk,
+                                         (int) topk_stride(), s);
+                                } else {
+                                    index_score(c.iq, iw, ik_dev, g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1, lim,
+                                                c.scores, ssr, s);
+                                    if (l.cand_src) {
+                                        Rows cr = lim;
+                                        cr.kcap = g.cand_topk;
+                                        cand_blocks(c.scores, ssr, na, cr, g.cand_blk, c.bm, (long long) bm_stride(),
+                                                    cd, (int) cand_stride(), s);
+                                    }
+                                    topk(c.scores, ssr, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
+                                }
+                            }
+                        }
+                    }
+                    if (l.kv_src && ng > 0) {
+                        uint8_t* ckv_dev = (*A.ckv)[(size_t) l.dev];
+                        Finish fc;
+                        fc.rd = g.rd;
+                        fc.pos = (int) (g_first * R);
+                        fc.pos_step = R;
+                        fc.freqs = freqs;
+                        fc.quant = 2;
+                        fc.pdst = ckv_dev + (size_t) g_first * ckv_rb();
+                        fc.pdst_stride = (long long) ckv_rb();
+                        finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
+                        if (mi == 0 && sr.remote) {
+                            CK(cudaMemcpyAsync(sr.stage(0) + (size_t) rag_ng * ckv_rb(), fc.pdst,
+                                               (size_t) ng * ckv_rb(), cudaMemcpyDeviceToHost, s));
+                            if (l.owns_k && (*A.ik)[(size_t) l.dev] != nullptr)
+                                CK(cudaMemcpyAsync(sr.stage(0) + x_cap() * ckv_rb() + (size_t) rag_ng * ik_rb(),
+                                                   (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb(),
+                                                   (size_t) ng * ik_rb(), cudaMemcpyDeviceToHost, s));
+                            rag_ng += ng;
+                        }
+                    }
+                    sl_ckv = (*A.ckv)[(size_t) l.dev];
+                }
+                prof_mark(d, 5, true);
+                if (NHL == 0) {
+                    CK(cudaMemsetAsync(c.acc + (size_t) off * D, 0, (size_t) Ti * D * sizeof(*c.acc), s));
+                    continue;
+                }
+                const int per = HQ / OG;
+                const bool woa_contig = woa_contig_on() && OG > 1 && (NHL % OG) == 0 && per == (NHL / OG) * HD;
+                const int woa_ldx = woa_contig ? per : HQ;
+                for (int a0 = 0; a0 < Ti; a0 += c.A) {
+                    const int na = std::min(c.A, Ti - a0);
+                    const int row0 = off + a0;
+                    const bool wmma_slab = na > kAttnScratchT && sparse_attn_wmma_ready(NHL, HD);
+                    if (wq_b_16 != nullptr) {
+                        if (!gemm_cached(wq_b_16, l.wq_b.k, l.wq_b.n, c.qr16 + (size_t) row0 * g.q_lora, g.q_lora, na,
+                                         c.q, HQ))
+                            return false;
+                    } else if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) row0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err))
+                        return false;
+                    Finish fr;
+                    fr.rd = g.rd;
+                    fr.pos = (int) (p0_i + a0);
+                    fr.vpp = NHL;
+                    fr.freqs = freqs;
+                    finish(c.q, na * NHL, HD, HD, fr, s);
+                    prof_mark(d, 6, true);
+                    AttnRows ar;
+                    ar.gen = 1;
+                    ar.p0 = p0_i;
+                    ar.t0 = a0;   // slice-local offset into c.ext
+                    ar.win = g.win;
+                    ar.R = l.ratio;
+                    ar.kcap = g.ix_topk;
+                    Finish fo;
+                    fo.rd = g.rd;
+                    fo.pos = (int) (p0_i + a0);
+                    fo.vpp = NHL;
+                    fo.freqs = freqs;
+                    fo.inverse = 1;
+                    fo.quant = 1;
+                    fo.dst = c.o16;
+                    fo.dst_stride = HD;
+                    fo.dst_f16 = 1;
+                    fo.dst_og = woa_contig ? OG : 0;
+                    bool fo_done = false;
+                    const bool try_fuse_o = o_f16_fused_on() && (wmma_slab || (na > kAttnScratchT && !woa_contig));
+                    sparse_attn(c.q, c.ext, sl_ckv, c.topk + (size_t) row0 * topk_stride(), (int) topk_stride(), ar,
+                                l.sink, NHL, HD, na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4,
+                                na > kAttnScratchT ? kAttnWmma : 0, &d.attn_scr, try_fuse_o ? &fo : nullptr,
+                                try_fuse_o ? &fo_done : nullptr, nullptr);
+                    prof_mark(d, 7, true);
+                    if (!fo_done) finish(c.o, na * NHL, HD, HD, fo, s);
+                    const bool f16_oa = attn_f16_out && wo_a_16[0] != nullptr;
+                    for (int gi = 0; gi < OG; ++gi) {
+                        const uint16_t* ox =
+                            woa_contig ? c.o16 + (size_t) gi * na * per : c.o16 + (size_t) gi * per;
+                        if (f16_oa && wo_a_16[gi] != nullptr) {
+                            if (!gemm_cached_f16(wo_a_16[gi], l.wo_a[gi].k, l.wo_a[gi].n, ox, woa_ldx, na,
+                                                 c.oa16 + (size_t) gi * g.o_lora, OG * g.o_lora))
+                                return false;
+                        } else if (wo_a_16[gi] != nullptr) {
+                            if (!gemm_cached(wo_a_16[gi], l.wo_a[gi].k, l.wo_a[gi].n, ox, woa_ldx, na,
+                                             c.oa + (size_t) gi * g.o_lora, OG * g.o_lora))
+                                return false;
+                        } else if (!gemm(d, c, l.wo_a[gi], ox, woa_ldx, na, c.oa + (size_t) gi * g.o_lora,
+                                         OG * g.o_lora, 0.0f, err))
+                            return false;
+                    }
+                    if (!f16_oa) x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
+                    if (wo_b_16 != nullptr) {
+                        if (!gemm_cached(wo_b_16, l.wo_b.k, l.wo_b.n, c.oa16, OG * g.o_lora, na,
+                                         c.acc + (size_t) row0 * D, D))
+                            return false;
+                    } else if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) row0 * D, D, 0.0f, err))
+                        return false;
+                    prof_mark(d, 1, true);
+                }
+            }
+            if (l.ratio > 0 && l.kv_src && mi == 0 && srcs[(size_t) l.src].remote && rag_ng > 0)
+                set_flag_dma(srcs[(size_t) l.src].flag(0), wp.win, s);
+            start_asi = (int) attn_slabs.size();
+            start_a0 = T;
+            slab0_ar_fused = false;
+        } else if (xlayer_active) {
             // Cross-layer MoE tail AR overlap: while previous layer's MoE Slab 1 AR [t_pre, T) completes on c.ar_s,
             // execute this layer's front [0, t_pre) projections + attention weight cache + Attention Slab 0 on s!
             const int t_pre = c.prev_moe_split, t_rem = T - t_pre;
@@ -31286,10 +31842,7 @@ struct Model::Impl {
                     if (wp.k >= 2)
                         for (int r : sr.readers) {
                             unsigned* ap = sr.x_ack + ((size_t) slot * devs.size() + (size_t) r) * 32;
-                            if (!chunk_sig.register_wait(ap, 1, 32, wp.win - 2)) {
-                                err = chunk_sig.abort_reason();
-                                return false;
-                            }
+                            if (!ly_wait_flags(l.dev, s, ap, 1, 32, wp.win - 2, err)) return false;
                             wait_flags_dma(ap, 1, 32, wp.win - 2, s);
                         }
                     Xfer x;
@@ -32027,7 +32580,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3, true);
             kick(s);
-            return true;
+            return layer_pause(l.dev, s, L0.il, err);
         }
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
         // in shares between them (the device works while the copies run)
@@ -32770,6 +33323,14 @@ struct Model::Impl {
                                            (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, s));
                         CK(cudaStreamSynchronize(s));
                     }
+                } else if (last_k && ragged.active && ragged.n_logit_items > 0) {
+                    for (const RaggedSlice& sl_r : ragged.slices) {
+                        if (!sl_r.want_logits) continue;
+                        const int lr = sl_r.off + sl_r.n - 1;
+                        hc_pre_norm(c.h + (size_t) lr * H * D, c.pre + (size_t) lr * 8, d.norm_w, D, H, 1, g.eps,
+                                    d.x + (size_t) sl_r.logit_row * D, s);
+                    }
+                    if (!head_share(d, d.mi, d.x, ragged.n_logit_items, err)) return false;
                 } else if (last_k && n_logits > 0) {   // (the last rows' logits, into the window path's buffers)
                     const int t0 = T - n_logits;
                     hc_pre_norm(c.h + (size_t) t0 * H * D, c.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, s);
@@ -32997,7 +33558,10 @@ struct Model::Impl {
                 }
             for (int li : egs) {
                 if (eg_pf != nullptr) eg_pf->wait_unit(li, k);
-                engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[sl] + (size_t) li * c.C * eg_per);
+                if (ragged.active)
+                    engram_rows_ragged(li, c.eg_host[sl] + (size_t) li * c.C * eg_per);
+                else
+                    engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[sl] + (size_t) li * c.C * eg_per);
                 if (eg_pf != nullptr) eg_pf->finish_unit(li, k);
                 if (li < 8) c.eg_layer_seq[sl][li].store(run.seq[(size_t) k], std::memory_order_release);   // (DS4_EG_LATE)
             }
@@ -33016,6 +33580,33 @@ struct Model::Impl {
         // taken (or that there were none)
         const auto take_src_on = [&](int sidx, int kk, cudaStream_t st) -> bool {
             Src& sr = srcs[(size_t) sidx];
+            if (ragged.active) {
+                int rag_ng = 0;
+                for (const RaggedSlice& sl_r : ragged.slices)
+                    rag_ng += (int) std::max<int64_t>(0, (sl_r.p0 + sl_r.n) / sr.ratio - sl_r.p0 / sr.ratio);
+                if (rag_ng > 0) {
+                    if (!ly_wait_flags(di, st, sr.flag(0), 1, 32, run.seq[0], err)) return false;
+                    wait_flags_dma(sr.flag(0), 1, 32, run.seq[0], st);
+                    int cur_g = 0;
+                    for (const RaggedSlice& sl_r : ragged.slices) {
+                        const int64_t g_first = sl_r.p0 / sr.ratio;
+                        const int ng = (int) std::max<int64_t>(0, (sl_r.p0 + sl_r.n) / sr.ratio - g_first);
+                        if (ng <= 0) continue;
+                        const SeqState& q = sqs[(size_t) sl_r.seq];
+                        if (q.ckv[(size_t) sidx][(size_t) di] != nullptr)
+                            CK(cudaMemcpyAsync(q.ckv[(size_t) sidx][(size_t) di] + (size_t) g_first * ckv_rb(),
+                                               sr.stage(0) + (size_t) cur_g * ckv_rb(), (size_t) ng * ckv_rb(),
+                                               cudaMemcpyHostToDevice, st));
+                        if (q.ik[(size_t) sidx][(size_t) di] != nullptr)
+                            CK(cudaMemcpyAsync(q.ik[(size_t) sidx][(size_t) di] + (size_t) g_first * ik_rb(),
+                                               sr.stage(0) + x_cap() * ckv_rb() + (size_t) cur_g * ik_rb(),
+                                               (size_t) ng * ik_rb(), cudaMemcpyHostToDevice, st));
+                        cur_g += ng;
+                    }
+                }
+                set_flag_dma(sr.x_ack + (size_t) di * 32, run.seq[0], st);
+                return true;
+            }
             const int64_t q0 = run.p0[(size_t) kk];
             const int sl = kk % 2;
             const int64_t g_first = q0 / sr.ratio;
@@ -33032,10 +33623,7 @@ struct Model::Impl {
                 x.bytes[x.n++] = (size_t) ng * ik_rb();
             }
             if (x.n > 0) {
-                if (!chunk_sig.register_wait(sr.flag(sl), 1, 32, run.seq[(size_t) kk])) {
-                    err = chunk_sig.abort_reason();
-                    return false;
-                }
+                if (!ly_wait_flags(di, st, sr.flag(sl), 1, 32, run.seq[(size_t) kk], err)) return false;
                 xfer_get_dma(x, sr.flag(sl), run.seq[(size_t) kk], st);
             }
             set_flag_dma(sr.x_ack + ((size_t) sl * devs.size() + di) * 32, run.seq[(size_t) kk], st);   // (taken, or none)
@@ -33174,6 +33762,14 @@ struct Model::Impl {
             }
             return true;
         };
+        struct LyEg {
+            std::vector<std::future<void>*>& v;
+            int di;
+            ~LyEg() {
+                if (di >= 0 && (size_t) di < v.size()) v[(size_t) di] = nullptr;
+            }
+        } ly_eg_end{ly_eg, di};
+        if (ly_run && (size_t) di < ly_eg.size() && !egs.empty() && eg_src == di) ly_eg[(size_t) di] = &eg_next;
         for (int k = 0; k < nk; ++k) {
             if (chunk_sig.is_aborted()) {
                 err = chunk_sig.abort_reason();
@@ -33185,6 +33781,8 @@ struct Model::Impl {
                     while (!(chunk_rec[(size_t) back].load(std::memory_order_acquire) &&
                              cudaEventQuery(chunk_done[(size_t) back]) == cudaSuccess)) {
                         if (eg_abort.load(std::memory_order_acquire) || chunk_sig.is_aborted() || past_halt(k)) break;
+                        if (ly_run && ly_barrier.req.load(std::memory_order_acquire) && !layer_park(di, s, err))
+                            return false;
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
                     }
             }
@@ -33273,7 +33871,11 @@ struct Model::Impl {
                         if (!part_hand_h2d(*prx_hold[k % 2], chunk_xfer(nullptr, c, T, false), T, s, err)) return false;
                     } else if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
-                        if (!upload_chunk_embed(c, slot, p0, T, D, H, s, err)) return false;
+                        if (ragged.active) {
+                            if (!upload_chunk_embed_ragged(c, slot, ragged.flat_toks.data(), T, D, H, s, err))
+                                return false;
+                        } else if (!upload_chunk_embed(c, slot, p0, T, D, H, s, err))
+                            return false;
                         init_pre(c.pre, T, s);
                         c.h_inv_valid = false;
                     } else {
@@ -33316,10 +33918,7 @@ struct Model::Impl {
                                 const int nbuf = hcand ? 4 : 3;
                                 for (int seg = 0; seg < 4; ++seg) {
                                     unsigned* fp = a.hand_flag[slot] + (size_t) seg * 32;
-                                    if (!chunk_sig.register_wait(fp, 1, 32, wp.win)) {
-                                        err = chunk_sig.abort_reason();
-                                        return false;
-                                    }
+                                    if (!ly_wait_flags(di, s, fp, 1, 32, wp.win, err)) return false;
                                     wait_flags_dma(fp, 1, 32, wp.win, s);
                                     const int s0 = (int) ((int64_t) seg * hrows / 4);
                                     const int s1 = (int) ((int64_t) (seg + 1) * hrows / 4);
@@ -33338,10 +33937,7 @@ struct Model::Impl {
                                         CK(cudaMemcpyAsync(dv[i], hv[i], sb[i], cudaMemcpyHostToDevice, s));
                                 }
                             } else {
-                                if (!chunk_sig.register_wait(a.hand_flag[slot], nprev, 32, wp.win)) {
-                                    err = chunk_sig.abort_reason();
-                                    return false;
-                                }
+                                if (!ly_wait_flags(di, s, a.hand_flag[slot], nprev, 32, wp.win, err)) return false;
                                 wait_flags_dma(a.hand_flag[slot], nprev, 32, wp.win, s);
                                 const Xfer x = chunk_xfer(a.hand[slot], c, T, false, hr0, hrows, hcand);
                                 for (int i = 0; i < x.n; ++i)
@@ -33353,10 +33949,7 @@ struct Model::Impl {
                                 if (!yc_trigger_hand_restore(di, 1, nullptr, err)) return false;
                             }
                         } else {
-                            if (!chunk_sig.register_wait(a.hand_flag[slot], 1, 32, wp.win)) {
-                                err = chunk_sig.abort_reason();
-                                return false;
-                            }
+                            if (!ly_wait_flags(di, s, a.hand_flag[slot], 1, 32, wp.win, err)) return false;
                             xfer_get(chunk_xfer(a.hand[slot], c, T, false, hr0, hrows, hcand), a.hand_flag[slot], wp.win, s);
                             set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
                         }
@@ -33377,12 +33970,25 @@ struct Model::Impl {
                     const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
                     if (it != g.d_targets.end()) {
                         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
-                        const int nr = std::min(T, tap_cap);
-                        taps_on_dev = false;
-                        hc_mean(c.h + (size_t) (T - nr) * H * D, nr, H, D, d.tap, D, s);
-                        if (!wait_seed(s, err)) return false;
-                        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
-                                             (size_t) nr, cudaMemcpyDeviceToHost, s));
+                        if (ragged.active) {
+                            taps_on_dev = false;
+                            if (!wait_seed(s, err)) return false;
+                            for (const RaggedSlice& sl_r : ragged.slices) {
+                                if (!sl_r.want_logits || sl_r.tap_nr <= 0) continue;
+                                const int r0 = sl_r.off + sl_r.n - sl_r.tap_nr;
+                                hc_mean(c.h + (size_t) r0 * H * D, sl_r.tap_nr, H, D, d.tap, D, s);
+                                CK(cudaMemcpy2DAsync(h_taps_rag + ((size_t) sl_r.tap_off * nt + j) * D, nt * D * 4,
+                                                     d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) sl_r.tap_nr,
+                                                     cudaMemcpyDeviceToHost, s));
+                            }
+                        } else {
+                            const int nr = std::min(T, tap_cap);
+                            taps_on_dev = false;
+                            hc_mean(c.h + (size_t) (T - nr) * H * D, nr, H, D, d.tap, D, s);
+                            if (!wait_seed(s, err)) return false;
+                            CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
+                                                 (size_t) nr, cudaMemcpyDeviceToHost, s));
+                        }
                     }
                 }
                 // (a chunk before the cut, past the yoco layer: its sources' rows taken above, for the chunks after it)
@@ -33500,10 +34106,7 @@ struct Model::Impl {
                         } else {
                             if (k >= 2 && run.runs(k - 2, il + 1)) {
                                 unsigned* ap = lc.hand_ack + (size_t) slot * 8 * 32;
-                                if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                    err = chunk_sig.abort_reason();
-                                    return false;
-                                }
+                                if (!ly_wait_flags(di, s, ap, nnext, 32, wp.win - 2, err)) return false;
                                 wait_flags_dma(ap, nnext, 32, wp.win - 2, s);
                             }
                             if (L0.nm == 1 && hrows >= 256) {
@@ -33548,10 +34151,7 @@ struct Model::Impl {
                         const int nnext = L[(size_t) il + 1].nm;
                         if (k >= 2 && run.runs(k - 2, il + 1)) {
                             unsigned* ap = c.hand_ack + (size_t) slot * 8 * 32;
-                            if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                err = chunk_sig.abort_reason();
-                                return false;
-                            }
+                            if (!ly_wait_flags(di, s, ap, nnext, 32, wp.win - 2, err)) return false;
                             wait_flags(ap, nnext, 32, wp.win - 2, s);
                         }
                         xfer_put(chunk_xfer(c.hand[slot], c, T, true, hr0, hrows, hcand), c.hand_flag[slot], wp.win, d.xcnt, s);
@@ -33587,6 +34187,14 @@ struct Model::Impl {
                                            (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, s));
                         CK(cudaStreamSynchronize(s));
                     }
+                } else if (last_k && ragged.active && ragged.n_logit_items > 0) {
+                    for (const RaggedSlice& sl_r : ragged.slices) {
+                        if (!sl_r.want_logits) continue;
+                        const int lr = sl_r.off + sl_r.n - 1;
+                        hc_pre_norm(c.h + (size_t) lr * H * D, c.pre + (size_t) lr * 8, d.norm_w, D, H, 1, g.eps,
+                                    d.x + (size_t) sl_r.logit_row * D, s);
+                    }
+                    if (!head_share(d, d.mi, d.x, ragged.n_logit_items, err)) return false;
                 } else if (last_k && n_logits > 0) {   // (the last rows' logits, into the window path's buffers)
                     const int t0 = T - n_logits;
                     hc_pre_norm(c.h + (size_t) t0 * H * D, c.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, s);
@@ -33650,6 +34258,12 @@ struct Model::Impl {
             }
             if (any_restored) CK(cudaStreamSynchronize(d.st));
             if ((size_t) di < borrow_dev_done.size()) borrow_dev_done[(size_t) di] = 1;
+        }
+        if (ly_run) {
+            // Guarantee GPU di is completely idle once workers[di]->idle() becomes true while another GPU runs.
+            CK(cudaSetDevice(d.id));
+            CK(cudaStreamSynchronize(s));
+            if (c.cs != nullptr) CK(cudaStreamSynchronize(c.cs));
         }
         return true;
     }
@@ -35118,10 +35732,27 @@ struct Model::Impl {
     // in-place experts are read (the file's mapping, mx_mat; only a GGUF's layers lend their slots).  false: nothing
     // kept (not lent, or a layer that is not a GGUF's) - the caller hands the room back; a sync or table write that
     // failed leaves lend_broken (sticky) as borrow_end's do
-    bool lend_hold(int64_t at, int next_k, int per) {
-        if (!lent || lend_held.load(std::memory_order_relaxed)) return false;
+    // the room lent now is one whose experts can go to the CPU lane while it stays lent (only a GGUF's layers lend
+    // their slots so: lend_hold, and DS4_LAYER_YIELD's round)
+    bool lend_holdable() const {
+        if (!lent) return false;
         for (const Layer& l : L)
             if (!l.mtp && l.pv_n < l.n_slots && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty())) return false;
+        return true;
+    }
+    bool lend_hold(int64_t at, int next_k, int per) {
+        if (!hold_lent("between a prompt's parts")) return false;
+        held_seq = sq_bound;
+        held_at = at;
+        held_k = next_k;
+        held_per = per;
+        st.lend_kept += (int64_t) held_list.size();
+        return true;
+    }
+    // the hold itself (lend_hold's; DS4_LAYER_YIELD's round between a chunk's layers: lend_unhold after it, the run
+    // goes on in the room) - `when` for its messages
+    bool hold_lent(const char* when) {
+        if (lend_held.load(std::memory_order_relaxed) || !lend_holdable()) return false;
         for (size_t di = 0; di < devs.size(); ++di) {   // (the run's work done: nothing writes the buffers now)
             cudaError_t e = cudaSetDevice(devs[di].id);
             if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
@@ -35129,8 +35760,8 @@ struct Model::Impl {
                 e = cudaStreamSynchronize(chunks[di]->cs);
             if (e != cudaSuccess) {
                 lend_broken = true;
-                std::fprintf(stderr, "ds4: the prompt path's room between a prompt's parts: CUDA%d's streams: %s - "
-                                     "no further request runs\n", devs[di].id, cudaGetErrorString(e));
+                std::fprintf(stderr, "ds4: the prompt path's room %s: CUDA%d's streams: %s - no further request runs\n",
+                             when, devs[di].id, cudaGetErrorString(e));
                 return false;
             }
         }
@@ -35143,23 +35774,19 @@ struct Model::Impl {
                 const int sl = l.slot[(size_t) e];
                 if (sl < l.pv_n || sl >= l.n_slots) continue;   // (in VRAM before the buffers, or the CPU lane's already)
                 held_list.push_back({l.il, e, sl});
+                const bool fresh = l.lend_mark[(size_t) e] == 0;
                 l.lend_mark[(size_t) e] = 1;
                 l.slot[(size_t) e] = -1;
                 l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
                 --l.n_vram;
-                ok = tab_entry(l, e) && ok;
+                if (fresh) ok = tab_entry(l, e) && ok;
             }
         }
         lend_held.store(true, std::memory_order_relaxed);
-        held_seq = sq_bound;
-        held_at = at;
-        held_k = next_k;
-        held_per = per;
-        st.lend_kept += (int64_t) held_list.size();
         if (!ok) {
             lend_broken = true;
-            std::fprintf(stderr, "ds4: the prompt path's room between a prompt's parts: a table write failed - the "
-                                 "device's state unknown; no further request runs\n");
+            std::fprintf(stderr, "ds4: the prompt path's room %s: a table write failed - the device's state unknown; no "
+                                 "further request runs\n", when);
         }
         return true;
     }
@@ -36353,6 +36980,7 @@ struct Model::Impl {
         const bool part_run = part_link();
         bool halting = false, stopping = false;
         run_yields = yield_to != nullptr && !lm && !logits_all && !part_run;
+        ly_setup(lm || logits_all || part_run || part_srv || yc_active);
         eg_abort.store(false);
         if (prefetch) prefetch->start();
         // (DS4_FLOW_HELPER_CHECK: the load's first N runs)
@@ -36439,6 +37067,10 @@ struct Model::Impl {
                 halting = true;
                 admission.request_halt(stopping);
                 if (eg_pf != nullptr) eg_pf->wake();
+            }
+            if (ly_run && !all && !halting && !lend_broken && !any_run_abort_signal() &&
+                now_ms() - ly_last >= layer_yield_ms && between_wants()) {
+                if (ly_run_between_round()) continue;
             }
             if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
                 const int nd = lm_layers.load(std::memory_order_acquire);
@@ -36867,6 +37499,383 @@ struct Model::Impl {
     }
     // the state before position `at` from the layers' snapshot set ix (the drafter's blocks: as they are - the next
     // feed seeds them again from its own rows, past this position)
+    bool snap_check_seq(Check& ckp, int s, int64_t at, int ix, std::string& err) {
+        Check tmp;
+        tmp.pos = -1;
+        tmp.win.resize(L.size());
+        tmp.comp.resize(L.size() * 2);
+        const SeqState& q = sqs[(size_t) s];
+        for (size_t i = 0; i < L.size(); ++i) {
+            Layer& l = L[i];
+            Dev& dv = devs[(size_t) l.dev];
+            CK(cudaSetDevice(dv.id));
+            const bool kept = !l.mtp && ix >= 0 && l.snap_win[ix] != nullptr;
+            const size_t sk = (size_t) sq_base[i];
+            tmp.win[i].resize((size_t) g.win * win_rb());
+            CK(cudaMemcpyAsync(tmp.win[i].data(), kept ? l.snap_win[ix] : q.win[sk], tmp.win[i].size(),
+                               cudaMemcpyDeviceToHost, dv.st));
+            if (l.c_kv) {
+                tmp.comp[2 * i].resize((size_t) l.ratio * g.hd);
+                tmp.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
+                CK(cudaMemcpyAsync(tmp.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : q.c_kv[sk],
+                                   tmp.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+                CK(cudaMemcpyAsync(tmp.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : q.c_score[sk],
+                                   tmp.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+            }
+        }
+        for (Dev& dv : devs) {
+            CK(cudaSetDevice(dv.id));
+            CK(cudaStreamSynchronize(dv.st));
+        }
+        tmp.pos = at;
+        ckp = std::move(tmp);
+        return true;
+    }
+    bool feed_ragged(const Model::RaggedItem* items, int count, std::string& err) {
+        if (!ragged_ready()) {
+            err = "ragged prefill is not supported for this engine configuration";
+            return false;
+        }
+        if (items == nullptr || count < 2 || count > (int) sqs.size()) {
+            err = "feed_ragged: invalid item count " + std::to_string(count);
+            return false;
+        }
+        if (!imgs.empty()) {
+            err = "feed_ragged: images are not supported";
+            return false;
+        }
+        if (lend_broken) { err = kLendBroken; return false; }
+        if (is_drain_broken()) { err = kDrainBroken; return false; }
+        int T_total = 0, n_logits_rag = 0, n_snaps = 0, tap_total = 0;
+        std::vector<RaggedSlice> slices;
+        slices.reserve((size_t) count);
+        std::vector<int32_t> flat_toks;
+        std::vector<char> seen_seq(sqs.size(), 0);
+        for (int i = 0; i < count; ++i) {
+            const Model::RaggedItem& it = items[i];
+            if (it.seq < 0 || it.seq >= (int) sqs.size() || seen_seq[(size_t) it.seq]) {
+                err = "feed_ragged: invalid or duplicate sequence " + std::to_string(it.seq);
+                return false;
+            }
+            seen_seq[(size_t) it.seq] = 1;
+            if (it.tokens == nullptr || it.n < 1) {
+                err = "feed_ragged: empty sequence item";
+                return false;
+            }
+            if (seq_dirty_mut(it.seq)) { err = kStateDirty; return false; }
+            const int64_t p0 = seq_pos(it.seq);
+            if (p0 + it.n > o.max_context) {
+                err = "the context is full";
+                return false;
+            }
+            if (kv_elastic && !ensure_kv_mapped(it.seq, p0 + it.n + 16, err)) return false;
+            for (int t = 0; t < it.n; ++t) {
+                if (it.tokens[t] < 0 || it.tokens[t] >= g.vocab) {
+                    err = "token " + std::to_string(it.tokens[t]) + " out of range";
+                    return false;
+                }
+            }
+            RaggedSlice sl;
+            sl.seq = it.seq;
+            sl.off = T_total;
+            sl.n = it.n;
+            sl.p0 = p0;
+            sl.want_logits = it.want_logits;
+            if (it.snap_slot >= 0) {
+                if (n_snaps >= kSnapN) {
+                    err = "feed_ragged: too many snapshots";
+                    return false;
+                }
+                sl.snap_slot = it.snap_slot;
+                sl.snap_ix = n_snaps++;
+            }
+            if (it.want_logits) {
+                sl.logit_row = n_logits_rag++;
+                if (g.n_mtp > 0) {
+                    sl.tap_off = tap_total;
+                    sl.tap_nr = std::min(it.n, tap_cap);
+                    tap_total += sl.tap_nr;
+                }
+            }
+            slices.push_back(sl);
+            flat_toks.insert(flat_toks.end(), it.tokens, it.tokens + it.n);
+            T_total += it.n;
+        }
+        if (T_total > chunk) {
+            err = "feed_ragged: total tokens " + std::to_string(T_total) + " exceeds chunk " + std::to_string(chunk);
+            return false;
+        }
+        for (const Src& sr : srcs) {
+            int sum_ng = 0;
+            for (const RaggedSlice& sl : slices)
+                sum_ng += (int) std::max<int64_t>(0, (sl.p0 + sl.n) / sr.ratio - sl.p0 / sr.ratio);
+            if ((size_t) sum_ng > x_cap()) {
+                err = "feed_ragged: compressed KV rows exceed staging capacity";
+                return false;
+            }
+        }
+        if (g.n_mtp > 0 && tap_total > 0) {
+            const size_t need = (size_t) tap_total * g.d_targets.size() * (size_t) g.dim;
+            if (h_taps_rag_cap < need) {
+                const size_t alloc_n = (size_t) std::max<size_t>(need, (size_t) o.seqs * tap_cap * g.d_targets.size() * (size_t) g.dim);
+                float* buf = nullptr;
+                if (!halloc(buf, alloc_n, err)) return false;
+                h_taps_rag = buf;
+                h_taps_rag_cap = alloc_n;
+            }
+        }
+        // Append tokens to each sequence (with RAII rollback on any failure).
+        std::vector<size_t> old_tok_sz(slices.size());
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const RaggedSlice& sl = slices[i];
+            auto& tk = seq_toks_mut(sl.seq);
+            auto& ck_t = seq_ctoks_mut(sl.seq);
+            old_tok_sz[i] = tk.size();
+            for (int t = 0; t < sl.n; ++t) {
+                const int tok = flat_toks[(size_t) (sl.off + t)];
+                tk.push_back(tok);
+                ck_t.push_back(tok < pk.eg_vocab ? pk.eg_map[(size_t) tok] : 0);
+            }
+        }
+        bool run_ok = false;
+        struct RaggedGuard {
+            Impl* p;
+            const std::vector<RaggedSlice>& slices;
+            const std::vector<size_t>& old_sz;
+            bool& ok;
+            ~RaggedGuard() {
+                p->ragged.active = false;
+                p->ragged.slices.clear();
+                p->ragged.flat_toks.clear();
+                p->ragged.T_total = 0;
+                p->ragged.n_logit_items = 0;
+                p->ragged.tap_total = 0;
+                if (ok) return;
+                for (size_t i = 0; i < slices.size(); ++i) {
+                    const int s = slices[i].seq;
+                    auto& tk = p->seq_toks_mut(s);
+                    auto& ck_t = p->seq_ctoks_mut(s);
+                    if (tk.size() > old_sz[i]) tk.resize(old_sz[i]);
+                    if (ck_t.size() > old_sz[i]) ck_t.resize(old_sz[i]);
+                    p->seq_slot_held_mut(s) = false;
+                    p->seq_dirty_mut(s) = true;
+                }
+                p->mrows.clear();
+                p->n_logits = 0;
+                p->logits_all = false;
+                p->chunk_logits.clear();
+            }
+        } rg_{this, slices, old_tok_sz, run_ok};
+        ragged.active = true;
+        ragged.T_total = T_total;
+        ragged.n_logit_items = n_logits_rag;
+        ragged.tap_total = tap_total;
+        ragged.slices = slices;
+        ragged.flat_toks = std::move(flat_toks);
+        eg_ahead_end();
+        blas_wait();
+        warm_end();
+        if (lend_held.load(std::memory_order_relaxed) && !borrow_end()) {
+            err = lend_broken ? std::string(kLendBroken)
+                              : "DS4_CHECK_LEND: an expert part handed back to VRAM differs from the model file";
+            return false;
+        }
+        struct LentRag {
+            Impl* p;
+            ~LentRag() { (void) p->borrow_end(); }
+        } lent_{this};
+        if (!borrow_begin(T_total, err)) return false;
+        if (gp_active && !lent) {
+            struct Unflush {
+                std::atomic<bool>& f;
+                ~Unflush() { f.store(false, std::memory_order_release); }
+            } unflush_{copy_flush};
+            copy_flush.store(true, std::memory_order_release);
+            cache_drain();
+            rc_drain(true);
+        }
+        if (!plan_streams(err)) return false;
+        run_sur = skip_unpicked_rows();
+        if (run_sur == kSkipFiles) run_sur = file_experts ? INT_MAX : 0;
+        if (run_sur == INT_MIN) run_sur = 0;
+        run_dev_cold.assign(devs.size(), 0);
+        run_dev_nl.assign(devs.size(), 0);
+        for (const Layer& l0 : L)
+            for (int m = 0; m < l0.nm && !l0.mtp; ++m) {
+                const int d_idx = member(l0, m).dev;
+                if (d_idx >= 0 && (size_t) d_idx < devs.size()) {
+                    run_dev_cold[(size_t) d_idx] += l0.host_list.size();
+                    ++run_dev_nl[(size_t) d_idx];
+                }
+            }
+        run_chunk_T = {T_total};
+        for (int il = 0; il < g.nl && n_snaps > 0; ++il) {
+            Layer& l = L[(size_t) il];
+            Dev& dv = devs[(size_t) l.dev];
+            for (int i = 0; i < n_snaps; ++i) {
+                if (l.snap_win[i] == nullptr && !dalloc(dv, l.snap_win[i], (size_t) g.win * win_rb(), err)) return false;
+                if (l.c_kv != nullptr && l.snap_kv[i] == nullptr &&
+                    (!dalloc(dv, l.snap_kv[i], (size_t) l.ratio * g.hd, err) ||
+                     !dalloc(dv, l.snap_sc[i], (size_t) l.ratio * g.hd, err)))
+                    return false;
+            }
+        }
+        Run run;
+        run.p0.push_back(0);
+        run.T.push_back(T_total);
+        run.seq.push_back(++win_seq);
+        logits_all = false;
+        n_logits = n_logits_rag;
+        const double tl = now_ms();
+        {
+            cudaSetDevice(devs[(size_t) head_dev].id);
+            while (chunk_done.size() < 1) {
+                cudaEvent_t e = nullptr;
+                CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+                chunk_done.push_back(e);
+            }
+            chunk_rec.reset(new std::atomic<int>[chunk_done.size()]);
+            for (size_t i = 0; i < chunk_done.size(); ++i) chunk_rec[i].store(0);
+        }
+        std::vector<std::string> errs(devs.size());
+        halted = false;
+        admission.reset_run();
+        std::chrono::seconds host_wait{};
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (groups.size() > 1 && !part_srv && !part_link()) {
+            const char* v = std::getenv("DS4_XFER_TIMEOUT_S");
+            const int seconds = (v != nullptr && *v != '\0') ? std::atoi(v) : 600;
+            if (seconds > 0) host_wait = std::chrono::seconds(seconds);
+        }
+#endif
+        chunk_sig.reset_run(host_wait);
+        clear_need_chunk_reset();
+        run_yields = false;
+        ly_setup(false);
+        eg_abort.store(false);
+        run_arb0.assign(devs.size(), 0u);
+        for (size_t i = 0; i < devs.size(); ++i)
+            if (chunks[i] != nullptr) run_arb0[i] = chunks[i]->arb_seq;
+        for (size_t di = 0; di < devs.size(); ++di)
+            workers[di]->submit([this, di, &run, &errs] {
+                std::string e;
+                if (!run_dev_chunks((int) di, run, e)) {
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+                    if (e != kHalted) {
+                        std::fprintf(stderr, "ds4: CUDA%d's part of a ragged run failed: %s\n", devs[di].id,
+                                     errs[di].c_str());
+                        abort_run_waits();
+                        lane_abort_set_run(run, (int) di);
+                        lane_head_wedge();
+                    }
+                }
+            });
+        for (;;) {
+            bool all = true;
+            for (auto& w : workers) all = all && w->idle();
+            if (!all && any_run_abort_signal()) abort_run_waits();
+            if (ly_run && !all && !lend_broken && !any_run_abort_signal() &&
+                now_ms() - ly_last >= layer_yield_ms && between_wants()) {
+                if (ly_run_between_round()) continue;
+            }
+            if (all) break;
+            static const int run_poll = [] {
+                const char* v = std::getenv("DS4_RUN_POLL_MS");
+                return v != nullptr ? std::max(1, std::min(50, std::atoi(v))) : 2;
+            }();
+            for (int waited = 0; waited < 50; waited += run_poll) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(run_poll));
+                if (any_run_abort_signal()) abort_run_waits();
+                if (run_poll >= 50) break;
+                bool now_all = true;
+                for (auto& w : workers) now_all = now_all && w->idle();
+                if (now_all) break;
+            }
+        }
+        bool any_dev_err = false;
+        for (const std::string& e : errs)
+            if (!e.empty()) any_dev_err = true;
+        if (any_dev_err || any_run_abort_signal()) {
+            mark_need_chunk_reset();
+            abort_run_waits();
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (cudaSetDevice(devs[di].id) == cudaSuccess) {
+                    (void) cudaStreamSynchronize(devs[di].st);
+                    if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr)
+                        (void) cudaStreamSynchronize(chunks[di]->cs);
+                }
+            }
+            for (size_t di = 0; di < chunks.size(); ++di)
+                if (chunks[di] != nullptr && chunks[di]->flow) (void) flow_retire(*chunks[di]);
+            lane_devices_quiet();
+            lane_head_unwedge();
+            lane_abort_clear();
+            for (const std::string& e : errs)
+                if (!e.empty()) { err = e; return false; }
+            err = chunk_sig.abort_reason();
+            return false;
+        }
+        for (size_t di = 0; di < chunks.size(); ++di)
+            if (chunks[di] != nullptr && chunks[di]->flow && !flow_retire(*chunks[di])) {
+                err = kDrainBroken;
+                return false;
+            }
+        if (!borrow_end()) {
+            err = lend_broken ? std::string(kLendBroken)
+                              : "DS4_CHECK_LEND: an expert part handed back to VRAM differs from the model file";
+            return false;
+        }
+        st.layer_ms += now_ms() - tl;
+        eg_stats();
+        Dev& hd = devs[(size_t) head_dev];
+        CK(cudaSetDevice(hd.id));
+        const double th = now_ms();
+        CK(cudaStreamSynchronize(hd.st));
+        st.head_ms += now_ms() - th;
+        // Seed DSpark drafter per finished slice (h_taps_rag -> h_taps, isolated from any yield rounds).
+        if (g.n_mtp > 0) {
+            const size_t nt = g.d_targets.size();
+            for (const RaggedSlice& sl : slices) {
+                if (!sl.want_logits || sl.tap_nr <= 0) continue;
+                std::memcpy(h_taps, h_taps_rag + (size_t) sl.tap_off * nt * (size_t) g.dim,
+                            (size_t) sl.tap_nr * nt * (size_t) g.dim * sizeof(float));
+                taps_on_dev = false;
+                seq_point(sl.seq, true);
+                if (!seed_drafter(sl.p0 + sl.n - sl.tap_nr, sl.tap_nr, 0, err)) {
+                    seq_point(sq_bound, true);
+                    return false;
+                }
+            }
+            seq_point(sq_bound, true);
+        }
+        // Stage snapshots before committing sequence positions.
+        std::vector<std::pair<int, Check>> staged_cks;
+        staged_cks.reserve((size_t) n_snaps);
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const RaggedSlice& sl = slices[i];
+            if (sl.snap_slot < 0) continue;
+            Check ckp;
+            if (!snap_check_seq(ckp, sl.seq, sl.p0 + sl.n - 1, sl.snap_ix, err)) return false;
+            staged_cks.push_back({(int) i, std::move(ckp)});
+        }
+        // Atomic commit.
+        mrows.clear();
+        mrows.reserve((size_t) n_logits_rag);
+        for (const RaggedSlice& sl : slices) {
+            seq_pos_mut(sl.seq) += sl.n;
+            seq_slot_held_mut(sl.seq) = false;
+            if (sl.want_logits) mrows.push_back(sl.seq);
+        }
+        for (auto& sc : staged_cks) {
+            const RaggedSlice& sl = slices[(size_t) sc.first];
+            seq_ck_mut(sl.seq)[sl.snap_slot & 1] = std::move(sc.second);
+        }
+        n_logits = n_logits_rag;
+        st.tokens += T_total;
+        cache_tick(T_total);
+        run_ok = true;
+        return true;
+    }
     bool snap_check(Check& ckp, int64_t at, int ix, std::string& err) {
         Check tmp;
         tmp.pos = -1;
@@ -38779,6 +39788,39 @@ struct Model::Impl {
     bool forward_par(int64_t p0, int T, std::string& err) {
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
+        if (ly_between) {
+            if (devs.size() == 1) {
+                if (run_dev(0, p0, T, wplan, err)) return true;
+                if (err.empty()) err = "a device's thread failed";
+                return false;
+            }
+            if (ly_workers.size() != devs.size()) {
+                ly_workers.resize(devs.size());
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    ly_workers[di] = std::make_unique<Worker>();
+                    ly_workers[di]->start();
+                }
+            }
+            std::vector<std::string> errs(devs.size());
+            for (size_t di = 0; di < devs.size(); ++di)
+                ly_workers[di]->submit([this, di, p0, T, &errs] {
+                    std::string e;
+                    if (!run_dev((int) di, p0, T, wplan, e)) {
+                        errs[di] = e.empty() ? "a device's thread failed" : e;
+                        lane_abort_set(wplan.win);
+                        lane_head_wedge();
+                        for (int il = 0; il < kMaxL; ++il)
+                            if (wplan.seq[il] != 0) lane_fill_hole(wplan.seq[il]);
+                    }
+                });
+            for (auto& w : ly_workers) w->wait();
+            for (const std::string& e : errs)
+                if (!e.empty()) {
+                    err = e;
+                    return false;
+                }
+            return true;
+        }
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
@@ -38875,16 +39917,16 @@ struct Model::Impl {
                 Xfer x;
                 std::memset(&x, 0, sizeof x);
                 if (sr.ckv[(size_t) di] != nullptr) {
-                    x.src[x.n] = sr.x_stage;
+                    x.src[x.n] = sr.dec_stage(ly_between);
                     x.dst[x.n] = sr.ckv[(size_t) di] + (size_t) g_first * ckv_rb();
                     x.bytes[x.n++] = (size_t) ng * ckv_rb();
                 }
                 if (sr.ik[(size_t) di] != nullptr) {
-                    x.src[x.n] = sr.x_stage + x_cap() * ckv_rb();
+                    x.src[x.n] = sr.dec_stage(ly_between) + sr.dec_ik_off(ly_between, x_cap(), ckv_rb());
                     x.dst[x.n] = sr.ik[(size_t) di] + (size_t) g_first * ik_rb();
                     x.bytes[x.n++] = (size_t) ng * ik_rb();
                 }
-                if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
+                if (x.n > 0) xfer_get(x, sr.dec_flag(ly_between), wp.win, s);
             }
             if (mi == 0 && !tap(d, il, T, err)) return false;
             if (!layer(L0, mi, p0, T, wp, err)) {
@@ -39221,16 +40263,16 @@ struct Model::Impl {
                     Xfer x;
                     std::memset(&x, 0, sizeof x);
                     x.src[0] = fc.pdst;
-                    x.dst[0] = sr.x_stage;
+                    x.dst[0] = sr.dec_stage(ly_between);
                     x.bytes[0] = (size_t) ng * ckv_rb();
                     x.n = 1;
                     if (l.owns_k && (*A.ik)[(size_t) l.dev] != nullptr) {
                         x.src[1] = (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb();
-                        x.dst[1] = sr.x_stage + x_cap() * ckv_rb();
+                        x.dst[1] = sr.dec_stage(ly_between) + sr.dec_ik_off(ly_between, x_cap(), ckv_rb());
                         x.bytes[1] = (size_t) ng * ik_rb();
                         x.n = 2;
                     }
-                    xfer_put(x, sr.x_flag, wp.win, d.xcnt, s);
+                    xfer_put(x, sr.dec_flag(ly_between), wp.win, d.xcnt, s);
                 }
             }
             for (int t = 0; t < T; ++t) nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][r0 + t] : 0;
@@ -39668,16 +40710,16 @@ struct Model::Impl {
         if (j == 0) return true;
         Xfer x;
         x.src[0] = d.mstage;
-        x.dst[0] = sr.x_stage;
+        x.dst[0] = sr.dec_stage(ly_between);
         x.bytes[0] = (size_t) j * ckv_rb();
         x.n = 1;
         if (with_ik) {
             x.src[1] = d.mstage + (size_t) kWin * ckv_rb();
-            x.dst[1] = sr.x_stage + x_cap() * ckv_rb();
+            x.dst[1] = sr.dec_stage(ly_between) + sr.dec_ik_off(ly_between, x_cap(), ckv_rb());
             x.bytes[1] = (size_t) j * ik_rb();
             x.n = 2;
         }
-        xfer_put(x, sr.x_flag, wp.win, d.xcnt, s);
+        xfer_put(x, sr.dec_flag(ly_between), wp.win, d.xcnt, s);
         return true;
     }
     // ... and on a reader of source sidx (device di): the rows multi_put gathered, each to its conversation's copy
@@ -39691,17 +40733,17 @@ struct Model::Impl {
         if (j == 0) return true;
         Xfer x;
         if (sr.ckv[(size_t) di] != nullptr) {
-            x.src[x.n] = sr.x_stage;
+            x.src[x.n] = sr.dec_stage(ly_between);
             x.dst[x.n] = d.mstage;
             x.bytes[x.n++] = (size_t) j * ckv_rb();
         }
         if (sr.ik[(size_t) di] != nullptr) {
-            x.src[x.n] = sr.x_stage + x_cap() * ckv_rb();
+            x.src[x.n] = sr.dec_stage(ly_between) + sr.dec_ik_off(ly_between, x_cap(), ckv_rb());
             x.dst[x.n] = d.mstage + (size_t) kWin * ckv_rb();
             x.bytes[x.n++] = (size_t) j * ik_rb();
         }
         if (x.n == 0) return true;
-        xfer_get(x, sr.x_flag, wp.win, s);
+        xfer_get(x, sr.dec_flag(ly_between), wp.win, s);
         j = 0;
         for (int t = 0; t < wp.nrow; ++t) {
             const int64_t p = wp.rpos[t];
@@ -42034,6 +43076,10 @@ bool Model::feed_release(std::string& err) {
                         : "DS4_CHECK_LEND: an expert part handed back to VRAM differs from the model file";
     return false;
 }
+bool Model::ragged_ready() const { return p_->ragged_ready(); }
+bool Model::feed_ragged(const RaggedItem* items, int count, std::string& err) {
+    return p_->feed_ragged(items, count, err);
+}
 bool Model::feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
@@ -42074,6 +43120,11 @@ int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_yield(std::function<bool()> f) { p_->yield_to = std::move(f); }
+void Model::set_between(std::function<bool()> wants, std::function<void()> run) {
+    p_->between_wants = std::move(wants);
+    p_->between_run = std::move(run);
+}
+bool Model::kv_has_room(int seq, int margin) const { return p_->kv_has_room(seq, margin); }
 int Model::fed() const { return p_->fed_n; }
 bool Model::cancelled() const { return p_->halted; }
 bool Model::broken() { return p_->broken(); }

@@ -37,6 +37,7 @@
 #include "ds4_model.hpp"
 #include "ds4_parallel_lookup.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_ragged_plan.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/slot_pieces.hpp"
 #include "maya/core/vram_mark.hpp"
@@ -2802,6 +2803,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const char* v = read_env("MAYA_DS4_READ_ORDER");
             return v == nullptr || std::string(v) != "arrival";
         }();
+        const bool ragged_prefill = [&] {
+            const char* v = ds4_env("DS4_RAGGED_PREFILL");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const size_t ragged_min = (size_t) [&] {
+            const char* v = ds4_env("DS4_RAGGED_MIN");
+            const int x = v != nullptr ? std::atoi(v) : 512;
+            return x > 0 ? x : 512;
+        }();
         // MAYA_DS4_READ_PIECE=<chunks>: a piece is that many chunks a pipeline stage (1); MAYA_DS4_READ_ROUNDS=<n>: the
         // running answers write n tokens each (n rounds) between two pieces (1); MAYA_DS4_READ_SHARE=<percent>: instead,
         // they write for that share of the time, their rounds' against the last piece's (a round at least; 0: off)
@@ -2904,6 +2914,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fprintf(stderr, "maya ds4 serve: at most %d of the prompts being read take turns a piece at a time "
                                  "(MAYA_DS4_READ_SLOTS); the older rest wait whole, in the order they came\n",
                          read_slots);
+        if (ragged_prefill)
+            std::fprintf(stderr, "maya ds4 serve: ragged multi-sequence prefill enabled (min=%zu tokens, budget=%d, "
+                                 "MAYA_DS4_RAGGED_PREFILL)\n",
+                         ragged_min, m.prompt_chunk());
         std::function<void()> pipe_drain_fn;   // (set below: the pipelined steps in flight, done before the model is used)
         const auto bind = [&](int s) {
             if (pipe_drain_fn) pipe_drain_fn();
@@ -2988,6 +3002,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             release(a);
         };
         // its prompt read: its first token picked, and it writes from the next turn on
+        const auto start_answer_with_tok = [&](Act& a, int tok, const maya::ds4::LogprobRow& tok_lp) {
+            prompt_end(a.P);
+            a.reading = false;
+            serial_wake = true;   // (a held line waited for this prompt's read, not for the answer)
+            a.t1 = now_ms();
+            a.sd = m.stats();
+            a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
+            a.in_think = a.r.think_budget > 0 && a.r.think_end >= 0;
+            a.tok = tok;
+            a.tok_lp = tok_lp;
+        };
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
             a.reading = false;
@@ -3003,6 +3028,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
+        std::function<void()> between_round;
+        bool in_between = false;
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
             bind(a.seq);
             const long long rid = a.r.rid;
@@ -3010,6 +3037,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 m.set_yield([&] {
                     return lines_posted.load(std::memory_order_acquire) != lines_taken || held_stopped();
                 });
+            m.set_between([&] {
+                              return std::any_of(acts.begin(), acts.end(), [&](const std::unique_ptr<Act>& p) {
+                                  return !p->reading && !p->done && m.kv_has_room(p->seq, 32);
+                              });
+                          },
+                          [&, s = a.seq] {
+                              between_round();
+                              bind(s);
+                          });
             const size_t beside = answering_n(), done0 = a.P.done;   // (#1352: the piece's tokens and time)
             const double t0 = now_ms();
             const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
@@ -3019,6 +3055,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 pp_tok[beside] += (long long) (a.P.done - done0);
             }
             m.set_yield(nullptr);
+            m.set_between(nullptr, nullptr);
             if (!read) {
                 a.ended = a.done = true;
                 return;
@@ -3349,7 +3386,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool several = acts.size() > 1;
             for (auto& ap : acts) {
                 Act& a = *ap;
-                if (a.reading || a.inflight) continue;
+                if (a.reading || a.done || a.inflight) continue;
                 if (a.held) {   // (its token written last round: its step now)
                     a.held = false;
                     if (in.stopped(a.r.rid)) {
@@ -3409,7 +3446,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
             size_t in_air = 0;
             for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
-            bool pipe_go = need.size() + in_air >= (size_t) pipe_min && m.pipe_ready();
+            bool pipe_go = !in_between && need.size() + in_air >= (size_t) pipe_min && m.pipe_ready();
             for (size_t i = 0; pipe_go && i < acts.size(); ++i) {
                 const Act& a = *acts[i];
                 if (!a.reading && !a.done && (a.r.logprobs >= 0 || !a.r.bias.empty())) pipe_go = false;
@@ -3923,10 +3960,144 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
             }
         };
+        between_round = [&] {
+            in_between = true;
+            round_turn();
+            in_between = false;
+        };
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
         const auto read_turn_next = [&](bool answering) {
+            const bool last_window_on =
+                maya::ds4::last_window_enabled(ds4_env("DS4_LAST_WINDOW"), repeatable, ds4_env("DS4_LANE_PARITY"));
+            if (ragged_prefill && !last_window_on && m.ragged_ready() && read_line.size() >= 2) {
+                std::vector<maya::ds4::RaggedCand> cands;
+                cands.reserve(read_line.size());
+                std::vector<size_t> segs(read_line.size(), 0);
+                for (size_t i = 0; i < read_line.size(); ++i) {
+                    Act* a = read_line[i];
+                    const size_t total = a->r.ids.size();
+                    const size_t upto = a->P.next_cut < a->P.cuts.size() ? (size_t) a->P.cuts[a->P.next_cut].pos : total;
+                    const size_t seg = (upto > a->P.done) ? std::min(upto - a->P.done, total - a->P.done) : 0;
+                    segs[i] = seg;
+                    cands.push_back({(int) i, a->seq, seg, !a->P.pics.empty(), in.stopped(a->r.rid), a->done});
+                }
+                const maya::ds4::RaggedBatchPlan bp =
+                    maya::ds4::plan_ragged_batch(cands, (size_t) m.prompt_chunk(), ragged_min, std::min(nseq, 8));
+                if (!bp.picked.empty()) {
+                    const size_t nb = bp.picked.size();
+                    std::vector<Act*> batch(nb);
+                    std::vector<size_t> bseg(nb);
+                    std::vector<char> bfin(nb, 0);
+                    std::vector<int> blogit(nb, -1);
+                    std::vector<maya::ds4::Model::RaggedItem> items(nb);
+                    int next_lr = 0;
+                    for (size_t j = 0; j < nb; ++j) {
+                        const size_t idx = (size_t) bp.picked[j];
+                        Act* a = read_line[idx];
+                        batch[j] = a;
+                        bseg[j] = segs[idx];
+                        const bool fin = a->P.done + bseg[j] == a->r.ids.size();
+                        bfin[j] = fin ? 1 : 0;
+                        if (fin) blogit[j] = next_lr++;
+                        items[j].seq = a->seq;
+                        items[j].tokens = a->r.ids.data() + a->P.done;
+                        items[j].n = (int) bseg[j];
+                        items[j].want_logits = fin;
+                        items[j].snap_slot = fin ? 1 : -1;
+                    }
+                    const size_t beside = answering_n();
+                    const double tp = now_ms();
+                    const int saved_seq = m.seq_bound();
+                    if (answering)
+                        m.set_between([&] {
+                                          return std::any_of(acts.begin(), acts.end(),
+                                                             [&](const std::unique_ptr<Act>& p) {
+                                                                 return !p->reading && !p->done &&
+                                                                        m.kv_has_room(p->seq, 32);
+                                                             });
+                                      },
+                                      [&, saved_seq] {
+                                          between_round();
+                                          bind(saved_seq);
+                                      });
+                    const bool ok = m.feed_ragged(items.data(), (int) items.size(), err);
+                    m.set_between(nullptr, nullptr);
+                    const double dt = now_ms() - tp;
+                    if (!ok) {
+                        std::fprintf(stderr, "ds4: ragged prefill failed: %s\n", err.c_str());
+                        for (Act* a : batch) {
+                            const std::string tag = " " + std::to_string(a->r.rid);
+                            std::printf("ERR%s %s\n", tag.c_str(), err.c_str());
+                            end_note();
+                            std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), a->r.ids.size());
+                            std::fflush(stdout);
+                            if (!m.broken()) {
+                                bind(a->seq);
+                                m.reset();
+                                held.clear();
+                            }
+                            a->ended = a->done = true;
+                        }
+                        end_if_broken();
+                        for (Act* a : batch)
+                            read_line.erase(std::remove(read_line.begin(), read_line.end(), a), read_line.end());
+                        promote_reads();
+                        return;
+                    }
+                    pp_ms[beside] += dt;
+                    pp_tok[beside] += (long long) bp.total_tokens;
+                    // Sample all finished items BEFORE any bind() / prompt_end() / checkpoint(0).
+                    std::vector<int> ftok(nb, -1);
+                    std::vector<maya::ds4::LogprobRow> flp(nb);
+                    for (size_t j = 0; j < nb; ++j) {
+                        if (!bfin[j]) continue;
+                        Act& a = *batch[j];
+                        penalties(a.r);
+                        m.set_logprobs(a.r.logprobs);
+                        ftok[j] = m.sample_multi(blogit[j], a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p,
+                                                 a.r.seed, a.counter++);
+                        if (a.r.logprobs >= 0) flp[j] = lp_take(m, 1).back();
+                    }
+                    std::vector<char> picked_flag(read_line.size(), 0);
+                    for (int idx : bp.picked) picked_flag[(size_t) idx] = 1;
+                    std::deque<Act*> next_line;
+                    for (size_t i = 0; i < read_line.size(); ++i)
+                        if (!picked_flag[i]) next_line.push_back(read_line[i]);
+                    for (size_t j = 0; j < nb; ++j) {
+                        Act& a = *batch[j];
+                        a.P.done += bseg[j];
+                        const double ms = now_ms() - a.P.t0;
+                        std::printf("PP %lld %zu %zu %.1f %.1f %zu\n", a.r.rid, a.P.done, a.r.ids.size(), ms,
+                                    ms > 0 ? 1000.0 * (double) (a.P.done - a.P.from) / ms : 0.0, a.P.from);
+                        std::fflush(stdout);
+                        if (a.P.next_cut < a.P.cuts.size() && a.P.done == (size_t) a.P.cuts[a.P.next_cut].pos) {
+                            const bool sh = a.P.cuts[a.P.next_cut].shared;
+                            bind(a.seq);
+                            m.mark(sh);
+                            bool pic = false;
+                            for (const Pic& q : a.P.pics) pic = pic || (size_t) q.start < a.P.done;
+                            if (sh && a.P.from == 0 && a.P.next_cut == 0 && !pic) prefix_keep();
+                            ++a.P.next_cut;
+                        }
+                        if (bfin[j]) {
+                            bind(a.seq);
+                            start_answer_with_tok(a, ftok[j], flp[j]);
+                        } else if (a.reading && !a.done) {
+                            next_line.push_back(&a);
+                        }
+                    }
+                    read_line = std::move(next_line);
+                    beat();
+                    promote_reads();
+                    if (read_prof)
+                        std::fprintf(stderr, "maya ds4 serve: ragged read turn: %zu prompts, %zu tokens in %.1f ms "
+                                             "(%d reading, %zu waiting)\n",
+                                     nb, bp.total_tokens, dt, multi_reading(), read_bench.size());
+                    return;
+                }
+            }
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
@@ -4857,6 +5028,381 @@ int check_parts(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     return same_last && same_again && same_toks ? 0 : 1;
 }
 
+// --yield-check (tests, with --parallel N and DS4_LAYER_YIELD): the --ids prompt read in conversation 0 alone (its
+// last row's logits), and conversations 1..N-1 - the --ids prompt's first 64 + 8 i tokens each - n greedy tokens alone;
+// then the answers started again and the prompt read again with Model::set_between stepping them (step_multi) in every
+// pause between a chunk's layers, the rest of their tokens after it.  The read's logits must be the same bit for bit;
+// the answers' rows are counted as --multi-check's are.
+int check_yield(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
+    const int N = m.seq_count(), V = m.vocab(), A = N - 1;
+    std::string err;
+    const auto fail = [&](const char* what) {
+        std::fprintf(stderr, "yield check: %s: %s\n", what, err.empty() ? "no logits" : err.c_str());
+        return 1;
+    };
+    const auto read = [&](int i, const std::vector<int>& p) -> bool {
+        m.seq_bind(i);
+        m.reset();
+        for (size_t done = 0; done < p.size();) {
+            const size_t k = std::min<size_t>((size_t) m.feed_unit(), p.size() - done);
+            if (!m.feed(p.data() + done, (int) k, done + k == p.size() ? 1 : 0, err)) return false;
+            done += k;
+        }
+        return true;
+    };
+    std::vector<std::vector<int>> asks((size_t) A);
+    for (int a = 0; a < A; ++a)
+        asks[(size_t) a].assign(ids.begin(), ids.begin() + (long) std::min(ids.size(), (size_t) (64 + 8 * a)));
+    std::vector<float> lg, read_alone;
+    if (!read(0, ids) || !m.logits(read_alone)) return fail("the read alone");
+    std::vector<std::vector<int>> alone((size_t) A), together((size_t) A);
+    std::vector<std::vector<std::vector<float>>> lg_alone((size_t) A);
+    for (int a = 0; a < A; ++a) {
+        if (!read(a + 1, asks[(size_t) a])) return fail("an answer's prompt");
+        int tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+        alone[(size_t) a].push_back(tok);
+        for (int k = 1; k < n; ++k) {
+            if (!m.step(tok, true, err) || !m.logits(lg)) return fail("an answer alone");
+            lg_alone[(size_t) a].push_back(lg);
+            tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+            alone[(size_t) a].push_back(tok);
+        }
+    }
+    for (int a = 0; a < A; ++a) {
+        if (!read(a + 1, asks[(size_t) a])) return fail("an answer's prompt");
+        together[(size_t) a].push_back(m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0));
+    }
+    long long rows = 0, same_rows = 0;
+    double max_d = 0;
+    std::vector<char> same_so_far((size_t) A, 1);
+    std::vector<std::pair<float, float>> split_gap((size_t) A);
+    int rounds = 0, k_at = 1;
+    bool ok = true;
+    std::vector<int> sv((size_t) A), tv((size_t) A);
+    const auto round = [&]() -> bool {
+        for (int a = 0; a < A; ++a) {
+            sv[(size_t) a] = a + 1;
+            tv[(size_t) a] = together[(size_t) a].back();
+        }
+        if (!m.step_multi(sv.data(), tv.data(), A, err) || !m.logits(lg) || lg.size() < (size_t) A * V) return false;
+        for (int a = 0; a < A; ++a) {
+            together[(size_t) a].push_back(m.sample_multi(a, 0.0f, 1.0f, 0, 0.0f, 0, 0));
+            if (!same_so_far[(size_t) a]) continue;
+            const float* x = lg_alone[(size_t) a][(size_t) k_at - 1].data();
+            const float* y = lg.data() + (size_t) a * V;
+            ++rows;
+            if (std::memcmp(x, y, (size_t) V * 4) == 0) ++same_rows;
+            else
+                for (int v = 0; v < V; ++v) max_d = std::max(max_d, (double) std::fabs(x[v] - y[v]));
+            const int ta = alone[(size_t) a][(size_t) k_at], tt = together[(size_t) a].back();
+            if (ta != tt) {
+                same_so_far[(size_t) a] = 0;
+                split_gap[(size_t) a] = {x[ta] - x[tt], y[tt] - y[ta]};
+            }
+        }
+        ++k_at;
+        return true;
+    };
+    m.set_between([&] { return ok && k_at < n; },
+                  [&] {
+                      ok = ok && round();
+                      if (ok) ++rounds;
+                      m.seq_bind(0);
+                  });
+    std::vector<float> read_together;
+    const bool read_ok = read(0, ids) && m.logits(read_together);
+    m.set_between(nullptr, nullptr);
+    if (!read_ok) return fail("the read beside the answers");
+    if (!ok) return fail("a round between layers");
+    while (k_at < n)
+        if (!round()) return fail("an answer after the read");
+    const bool read_same = read_together.size() == read_alone.size() &&
+                           std::memcmp(read_alone.data(), read_together.data(), read_alone.size() * 4) == 0;
+    double read_d = 0;
+    if (!read_same && read_together.size() == read_alone.size())
+        for (size_t v = 0; v < read_alone.size(); ++v)
+            read_d = std::max(read_d, (double) std::fabs(read_alone[v] - read_together[v]));
+    bool tokens_same = true;
+    for (int a = 0; a < A; ++a) {
+        size_t d = 0;
+        while (d < alone[(size_t) a].size() && alone[(size_t) a][d] == together[(size_t) a][d]) ++d;
+        tokens_same = tokens_same && d == alone[(size_t) a].size();
+        if (d < alone[(size_t) a].size())
+            std::printf("yield check: answer %d differs from token %zu on (alone's pick ahead by %.3g there, the other's "
+                        "by %.3g in its own logits)\n", a + 1, d, split_gap[(size_t) a].first, split_gap[(size_t) a].second);
+    }
+    std::printf("yield check: a %zu-token read beside %d answers, %d of their tokens between its layers%s; the read's "
+                "logits %s; the answers' logits, while their tokens are the ones alone, bit for bit in %lld of %lld rows (max |d| "
+                "%.3g), their tokens the same: %s\n",
+                ids.size(), A, rounds, rounds == 0 ? " (none: DS4_LAYER_YIELD not set, or not used for this run)" : "",
+                read_same ? "the same bit for bit" : "DIFFER", same_rows, rows, max_d,
+                tokens_same ? "yes" : "no");
+    if (!read_same) std::printf("yield check: the read's logits differ by up to %.3g\n", read_d);
+    return read_same && rounds > 0 ? 0 : 1;
+}
+
+// --ragged-check (tests, with --parallel N): N distinct cold + resumed (odd & even pos > 0) slices packed into one
+// feed_ragged() call, compared against each sequence fed solo via feed_mark(): max |d|, FP64 KL(ref || rag), top-1,
+// greedy decode tokens, checkpoint 1 restore parity, and DSpark draft/verify parity.
+int check_ragged(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
+    const int N = m.seq_count(), V = m.vocab();
+    if (!m.ragged_ready()) {
+        std::fprintf(stderr, "ragged check: ragged_ready() is false for this configuration\n");
+        return 1;
+    }
+    const int budget = std::min((int) ids.size(), m.prompt_chunk());
+    const int per = std::max(64, std::min(768, budget / N));
+    if (per * N > budget) {
+        std::fprintf(stderr, "ragged check: need at least %d ids for %d seqs\n", per * N, N);
+        return 1;
+    }
+    std::string err;
+    const auto fail = [&](const char* what) {
+        std::fprintf(stderr, "ragged check: %s: %s\n", what, err.empty() ? "failed" : err.c_str());
+        return 1;
+    };
+    std::vector<std::vector<int>> pre((size_t) N), seg((size_t) N);
+    for (int i = 0; i < N; ++i) {
+        // Mix cold (pos==0), odd resumed (pos==37/73), and even resumed (pos==64/128) prefixes.
+        const int plen = (i % 3 == 0) ? 0 : (i % 3 == 1 ? (37 + 12 * (i / 3)) : (64 + 16 * (i / 3)));
+        const int slen = std::max(32, per - plen - (i % 7));
+        const int start = (i * 193) % std::max(1, (int) ids.size() - (plen + slen));
+        if (plen > 0) pre[(size_t) i].assign(ids.begin() + start, ids.begin() + start + plen);
+        seg[(size_t) i].assign(ids.begin() + start + plen, ids.begin() + start + plen + slen);
+    }
+    const auto kl_fp64 = [&](const float* ref, const float* got) -> double {
+        double mr = -1e300, mg = -1e300;
+        for (int v = 0; v < V; ++v) {
+            mr = std::max(mr, (double) ref[v]);
+            mg = std::max(mg, (double) got[v]);
+        }
+        double zr = 0.0, zg = 0.0;
+        for (int v = 0; v < V; ++v) {
+            zr += std::exp((double) ref[v] - mr);
+            zg += std::exp((double) got[v] - mg);
+        }
+        const double lzr = mr + std::log(zr), lzg = mg + std::log(zg);
+        double kl = 0.0;
+        for (int v = 0; v < V; ++v) {
+            const double lr = (double) ref[v] - lzr, lg = (double) got[v] - lzg;
+            kl += std::exp(lr) * (lr - lg);
+        }
+        return std::max(0.0, kl);
+    };
+    const auto argmax_f = [&](const float* x) {
+        int b = 0;
+        for (int v = 1; v < V; ++v)
+            if (x[v] > x[b]) b = v;
+        return b;
+    };
+    // Reference pass: each sequence solo via feed_mark().
+    std::vector<std::vector<float>> ref_lg((size_t) N);
+    std::vector<std::vector<int>> ref_toks((size_t) N);
+    std::vector<int> ref_draft((size_t) N, -1);
+    for (int i = 0; i < N; ++i) {
+        m.seq_bind(i);
+        m.reset();
+        if (!pre[(size_t) i].empty() && !m.feed(pre[(size_t) i].data(), (int) pre[(size_t) i].size(), 0, err))
+            return fail("ref prefix");
+        if (!m.feed_mark(seg[(size_t) i].data(), (int) seg[(size_t) i].size(), 1, 1, err) || !m.logits(ref_lg[(size_t) i]))
+            return fail("ref feed_mark");
+        int tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+        ref_toks[(size_t) i].push_back(tok);
+        if (m.has_drafter()) {
+            std::vector<int> dv;
+            std::vector<float> cf;
+            if (!m.draft(tok, dv, cf, err)) return fail("ref draft");
+            if (!dv.empty()) ref_draft[(size_t) i] = dv[0];
+        }
+        for (int k = 1; k < n; ++k) {
+            if (!m.step(tok, true, err)) return fail("ref step");
+            tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+            ref_toks[(size_t) i].push_back(tok);
+        }
+    }
+    // Ragged pass: prefixes loaded solo, then ALL segments fed together in one feed_ragged() call.
+    std::vector<maya::ds4::Model::RaggedItem> items((size_t) N);
+    for (int i = 0; i < N; ++i) {
+        m.seq_bind(i);
+        m.reset();
+        if (!pre[(size_t) i].empty() && !m.feed(pre[(size_t) i].data(), (int) pre[(size_t) i].size(), 0, err))
+            return fail("rag prefix");
+        items[(size_t) i] = {i, seg[(size_t) i].data(), (int) seg[(size_t) i].size(), true, 1};
+    }
+    if (!m.feed_ragged(items.data(), N, err)) return fail("feed_ragged");
+    std::vector<float> all_lg;
+    if (!m.logits(all_lg) || all_lg.size() < (size_t) N * V) return fail("ragged logits");
+    double max_d = 0.0, max_kl = 0.0;
+    int top1_ok = 0, tok_ok = 0, ck_ok = 0, draft_ok = 0, draft_n = 0;
+    std::vector<int> rag_first((size_t) N);
+    std::vector<float> rag_lg0_run1(all_lg.begin(), all_lg.begin() + V);
+    for (int i = 0; i < N; ++i) {
+        const float* r = ref_lg[(size_t) i].data();
+        const float* g = all_lg.data() + (size_t) i * V;
+        double d_i = 0.0;
+        for (int v = 0; v < V; ++v) d_i = std::max(d_i, (double) std::fabs(r[v] - g[v]));
+        const double kl_i = kl_fp64(r, g);
+        max_d = std::max(max_d, d_i);
+        max_kl = std::max(max_kl, kl_i);
+        const int t_r = argmax_f(r), t_g = argmax_f(g);
+        const int t_s = m.sample_multi(i, 0.0f, 1.0f, 0, 0.0f, 0, 0);
+        rag_first[(size_t) i] = t_s;
+        if (t_r == t_g && t_g == t_s) ++top1_ok;
+        std::printf("ragged check: seq %d (p0=%zu, n=%zu): max |d|=%.3g KL=%.3g top1=%s\n",
+                    i, pre[(size_t) i].size(), seg[(size_t) i].size(), d_i, kl_i,
+                    (t_r == t_g && t_g == t_s) ? "ok" : "DIFF");
+    }
+    for (int i = 0; i < N; ++i) {
+        m.seq_bind(i);
+        int tok = rag_first[(size_t) i];
+        bool same_seq = (tok == ref_toks[(size_t) i][0]);
+        if (m.has_drafter()) {
+            ++draft_n;
+            std::vector<int> dv;
+            std::vector<float> cf;
+            if (!m.draft(tok, dv, cf, err)) return fail("rag draft");
+            const int d0 = dv.empty() ? -1 : dv[0];
+            if (d0 == ref_draft[(size_t) i]) ++draft_ok;
+        }
+        for (int k = 1; k < n; ++k) {
+            if (!m.step(tok, true, err)) return fail("rag step");
+            tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+            same_seq = same_seq && (tok == ref_toks[(size_t) i][(size_t) k]);
+        }
+        if (same_seq) ++tok_ok;
+        // Verify checkpoint 1 restore parity (before final token).
+        const int64_t back_pos = (int64_t) (pre[(size_t) i].size() + seg[(size_t) i].size() - 1);
+        if (m.restore(back_pos) && m.feed(&seg[(size_t) i].back(), 1, 1, err)) {
+            std::vector<float> lg_ck;
+            if (m.logits(lg_ck) && argmax_f(lg_ck.data()) == argmax_f(ref_lg[(size_t) i].data())) ++ck_ok;
+        }
+    }
+    std::printf("ragged check: %d seqs, max |d|=%.3g, max KL=%.3g, top1 %d/%d, greedy(%d) %d/%d, ck1 %d/%d, draft %d/%d\n",
+                N, max_d, max_kl, top1_ok, N, n, tok_ok, N, ck_ok, N, draft_ok, draft_n);
+    bool pass = (top1_ok == N) && (max_kl < 0.05) && (ck_ok == N);
+
+    // Cross-sequence isolation check: keep seq 0 identical and replace seq 1..N-1 tokens with shifted content
+    // of the exact same lengths; seq 0 must still match ref_lg[0] and match run 1 closely.
+    std::vector<std::vector<int>> iso_pre((size_t) N), iso_seg((size_t) N);
+    iso_pre[0] = pre[0];
+    iso_seg[0] = seg[0];
+    for (int i = 1; i < N; ++i) {
+        const int plen = (int) pre[(size_t) i].size();
+        const int slen = (int) seg[(size_t) i].size();
+        const int start2 = (i * 193 + 1009) % std::max(1, (int) ids.size() - (plen + slen));
+        if (plen > 0) iso_pre[(size_t) i].assign(ids.begin() + start2, ids.begin() + start2 + plen);
+        iso_seg[(size_t) i].assign(ids.begin() + start2 + plen, ids.begin() + start2 + plen + slen);
+    }
+    std::vector<maya::ds4::Model::RaggedItem> iso_items((size_t) N);
+    for (int i = 0; i < N; ++i) {
+        m.seq_bind(i);
+        m.reset();
+        if (!iso_pre[(size_t) i].empty() &&
+            !m.feed(iso_pre[(size_t) i].data(), (int) iso_pre[(size_t) i].size(), 0, err))
+            return fail("iso prefix");
+        iso_items[(size_t) i] = {i, iso_seg[(size_t) i].data(), (int) iso_seg[(size_t) i].size(), true, 1};
+    }
+    if (!m.feed_ragged(iso_items.data(), N, err)) return fail("iso feed_ragged");
+    std::vector<float> iso_lg;
+    if (!m.logits(iso_lg) || iso_lg.size() < (size_t) N * V) return fail("iso logits");
+    const double iso_kl_ref = kl_fp64(ref_lg[0].data(), iso_lg.data());
+    const double iso_kl_r1 = kl_fp64(rag_lg0_run1.data(), iso_lg.data());
+    const bool iso_top1 = argmax_f(ref_lg[0].data()) == argmax_f(iso_lg.data());
+    const bool iso_ok = iso_top1 && (iso_kl_ref < 0.05);
+    std::printf("ragged check (iso): seq 0 vs ref KL=%.3g top1=%s, vs run1 KL=%.3g: %s\n",
+                iso_kl_ref, iso_top1 ? "ok" : "DIFF", iso_kl_r1, iso_ok ? "ok" : "FAIL");
+    pass = pass && iso_ok;
+
+    // Combined #1390 inter-layer yield + feed_ragged check when DS4_LAYER_YIELD > 0 and N >= 3.
+    const char* ly_env = ds4_env("DS4_LAYER_YIELD");
+    const int ly_n = ly_env != nullptr ? std::atoi(ly_env) : 0;
+    if (ly_n > 0 && N >= 3) {
+        const size_t ask_len = std::min(ids.size(), (size_t) 64);
+        std::vector<int> ask0(ids.begin(), ids.begin() + (long) ask_len);
+        std::vector<int> alone0, tog0;
+        std::vector<std::vector<float>> lg_alone0;
+        std::vector<float> lg0;
+        m.seq_bind(0);
+        m.reset();
+        if (!m.feed(ask0.data(), (int) ask0.size(), 1, err)) return fail("ly+rag ask0 solo");
+        int tok0 = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+        alone0.push_back(tok0);
+        for (int k = 1; k < n; ++k) {
+            if (!m.step(tok0, true, err) || !m.logits(lg0)) return fail("ly+rag decode0 solo");
+            lg_alone0.push_back(lg0);
+            tok0 = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+            alone0.push_back(tok0);
+        }
+        m.seq_bind(0);
+        m.reset();
+        if (!m.feed(ask0.data(), (int) ask0.size(), 1, err)) return fail("ly+rag ask0 reload");
+        tog0.push_back(m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0));
+        const int M = N - 1;
+        std::vector<maya::ds4::Model::RaggedItem> ly_items((size_t) M);
+        for (int i = 1; i < N; ++i) {
+            m.seq_bind(i);
+            m.reset();
+            if (!pre[(size_t) i].empty() && !m.feed(pre[(size_t) i].data(), (int) pre[(size_t) i].size(), 0, err))
+                return fail("ly+rag prefix");
+            ly_items[(size_t) (i - 1)] = {i, seg[(size_t) i].data(), (int) seg[(size_t) i].size(), true, 1};
+        }
+        long long ly_rows = 0, ly_same_rows = 0;
+        double ly_max_d = 0.0;
+        bool same0 = true, ly_ok = true;
+        int rounds = 0, k_at = 1;
+        const auto round0 = [&]() -> bool {
+            const int s0 = 0;
+            const int t0 = tog0.back();
+            if (!m.step_multi(&s0, &t0, 1, err) || !m.logits(lg0) || lg0.size() < (size_t) V) return false;
+            const int nt = m.sample_multi(0, 0.0f, 1.0f, 0, 0.0f, 0, 0);
+            tog0.push_back(nt);
+            if (same0) {
+                const float* x = lg_alone0[(size_t) (k_at - 1)].data();
+                const float* y = lg0.data();
+                ++ly_rows;
+                if (std::memcmp(x, y, (size_t) V * 4) == 0) ++ly_same_rows;
+                else
+                    for (int v = 0; v < V; ++v) ly_max_d = std::max(ly_max_d, (double) std::fabs(x[v] - y[v]));
+                if (nt != alone0[(size_t) k_at]) same0 = false;
+            }
+            ++k_at;
+            return true;
+        };
+        const int saved_seq = m.seq_bound();
+        m.set_between([&] { return ly_ok && k_at < n; },
+                      [&] {
+                          ly_ok = ly_ok && round0();
+                          if (ly_ok) ++rounds;
+                          m.seq_bind(saved_seq);
+                      });
+        const bool rag_ok = m.feed_ragged(ly_items.data(), M, err);
+        m.set_between(nullptr, nullptr);
+        if (!rag_ok) return fail("ly+rag feed_ragged");
+        if (!ly_ok) return fail("ly+rag round between layers");
+        std::vector<float> ly_rag_lg;
+        if (!m.logits(ly_rag_lg) || ly_rag_lg.size() < (size_t) M * V) return fail("ly+rag logits");
+        while (k_at < n)
+            if (!round0()) return fail("ly+rag decode0 tail");
+        int ly_top1_ok = 0;
+        double ly_max_kl = 0.0;
+        for (int i = 1; i < N; ++i) {
+            const float* r = ref_lg[(size_t) i].data();
+            const float* g = ly_rag_lg.data() + (size_t) (i - 1) * V;
+            const double kl_i = kl_fp64(r, g);
+            ly_max_kl = std::max(ly_max_kl, kl_i);
+            if (argmax_f(r) == argmax_f(g)) ++ly_top1_ok;
+        }
+        const bool ly_tok_same = (tog0 == alone0);
+        const bool ly_pass = (rounds > 0) && ly_tok_same && (ly_top1_ok == M) && (ly_max_kl < 0.05);
+        std::printf("ragged check (yield+ragged): %d rounds between layers; seq 0 tokens same=%s "
+                    "(bit-for-bit %lld/%lld rows, max |d|=%.3g); seqs 1..%d top1 %d/%d, max KL=%.3g: %s\n",
+                    rounds, ly_tok_same ? "yes" : "no", ly_same_rows, ly_rows, ly_max_d,
+                    N - 1, ly_top1_ok, M, ly_max_kl, ly_pass ? "ok" : "FAIL");
+        pass = pass && ly_pass;
+    }
+    return pass ? 0 : 1;
+}
+
 // --marks-check (tests): the --ids prompt with restore points at every whole chunk short of its end, read as the server
 // reads such a prompt - in one call that keeps them on the way (feed_marks) - and as it stopped at each before (feed()
 // up to it, mark() there, feed_mark() of the rest).  With the points on the chunks' bounds both reads take the same
@@ -5052,7 +5598,7 @@ int main(int argc, char** argv) {
     unsigned long long cli_seed = 1;
     int part_port = 0;
     bool mixed_plan = false;   // (--mixed-plan: the front's layer count for this GPU, printed; nothing loaded)
-    bool serve_mode = false, multi_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
+    bool serve_mode = false, multi_check = false, yield_check = false, ragged_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
     std::string prof_run, prof_out, spec_eval_path;
     int sampler_n = 0;
     std::string images, enc_rgb, enc_out;
@@ -5181,6 +5727,8 @@ int main(int argc, char** argv) {
         else if (a == "--parallel") o.seqs = (int) num("--parallel", 1, 8, true);   // (--serve: conversations at once)
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
         else if (a == "--parts-check") parts_check = true;   // (tests: a prompt in parts against one call)
+        else if (a == "--yield-check") yield_check = true;   // (tests: a read paused between layers against it alone)
+        else if (a == "--ragged-check") ragged_check = true;   // (tests: N seqs packed in feed_ragged vs solo)
         else if (a == "--marks-check") marks_check = true;   // (tests: restore points kept in one read, or stopping at each)
         else if (a == "--pack-info") describe = true;
         else if (a == "--profile-run") prof_run = val("--profile-run");
@@ -5214,6 +5762,14 @@ int main(int argc, char** argv) {
     }
     if (parts_check && ids_s.empty()) {
         std::fprintf(stderr, "--parts-check needs --ids (a prompt of two chunks or more)\n");
+        return 2;
+    }
+    if (yield_check && (o.seqs < 2 || ids_s.empty())) {
+        std::fprintf(stderr, "--yield-check needs --parallel 2..8, --ids (a prompt of a chunk or more) and DS4_LAYER_YIELD\n");
+        return 2;
+    }
+    if (ragged_check && (o.seqs < 2 || ids_s.empty())) {
+        std::fprintf(stderr, "--ragged-check needs --parallel 2..8 and --ids\n");
         return 2;
     }
     if (multi_check && (o.seqs < 2 || ids_s.empty())) {
@@ -5367,9 +5923,18 @@ int main(int argc, char** argv) {
         }
         return sampler_test(m, parse_ids(ids_s), sampler_n, cli_seed);
     }
-    if (multi_check) return check_multi(m, parse_ids(ids_s), std::max(2, n));
-    if (parts_check) return check_parts(m, parse_ids(ids_s), std::max(2, n));
-    if (marks_check) return check_marks(m, parse_ids(ids_s), std::max(2, n));
+    if (multi_check || parts_check || yield_check || ragged_check || marks_check) {
+        if (!ids_s.empty() && ids_s[0] == '@') {
+            std::ifstream f(ids_s.substr(1));
+            ids_s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        const std::vector<int> cids = parse_ids(ids_s);
+        if (multi_check) return check_multi(m, cids, std::max(2, n));
+        if (parts_check) return check_parts(m, cids, std::max(2, n));
+        if (yield_check) return check_yield(m, cids, std::max(2, n));
+        if (ragged_check) return check_ragged(m, cids, std::max(2, n));
+        if (marks_check) return check_marks(m, cids, std::max(2, n));
+    }
     if (!ppl.empty()) {   // --ppl FILE: a line a sequence of ids (BOS + text), each in one forward, tokens 2.. scored
         // DS4_PPL_STEP=1 (MAYA_DS4_PPL_STEP; tests): each sequence through the decode path instead - a token a step
         // (Model::step, a one-token forward, as a decoded token's), so a change to decode alone is scored too (decode's
