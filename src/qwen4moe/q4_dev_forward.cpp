@@ -1353,6 +1353,25 @@ struct runner {
                     }
                 }
             }
+            if (f.dspine2_taps.active()) {
+                static constexpr int32_t k_aux_l[5] = {20, 24, 28, 32, 36};
+                static constexpr int32_t k_qsa_l[5] = {23, 27, 31, 35, 39};
+                static constexpr int32_t k_gdn_l[2] = {34, 38};
+                const size_t nbytes = (size_t) (T * d.E) * sizeof(float);
+                for (int k = 0; k < 5; ++k) {
+                    if ((int32_t) il == k_aux_l[k] && f.dspine2_taps.aux[k] != nullptr) {
+                        f.ops->copy(f.L, f.dspine2_taps.aux[k], B(B_CUR), nbytes);
+                    }
+                    if ((int32_t) il == k_qsa_l[k] && f.dspine2_taps.qsa[k] != nullptr) {
+                        f.ops->copy(f.L, f.dspine2_taps.qsa[k], B(B_CUR), nbytes);
+                    }
+                }
+                for (int k = 0; k < 2; ++k) {
+                    if ((int32_t) il == k_gdn_l[k] && f.dspine2_taps.gdn[k] != nullptr) {
+                        f.ops->copy(f.L, f.dspine2_taps.gdn[k], B(B_CUR), nbytes);
+                    }
+                }
+            }
             pre_normed = false;
             const bool attn_comb = L.recr ? gdn((int) il, L, hip_fuse_hc) : attn((int) il, L, false, hip_fuse_hc);
             ablate_write(il);  // the attention / GDN write, before it joins the streams
@@ -1428,6 +1447,10 @@ struct runner {
             float * const hc_dst = (f.skip_head_mm && f.head_cur != nullptr) ? f.head_cur : B(B_CUR);
             hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                    hc_dst, nullptr);
+            if (f.dspine2_taps.active()) {
+                f.ops->copy(f.L, f.dspine2_taps.h_last + r0 * d.E, hc_dst,
+                            (size_t) (st.n_out * d.E) * sizeof(float));
+            }
             if (!f.skip_head_mm) {
                 if (f.split_head) {
                     const bool    do_greedy = f.greedy_head && f.head_arg_dev != nullptr && st.n_out <= 8;
@@ -1452,6 +1475,10 @@ struct runner {
                     mmc(q4fast_head, V.output, hc_dst, d.E, st.n_out, f.logits, hp.n_vocab);
                 }
             }
+        } else if (f.dspine2_taps.active() && T > 0) {
+            hc_mix(B(B_RES) + (T - 1) * d.D, 1, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
+                   B(B_CUR), nullptr);
+            f.ops->copy(f.L, f.dspine2_taps.h_last + (T - 1) * d.E, B(B_CUR), (size_t) d.E * sizeof(float));
         }
         if (f.mtp) {
             mtp_block(B(B_HIN), nullptr);

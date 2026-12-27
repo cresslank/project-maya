@@ -25,6 +25,8 @@
 #include "gpu/q4a_head.h"
 #include "q4_ablate_capture.h"
 #include "q4_cal.h"
+#include "q4_dspine2_gpu.h"
+#include "q4_dspine2_model.h"
 #include "q4_fitq_scratch.h"
 #include "q4_dev_forward.h"
 #include "q4_dev_hcfast.h"
@@ -943,7 +945,24 @@ class dev_backend final : public q4::backend {
             draft_pin_ = nullptr;
         }
         rps_.clear();
+        dsp2_handle_.reset();
+        dsp2_model_.reset();
+        for (void * p : dsp2_allocs_head_) {
+            try {
+                ops_->release(head_dev_, p, q4_mem::device);
+            } catch (...) {
+            }
+        }
+        dsp2_allocs_head_.clear();
         for (dev_part & pt : parts_) {
+            for (void * p : pt.dsp2_cap_allocs) {
+                try {
+                    ops_->release(pt.dev, p, q4_mem::device);
+                } catch (...) {
+                }
+            }
+            pt.dsp2_cap_allocs.clear();
+            pt.f.dspine2_taps = {};
             for (void * p : pt.allocs) {
                 try {
                     ops_->release(pt.dev, p, q4_mem::device);
@@ -1121,6 +1140,9 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) dst].miss_floor  = seqs_[(size_t) src].miss_floor;
         seqs_[(size_t) dst].hit_streak  = seqs_[(size_t) src].hit_streak;
         seqs_[(size_t) dst].miss_streak = seqs_[(size_t) src].miss_streak;
+        if (dsp2_handle_ && dst != src) {
+            dsp2_copy_seq(src, dst);
+        }
         upload_pages(false);
     }
 
@@ -1271,7 +1293,7 @@ class dev_backend final : public q4::backend {
     void append_batch(const std::vector<q4::append_entry> & entries) override {
         // Keep paths needing per-step host work (expert placement, taps, callbacks) ordered.
         if (entries.size() < 2 || n_dev_ < 2 || pipe_mb_env_ == 0 || swap_on_ || parts_[0].f.host_sel ||
-            !tap_ids_.empty() || mixed_ || q4::ablate_capture_on()) {
+            !tap_ids_.empty() || mixed_ || dsp2_handle_ || q4::ablate_capture_on()) {
             return q4::backend::append_batch(entries);
         }
         std::vector<bool> seen((size_t) n_s_);
@@ -1706,7 +1728,7 @@ class dev_backend final : public q4::backend {
                 const bool step_win_commit =
                     n_dev_ == 1 && !split_head_ && opt.verify_window && want_argmax && win_commit_dev_ != nullptr &&
                     parts_[0].win_storage != nullptr && parts_[0].graphs && T >= 2 && T <= 8 && n_out == T && in.n == T &&
-                    !parts_[0].f.host_sel && !lane_step(parts_[0], (int32_t) T) &&
+                    !parts_[0].f.host_sel && !dsp2_handle_ && !lane_step(parts_[0], (int32_t) T) &&
                     !(parts_[0].f.ablate && q4::ablate_capture_on()) &&
                     (attn_layers_.size() + mtp_layers_.size()) <= 16;
                 run_step(st, stage_argmax, step_win_commit);
@@ -1814,6 +1836,9 @@ class dev_backend final : public q4::backend {
                     const size_t         old = tr.size();
                     tr.resize(old + (size_t) (T * info_.n_embd));
                     ops_->copy(pt.L, tr.data() + old, src, (size_t) (T * info_.n_embd) * sizeof(float));
+                }
+                if (dsp2_handle_) {
+                    dsp2_update_after_step(seq, len0 + done, (int32_t) T, opt.verify_window && T <= 16);
                 }
                 {
                     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
@@ -1933,6 +1958,9 @@ class dev_backend final : public q4::backend {
             }
         }
         const int32_t id = next_rp_++;
+        if (dsp2_handle_) {
+            dsp2_rp_save(seq, r.dsp2);
+        }
         rps_[id]         = std::move(r);
         q4::restore_point p;
         p.id    = id;
@@ -1989,6 +2017,9 @@ class dev_backend final : public q4::backend {
         if (mixed_) {
             mixed_->truncate(it->second.pos);
         }
+        if (dsp2_handle_) {
+            dsp2_rp_restore(seq, it->second.dsp2);
+        }
         reset_clock(seq);
         pages_->truncate(seq, it->second.pos);
         upload_pages(false);
@@ -2036,6 +2067,9 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) seq].cells.truncate(len);
         if (mixed_) {
             mixed_->truncate(len);
+        }
+        if (dsp2_handle_) {
+            dsp2_window_keep(seq, len);
         }
         pages_->truncate(seq, len);
         upload_pages(false);
@@ -2212,6 +2246,213 @@ class dev_backend final : public q4::backend {
         for (const std::vector<float> & r : taps_[(size_t) seq]) {
             out.insert(out.end(), r.begin(), r.end());
         }
+        return true;
+    }
+
+    bool dspine2_ready() const override { return dsp2_handle_ != nullptr; }
+
+    bool dspine2_load(const std::string & path, std::string & err) override {
+        err.clear();
+        const q4::dspine2_gpu_ops * ops = q4::dspine2_gpu();
+        if (!ops || !ops->load || !ops->propose) {
+            err = "DSpine2 GPU backend is not linked in this build";
+            return false;
+        }
+        if (info_.n_embd != q4::dspine2_model::H || m_.hp().n_layer < 40) {
+            err = "DSpine2 requires a 40+-layer Qwen4 target with hidden_size=2048";
+            return false;
+        }
+        static constexpr int32_t k_aux_l[5] = {20, 24, 28, 32, 36};
+        static constexpr int32_t k_qsa_l[5] = {23, 27, 31, 35, 39};
+        static constexpr int32_t k_gdn_l[2] = {34, 38};
+        for (int k = 0; k < 5; ++k) {
+            if (owner_of(k_qsa_l[k]).dev != head_dev_) {
+                err = "DSpine2 requires QSA target layer " + std::to_string(k_qsa_l[k]) + " on head GPU";
+                return false;
+            }
+        }
+        for (int k = 0; k < 2; ++k) {
+            if (owner_of(k_gdn_l[k]).dev != head_dev_) {
+                err = "DSpine2 requires GDN target layer " + std::to_string(k_gdn_l[k]) + " on head GPU";
+                return false;
+            }
+        }
+        sync_all();
+        drop_graphs();
+        try {
+            auto dm = std::make_unique<q4::dspine2_model>(path);
+            const dev_part & head_pt = parts_[(size_t) head_dev_];
+            const uint64_t free_vram = ops_->info(head_dev_).mem_free;
+            // Release any prior DSpine2 allocations first.
+            dsp2_handle_.reset();
+            dsp2_model_.reset();
+            for (void * p : dsp2_allocs_head_) {
+                ops_->release(head_dev_, p, q4_mem::device);
+            }
+            dsp2_allocs_head_.clear();
+            for (dev_part & pt : parts_) {
+                for (void * p : pt.dsp2_cap_allocs) {
+                    ops_->release(pt.dev, p, q4_mem::device);
+                }
+                pt.dsp2_cap_allocs.clear();
+                pt.f.dspine2_taps = {};
+            }
+            // Allocate step capture buffers on owning devices (separate from tap_ids_ so CUDA graphs stay on!).
+            const size_t cap_b = (size_t) Tc_ * (size_t) info_.n_embd * sizeof(float);
+            auto alloc_cap = [&](dev_part & pt) -> float * {
+                void * p = ops_->alloc(pt.dev, cap_b, q4_mem::device);
+                pt.dsp2_cap_allocs.push_back(p);
+                return static_cast<float *>(p);
+            };
+            for (int k = 0; k < 5; ++k) {
+                dev_part & pa = owner_of_mut(k_aux_l[k]);
+                pa.f.dspine2_taps.aux[k] = alloc_cap(pa);
+                dev_part & pq = owner_of_mut(k_qsa_l[k]);
+                pq.f.dspine2_taps.qsa[k] = alloc_cap(pq);
+            }
+            for (int k = 0; k < 2; ++k) {
+                dev_part & pg = owner_of_mut(k_gdn_l[k]);
+                pg.f.dspine2_taps.gdn[k] = alloc_cap(pg);
+            }
+            {
+                dev_part & hp_pt = parts_[(size_t) head_dev_];
+                hp_pt.f.dspine2_taps.h_last = alloc_cap(hp_pt);
+            }
+            // Allocate per-sequence live + verify-window state on head_dev_.
+            const int32_t E = (int32_t) info_.n_embd;
+            auto alloc_h = [&](size_t floats) -> float * {
+                void * p = ops_->alloc(head_dev_, floats * sizeof(float), q4_mem::device);
+                dsp2_allocs_head_.push_back(p);
+                ops_->fill(head_pt.L, p, 0, floats * sizeof(float));
+                return static_cast<float *>(p);
+            };
+            dsp2_seqs_.assign((size_t) n_s_, dsp2_seq_state{});
+            for (int32_t s = 0; s < n_s_; ++s) {
+                auto & st = dsp2_seqs_[(size_t) s];
+                st.h_prev       = alloc_h((size_t) E);
+                st.aux_prev     = alloc_h((size_t) 5 * E);
+                st.qsa_query    = alloc_h((size_t) 5 * E);
+                st.gdn_bnd_x    = alloc_h((size_t) 2 * 3 * E);
+                st.win_h        = alloc_h((size_t) 16 * E);
+                st.win_aux      = alloc_h((size_t) 5 * 16 * E);
+                st.win_qsa      = alloc_h((size_t) 5 * 16 * E);
+                st.win_gdn      = alloc_h((size_t) 2 * 16 * E);
+                st.win_bnd_prev = alloc_h((size_t) 2 * 3 * E);
+                st.valid        = false;
+            }
+            // Load weights onto runtime CUDA device index (not logical head_dev_!).
+            q4::dspine2_gpu_handle * raw = ops->load(*dm, m_, head_pt.di.index, free_vram, err);
+            if (!raw) {
+                for (void * p : dsp2_allocs_head_) ops_->release(head_dev_, p, q4_mem::device);
+                dsp2_allocs_head_.clear();
+                for (dev_part & pt : parts_) {
+                    for (void * p : pt.dsp2_cap_allocs) ops_->release(pt.dev, p, q4_mem::device);
+                    pt.dsp2_cap_allocs.clear();
+                    pt.f.dspine2_taps = {};
+                }
+                return false;
+            }
+            dsp2_handle_.reset(raw);
+            dsp2_model_ = std::move(dm);
+            return true;
+        } catch (const std::exception & e) {
+            err = std::string("DSpine2 load: ") + e.what();
+            return false;
+        }
+    }
+
+    bool dspine2_propose(int32_t seq, int32_t anchor, int32_t n_prop,
+                         const q4::sampling_params * smp, q4::rng256 * rng,
+                         std::vector<int32_t> & tokens, std::vector<float> & conf,
+                         std::vector<int32_t> & q_ids, std::vector<float> & q_probs, int32_t & q_k,
+                         std::string & err) override {
+        check_seq(seq);
+        tokens.clear(); conf.clear(); q_ids.clear(); q_probs.clear(); q_k = 0;
+        if (!dsp2_handle_) {
+            err = "DSpine2 is not loaded";
+            return false;
+        }
+        static constexpr int32_t k_qsa_l[5] = {23, 27, 31, 35, 39};
+        static constexpr int32_t k_gdn_l[2] = {34, 38};
+        const dev_part & head_pt = parts_[(size_t) head_dev_];
+        ops_->sync(head_pt.L);
+
+        const q4::hparams & hp = m_.hp();
+        const int64_t anc_pos  = seqs_[(size_t) seq].cells.size();
+        const auto &  st       = dsp2_seqs_[(size_t) seq];
+
+        q4::dspine2_run_ctx ctx{};
+        ctx.seq           = seq;
+        ctx.anchor        = anchor;
+        ctx.anc_pos       = (int32_t) anc_pos;
+        ctx.n_prop        = std::max<int32_t>(1, std::min<int32_t>(7, n_prop));
+        ctx.valid         = st.valid && anc_pos > 0;
+        ctx.h_prev        = st.h_prev;
+        ctx.aux_prev      = st.aux_prev;
+        ctx.qsa_query     = st.qsa_query;
+        ctx.gdn_bnd_x     = st.gdn_bnd_x;
+        ctx.gdn_bnd_valid = st.gdn_bnd_valid;
+        std::vector<float> rope_row;
+        if (ctx.valid && anc_pos > q4::dspine2_model::K_SEL && builder_) {
+            const q4_rope_params & rp = builder_->rope();
+            if (rp.n_rot > 0) {
+                rope_row.resize((size_t) rp.n_rot);
+                const int32_t p4[4] = {(int32_t) anc_pos, (int32_t) anc_pos, (int32_t) anc_pos, (int32_t) anc_pos};
+                q4_rope_row(rp, p4, rope_row.data());
+                ctx.idx_rope  = rope_row.data();
+                ctx.idx_n_rot = rp.n_rot;
+            }
+        }
+        for (int k = 0; k < 5; ++k) {
+            const int32_t    il = k_qsa_l[k];
+            const q4w_layer & L = plan_.dev.layers[(size_t) il];
+            auto &           kd = ctx.qsa_kv[(size_t) k];
+            kd.pages       = head_pt.f.pages;
+            kd.page_bytes  = head_pt.kl.page_bytes;
+            kd.page_cells  = head_pt.kl.page_cells;
+            kd.page_tab    = head_pt.f.page_tab;
+            kd.max_pages   = head_pt.f.max_pages;
+            kd.k_off       = head_pt.kl.k_off[(size_t) il];
+            kd.v_off       = head_pt.kl.v_off[(size_t) il];
+            kd.kp_off      = head_pt.kl.kp_off[(size_t) il];
+            kd.kv_type     = kv_type_;
+            kd.nkv         = (int32_t) hp.n_head_kv[(size_t) il];
+            kd.hd          = (int32_t) hp.head_dim;
+            kd.kp          = (int32_t) hp.kpool;
+            kd.ih          = (int32_t) hp.indexer_n_head;
+            kd.idim        = (int32_t) hp.indexer_head_size;
+            kd.top_k       = (int32_t) hp.indexer_top_k;
+            kd.n_rot       = (int32_t) hp.n_rot;
+            kd.eps         = hp.f_norm_rms_eps;
+            kd.rope_theta  = hp.rope_freq_base;
+            kd.idx_q_w     = L.idx_q.data;
+            kd.idx_q_type  = L.idx_q.type;
+            kd.idx_q_rb    = L.idx_q.row_bytes;
+            kd.idx_q_scale = L.idx_q.scale;
+            kd.idx_q_norm  = L.idx_q_norm.data;
+        }
+        for (int k = 0; k < 2; ++k) {
+            const int32_t il = k_gdn_l[k];
+            ctx.gdn_state[(size_t) k] =
+                reinterpret_cast<const float *>(slot_ptr(head_pt, seq) + head_pt.sl.ssm[(size_t) il]);
+        }
+        ctx.head_data  = plan_.dev.output.data;
+        ctx.head_type  = plan_.dev.output.type;
+        ctx.head_rb    = plan_.dev.output.row_bytes;
+        ctx.head_scale = plan_.dev.output.scale;
+        ctx.n_vocab    = (int32_t) hp.n_vocab;
+        ctx.smp        = smp;
+        ctx.rng        = rng;
+
+        q4::dspine2_run_out out;
+        if (!q4::dspine2_gpu()->propose(dsp2_handle_.get(), ctx, out, err)) {
+            return false;
+        }
+        tokens  = std::move(out.tokens);
+        conf    = std::move(out.conf);
+        q_ids   = std::move(out.q_ids);
+        q_probs = std::move(out.q_probs);
+        q_k     = out.q_k;
         return true;
     }
 
@@ -2396,6 +2637,7 @@ class dev_backend final : public q4::backend {
         uint64_t              kv_vram_bytes = 0;
         uint64_t              kv_ram_bytes  = 0;
         std::vector<void *>   taps_dev;
+        std::vector<void *>   dsp2_cap_allocs;
         std::map<uint64_t, int> graphs_map;
         bool                  graphs = false;
         uint64_t              pages_ver = ~(uint64_t) 0;
@@ -2430,12 +2672,35 @@ class dev_backend final : public q4::backend {
             }
         }
     };
+    struct dsp2_rp_snap {
+        bool                 saved = false;
+        bool                 valid = false;
+        uint8_t              gdn_bnd_valid[3] = {0, 0, 0};
+        std::vector<float>   h_prev, aux_prev, qsa_query, gdn_bnd_x;
+    };
+    struct dsp2_seq_state {
+        float *  h_prev       = nullptr;  // [E]
+        float *  aux_prev     = nullptr;  // [5][E]
+        float *  qsa_query    = nullptr;  // [5][E]
+        float *  gdn_bnd_x    = nullptr;  // [2][3][E] oldest first
+        float *  win_h        = nullptr;  // [16][E]
+        float *  win_aux      = nullptr;  // [5][16][E]
+        float *  win_qsa      = nullptr;  // [5][16][E]
+        float *  win_gdn      = nullptr;  // [2][16][E]
+        float *  win_bnd_prev = nullptr;  // [2][3][E]
+        uint8_t  gdn_bnd_valid[3] = {0, 0, 0};
+        uint8_t  win_bnd_valid_prev[3] = {0, 0, 0};
+        int64_t  win_len0 = 0;
+        int32_t  win_T    = 0;
+        bool     valid    = false;
+    };
     struct rp_t {
         std::vector<uint8_t> tails;
         int64_t                           pos  = 0;
         bool                              pool = true;
         std::vector<std::vector<uint8_t>> state;      // per device (host fallback or rp_read)
         std::vector<std::unique_ptr<void, slot_deleter>> dev_state;  // empty for deserialized points
+        dsp2_rp_snap                      dsp2;
     };
 
     void sync_all() const {
@@ -3101,6 +3366,12 @@ class dev_backend final : public q4::backend {
         {
             const dev_part & pt = parts_[(size_t) head_dev_];
             copy_up(pt, seq, pt.sl.last_h, v.last, (uint64_t) hp.hc_dim() * 4);
+        }
+        if (dsp2_handle_) {
+            dsp2_seqs_[(size_t) seq].valid = false;
+            dsp2_seqs_[(size_t) seq].gdn_bnd_valid[0] = 0;
+            dsp2_seqs_[(size_t) seq].gdn_bnd_valid[1] = 0;
+            dsp2_seqs_[(size_t) seq].gdn_bnd_valid[2] = 0;
         }
         if (mtp_) {
             const int32_t    il = mtp_layers_[0];
@@ -6549,6 +6820,153 @@ class dev_backend final : public q4::backend {
         if (!taps_.empty()) {
             taps_[(size_t) s].clear();
         }
+        if (dsp2_handle_ && (size_t) s < dsp2_seqs_.size()) {
+            dsp2_seqs_[(size_t) s].valid = false;
+            dsp2_seqs_[(size_t) s].gdn_bnd_valid[0] = 0;
+            dsp2_seqs_[(size_t) s].gdn_bnd_valid[1] = 0;
+            dsp2_seqs_[(size_t) s].gdn_bnd_valid[2] = 0;
+            dsp2_seqs_[(size_t) s].win_T = 0;
+        }
+    }
+
+    void dsp2_copy_aux_row(int k, int32_t il, int32_t src_row, int32_t nrows, float * dst) const {
+        const dev_part & src_pt = owner_of(il);
+        const float *    src    = src_pt.f.dspine2_taps.aux[k] + (size_t) src_row * (size_t) info_.n_embd;
+        const size_t     bytes  = (size_t) nrows * (size_t) info_.n_embd * sizeof(float);
+        if (src_pt.dev == head_dev_) {
+            ops_->copy(parts_[(size_t) head_dev_].L, dst, src, bytes);
+        } else {
+            ops_->copy_peer(head_dev_, dst, src_pt.dev, src, bytes);
+        }
+    }
+
+    void dsp2_push_bnd(dsp2_seq_state & st, const float * src_gdn[2], int32_t T) const {
+        const dev_part & hp_pt = parts_[(size_t) head_dev_];
+        const size_t E = (size_t) info_.n_embd;
+        const size_t row_b = E * sizeof(float);
+        if (T >= 3) {
+            for (int k = 0; k < 2; ++k) {
+                ops_->copy(hp_pt.L, st.gdn_bnd_x + (size_t) k * 3 * E,
+                           src_gdn[k] + (size_t) (T - 3) * E, 3 * row_b);
+            }
+            st.gdn_bnd_valid[0] = st.gdn_bnd_valid[1] = st.gdn_bnd_valid[2] = 1;
+        } else if (T > 0) {
+            const int32_t keep = 3 - T;
+            for (int k = 0; k < 2; ++k) {
+                float * bnd = st.gdn_bnd_x + (size_t) k * 3 * E;
+                for (int r = 0; r < keep; ++r) {
+                    ops_->copy(hp_pt.L, bnd + (size_t) r * E, bnd + (size_t) (r + T) * E, row_b);
+                }
+                ops_->copy(hp_pt.L, bnd + (size_t) keep * E, src_gdn[k], (size_t) T * row_b);
+            }
+            for (int r = 0; r < keep; ++r) st.gdn_bnd_valid[r] = st.gdn_bnd_valid[r + T];
+            for (int r = keep; r < 3; ++r) st.gdn_bnd_valid[r] = 1;
+        }
+    }
+
+    void dsp2_update_after_step(int32_t seq, int64_t len0, int32_t T, bool is_verify) {
+        if (T <= 0) return;
+        static constexpr int32_t k_aux_l[5] = {20, 24, 28, 32, 36};
+        const dev_part & hp_pt = parts_[(size_t) head_dev_];
+        auto &           st    = dsp2_seqs_[(size_t) seq];
+        const size_t     E     = (size_t) info_.n_embd;
+        const size_t     row_b = E * sizeof(float);
+        if (is_verify) {
+            ops_->copy(hp_pt.L, st.win_bnd_prev, st.gdn_bnd_x, 2 * 3 * row_b);
+            std::memcpy(st.win_bnd_valid_prev, st.gdn_bnd_valid, 3);
+            st.win_len0 = len0;
+            st.win_T    = T;
+            ops_->copy(hp_pt.L, st.win_h, hp_pt.f.dspine2_taps.h_last, (size_t) T * row_b);
+            for (int k = 0; k < 5; ++k) {
+                dsp2_copy_aux_row(k, k_aux_l[k], 0, T, st.win_aux + (size_t) k * 16 * E);
+                ops_->copy(hp_pt.L, st.win_qsa + (size_t) k * 16 * E, hp_pt.f.dspine2_taps.qsa[k], (size_t) T * row_b);
+            }
+            for (int k = 0; k < 2; ++k) {
+                ops_->copy(hp_pt.L, st.win_gdn + (size_t) k * 16 * E, hp_pt.f.dspine2_taps.gdn[k], (size_t) T * row_b);
+            }
+        }
+        ops_->copy(hp_pt.L, st.h_prev, hp_pt.f.dspine2_taps.h_last + (size_t) (T - 1) * E, row_b);
+        for (int k = 0; k < 5; ++k) {
+            dsp2_copy_aux_row(k, k_aux_l[k], T - 1, 1, st.aux_prev + (size_t) k * E);
+            ops_->copy(hp_pt.L, st.qsa_query + (size_t) k * E,
+                       hp_pt.f.dspine2_taps.qsa[k] + (size_t) (T - 1) * E, row_b);
+        }
+        const float * gdn_src[2] = {hp_pt.f.dspine2_taps.gdn[0], hp_pt.f.dspine2_taps.gdn[1]};
+        dsp2_push_bnd(st, gdn_src, T);
+        st.valid = true;
+    }
+
+    void dsp2_window_keep(int32_t seq, int64_t len) {
+        const dev_part & hp_pt = parts_[(size_t) head_dev_];
+        auto &           st    = dsp2_seqs_[(size_t) seq];
+        const size_t     E     = (size_t) info_.n_embd;
+        const size_t     row_b = E * sizeof(float);
+        const int64_t    kept  = len - st.win_len0;
+        if (st.win_T <= 0 || kept < 1 || kept > st.win_T) {
+            st.valid = false;
+            return;
+        }
+        const int32_t last = (int32_t) (kept - 1);
+        ops_->copy(hp_pt.L, st.h_prev, st.win_h + (size_t) last * E, row_b);
+        for (int k = 0; k < 5; ++k) {
+            ops_->copy(hp_pt.L, st.aux_prev + (size_t) k * E, st.win_aux + (size_t) (k * 16 + last) * E, row_b);
+            ops_->copy(hp_pt.L, st.qsa_query + (size_t) k * E, st.win_qsa + (size_t) (k * 16 + last) * E, row_b);
+        }
+        ops_->copy(hp_pt.L, st.gdn_bnd_x, st.win_bnd_prev, 2 * 3 * row_b);
+        std::memcpy(st.gdn_bnd_valid, st.win_bnd_valid_prev, 3);
+        const float * gdn_win[2] = {st.win_gdn, st.win_gdn + 16 * E};
+        dsp2_push_bnd(st, gdn_win, (int32_t) kept);
+        st.valid = true;
+        st.win_T = 0;
+    }
+
+    void dsp2_rp_save(int32_t seq, dsp2_rp_snap & out) const {
+        const dev_part & hp_pt = parts_[(size_t) head_dev_];
+        const auto &     st    = dsp2_seqs_[(size_t) seq];
+        const size_t     E     = (size_t) info_.n_embd;
+        out.saved = true;
+        out.valid = st.valid;
+        std::memcpy(out.gdn_bnd_valid, st.gdn_bnd_valid, 3);
+        out.h_prev.resize(E);
+        out.aux_prev.resize(5 * E);
+        out.qsa_query.resize(5 * E);
+        out.gdn_bnd_x.resize(2 * 3 * E);
+        ops_->copy(hp_pt.L, out.h_prev.data(), st.h_prev, E * sizeof(float));
+        ops_->copy(hp_pt.L, out.aux_prev.data(), st.aux_prev, 5 * E * sizeof(float));
+        ops_->copy(hp_pt.L, out.qsa_query.data(), st.qsa_query, 5 * E * sizeof(float));
+        ops_->copy(hp_pt.L, out.gdn_bnd_x.data(), st.gdn_bnd_x, 2 * 3 * E * sizeof(float));
+    }
+
+    void dsp2_rp_restore(int32_t seq, const dsp2_rp_snap & in) {
+        const dev_part & hp_pt = parts_[(size_t) head_dev_];
+        auto &           st    = dsp2_seqs_[(size_t) seq];
+        if (!in.saved) {
+            st.valid = false;
+            st.gdn_bnd_valid[0] = st.gdn_bnd_valid[1] = st.gdn_bnd_valid[2] = 0;
+            return;
+        }
+        const size_t E = (size_t) info_.n_embd;
+        st.valid = in.valid;
+        std::memcpy(st.gdn_bnd_valid, in.gdn_bnd_valid, 3);
+        ops_->copy(hp_pt.L, st.h_prev, in.h_prev.data(), E * sizeof(float));
+        ops_->copy(hp_pt.L, st.aux_prev, in.aux_prev.data(), 5 * E * sizeof(float));
+        ops_->copy(hp_pt.L, st.qsa_query, in.qsa_query.data(), 5 * E * sizeof(float));
+        ops_->copy(hp_pt.L, st.gdn_bnd_x, in.gdn_bnd_x.data(), 2 * 3 * E * sizeof(float));
+        st.win_T = 0;
+    }
+
+    void dsp2_copy_seq(int32_t src, int32_t dst) {
+        const dev_part & hp_pt = parts_[(size_t) head_dev_];
+        const auto &     a     = dsp2_seqs_[(size_t) src];
+        auto &           b     = dsp2_seqs_[(size_t) dst];
+        const size_t     E     = (size_t) info_.n_embd;
+        ops_->copy(hp_pt.L, b.h_prev, a.h_prev, E * sizeof(float));
+        ops_->copy(hp_pt.L, b.aux_prev, a.aux_prev, 5 * E * sizeof(float));
+        ops_->copy(hp_pt.L, b.qsa_query, a.qsa_query, 5 * E * sizeof(float));
+        ops_->copy(hp_pt.L, b.gdn_bnd_x, a.gdn_bnd_x, 2 * 3 * E * sizeof(float));
+        std::memcpy(b.gdn_bnd_valid, a.gdn_bnd_valid, 3);
+        b.valid = a.valid;
+        b.win_T = 0;
     }
 
     void upload_step_record(const dev_part & pt, const q4_step & st, const uint8_t * rec, const q4_launch & l,
@@ -6784,6 +7202,10 @@ class dev_backend final : public q4::backend {
     std::vector<int32_t>             tap_ids_;
     std::unique_ptr<q4::mixed_history> mixed_;
     std::vector<std::vector<std::vector<float>>> taps_;
+    std::unique_ptr<q4::dspine2_model>      dsp2_model_;
+    std::unique_ptr<q4::dspine2_gpu_handle> dsp2_handle_;
+    std::vector<void *>                     dsp2_allocs_head_;
+    mutable std::vector<dsp2_seq_state>     dsp2_seqs_;
     std::vector<int32_t>             attn_layers_;
     std::vector<int32_t>             gdn_layers_;
     std::vector<int32_t>             mtp_layers_;

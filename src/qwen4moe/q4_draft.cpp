@@ -146,6 +146,44 @@ int32_t spec_residual(const std::vector<std::pair<int32_t, double>> & p, const f
     return last;
 }
 
+// Sparse proposal lookup & residual draw for compact top-K distributions (q_ids/q_probs).
+double sparse_q_lookup(const int32_t * q_ids, const float * q_probs, int32_t q_k, int32_t id) {
+    for (int32_t i = 0; i < q_k; ++i) {
+        if (q_ids[i] == id) {
+            return (double) q_probs[i];
+        }
+    }
+    return 0.0;
+}
+
+int32_t spec_residual_sparse(const std::vector<std::pair<int32_t, double>> & p,
+                             const int32_t * q_ids, const float * q_probs, int32_t q_k, double u) {
+    double sum = 0.0;
+    for (const auto & x : p) {
+        const double r = x.second - sparse_q_lookup(q_ids, q_probs, q_k, x.first);
+        if (r > 0.0) {
+            sum += r;
+        }
+    }
+    if (!(sum > 0.0)) {
+        return p.empty() ? -1 : p.back().first;
+    }
+    const double target = u * sum;
+    double       acc    = 0.0;
+    int32_t      last   = p.back().first;
+    for (const auto & x : p) {
+        const double r = x.second - sparse_q_lookup(q_ids, q_probs, q_k, x.first);
+        if (r > 0.0) {
+            last = x.first;
+            acc += r;
+            if (target < acc) {
+                return x.first;
+            }
+        }
+    }
+    return last;
+}
+
 // The row a step reads must be finite: a NaN there is the conversation's state dropped.
 void check_row(const float * row, uint32_t n_vocab, int64_t at) {
     for (uint32_t i = 0; i < n_vocab; ++i) {
@@ -291,6 +329,30 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
     for (size_t i = 0; i < out.tokens.size(); ++i) {
         if (told) {
             c *= std::min(1.0f, std::max(0.0f, p_[i]));
+        }
+        out.cum.push_back(c);
+    }
+}
+
+// --- DSpine2 drafter -------------------------------------------------------------------------------------------------
+
+void dspine2_drafter::propose(const draft_query & q, draft_proposal & out) {
+    out.clear();
+    if (q.be == nullptr || !q.be->dspine2_ready() || q.n_hist == 0 || q.n_max <= 0) {
+        return;
+    }
+    const int32_t last   = q.hist[q.n_hist - 1];
+    const int32_t n_prop = std::min<int32_t>(7, q.n_max);
+    std::string   err;
+    std::vector<float> conf;
+    if (!q.be->dspine2_propose(q.seq, last, n_prop, q.smp, q.rng, out.tokens, conf,
+                               out.q_ids, out.q_probs, out.q_k, err)) {
+        throw error(err.empty() ? "DSpine2 propose failed" : err);
+    }
+    float c = 1.0f;
+    for (size_t i = 0; i < out.tokens.size(); ++i) {
+        if (i < conf.size()) {
+            c *= std::min(1.0f, std::max(0.0f, conf[i]));
         }
         out.cum.push_back(c);
     }
@@ -486,7 +548,7 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
         // q is the request's own sampler on the head's row. So a copy of the sampler (its settings and the history
         // the prompt left) turns those rows into q, and a stream of its own draws the drafts, the acceptance tests
         // and the residuals (the request's seed picks it, so a seed repeats its answer).
-        if (dp_.mtp && !s_.smp->greedy()) {
+        if ((dp_.mtp || !s_.more.empty()) && !s_.smp->greedy()) {
             q_smp_.reset(new sampler(*s_.smp));
             d_rng_.seed(mix64(s_.smp->seed() ^ 0x51ed270bf7d1a1e5ull));
         }
@@ -535,6 +597,10 @@ void spec_decoder::cut(draft_proposal & p, bool trusted) const {
             p.cum.resize(i);
             if (p.q.size() > i * (size_t) n_vocab_) {
                 p.q.resize(i * (size_t) n_vocab_);  // (one row per token still: the verify step reads row j for j)
+            }
+            if (p.q_k > 0 && p.q_ids.size() > i * (size_t) p.q_k) {
+                p.q_ids.resize(i * (size_t) p.q_k);
+                p.q_probs.resize(i * (size_t) p.q_k);
             }
             return;
         }
@@ -721,7 +787,14 @@ const spec_decoder::plan & spec_decoder::prepare() {
     }
     const int64_t room = s_.max_new - n_gen_ - 1;  // tokens the drafts' rows could still write
     // the adaptive length, never below spec_n_min (those drafts are offered whatever their confidence)
-    const int32_t want = std::min(std::max(n_cur_, dp_.n_min), dp_.window - 1);
+    bool has_fixed = false;
+    for (drafter * d : s_.more) {
+        if (d->fixed_length()) {
+            has_fixed = true;
+            break;
+        }
+    }
+    const int32_t want = has_fixed ? (dp_.window - 1) : std::min(std::max(n_cur_, dp_.n_min), dp_.window - 1);
     int32_t       n    = dp_.window > 1 ? (int32_t) std::min<int64_t>(want, room) : 0;
     if (n > 0 && s_.sync_every > 0) {  // the round may hold up to the next multiple, not past it
         const int64_t held = (int64_t) (s_.live->size() - live0_);
@@ -738,6 +811,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
         q.n_free = std::min(dp_.n_min, n);
         q.p_min  = dp_.min_p;
         q.q_smp  = q_smp_.get();
+        q.smp    = q_smp_ ? &s_.smp->params() : nullptr;
         q.rng    = q_smp_ ? &d_rng_ : nullptr;
         for (drafter * d : s_.more) {
             if (d->reads_sequence()) {
@@ -802,6 +876,10 @@ const spec_decoder::plan & spec_decoder::prepare() {
             if (prop_.q.size() > (size_t) n * (size_t) n_vocab_) {
                 prop_.q.resize((size_t) n * (size_t) n_vocab_);  // (the verify step wants one row per draft)
             }
+            if (prop_.q_k > 0 && prop_.q_ids.size() > (size_t) n * (size_t) prop_.q_k) {
+                prop_.q_ids.resize((size_t) n * (size_t) prop_.q_k);
+                prop_.q_probs.resize((size_t) n * (size_t) prop_.q_k);
+            }
         }
         st_.draft_ms += ms_since(t);
     }
@@ -862,8 +940,12 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     // A request with a sample and drafts that carry their distributions q is rejection sampling: d stands with
     // probability min(1, p(d)/q(d)) and a reject writes a draw from the normalised max(0, p - q), so the written
     // tokens have the plain draw's distribution whatever the drafts were.
-    const bool            reject = !s_.smp->greedy() && prop_.q.size() >= k * (size_t) n_vocab_;
-    const size_t          V      = (size_t) n_vocab_;
+    const bool            reject_dense  = !s_.smp->greedy() && prop_.q.size() >= k * (size_t) n_vocab_;
+    const bool            reject_sparse = !s_.smp->greedy() && !reject_dense && prop_.q_k > 0 &&
+                                            prop_.q_ids.size() >= k * (size_t) prop_.q_k &&
+                                            prop_.q_probs.size() >= k * (size_t) prop_.q_k;
+    const bool            reject        = reject_dense || reject_sparse;
+    const size_t          V             = (size_t) n_vocab_;
     size_t                j = 0, kept = 0;
     for (;;) {
         const float * row = rows.data() + (base_ + j) * V;
@@ -886,17 +968,33 @@ void spec_decoder::finish(const std::vector<float> & rows) {
                     break;
                 }
             }
-            const float * qr = prop_.q.data() + j * V;
-            const double  qd = (double) qr[(size_t) d];
-            if (spec_accept(pd, qd, d_rng_.uniform())) {
-                go  = write_token(sr, at, d, /*lp_done=*/false);
-                hit = true;
-            } else {
-                const int32_t t = spec_residual(pdist_, qr, d_rng_.uniform());
-                if (t < 0) {
-                    throw error("decode: the residual of the target's and the draft's distributions is empty");
+            if (reject_dense) {
+                const float * qr = prop_.q.data() + j * V;
+                const double  qd = (double) qr[(size_t) d];
+                if (spec_accept(pd, qd, d_rng_.uniform())) {
+                    go  = write_token(sr, at, d, /*lp_done=*/false);
+                    hit = true;
+                } else {
+                    const int32_t t = spec_residual(pdist_, qr, d_rng_.uniform());
+                    if (t < 0) {
+                        throw error("decode: the residual of the target's and the draft's distributions is empty");
+                    }
+                    go = write_token(sr, at, t, /*lp_done=*/false);
                 }
-                go = write_token(sr, at, t, /*lp_done=*/false);
+            } else {
+                const int32_t * qids = prop_.q_ids.data() + j * (size_t) prop_.q_k;
+                const float *   qps  = prop_.q_probs.data() + j * (size_t) prop_.q_k;
+                const double    qd   = sparse_q_lookup(qids, qps, prop_.q_k, d);
+                if (spec_accept(pd, qd, d_rng_.uniform())) {
+                    go  = write_token(sr, at, d, /*lp_done=*/false);
+                    hit = true;
+                } else {
+                    const int32_t t = spec_residual_sparse(pdist_, qids, qps, prop_.q_k, d_rng_.uniform());
+                    if (t < 0) {
+                        throw error("decode: the residual of the target's and the draft's distributions is empty");
+                    }
+                    go = write_token(sr, at, t, /*lp_done=*/false);
+                }
             }
         }
         if (hit) {
@@ -1111,8 +1209,10 @@ void spec_decoder::round() {
     // backend instead of the row; the backend gives the rows when it has no lists or a row is not finite.
     const int32_t top_k = s_.smp->top_need();
     // (drafts that carry their distributions q take finish()'s rejection sampling, which reads the rows)
-    const bool use_top = top_k > 0 && !s_.want_lp && !s_.shape &&
-                         (prop_.tokens.empty() || prop_.q.size() < prop_.tokens.size() * (size_t) n_vocab_);
+    const bool has_q = !prop_.tokens.empty() &&
+                       (prop_.q.size() >= prop_.tokens.size() * (size_t) n_vocab_ ||
+                        (prop_.q_k > 0 && prop_.q_ids.size() >= prop_.tokens.size() * (size_t) prop_.q_k));
+    const bool use_top = top_k > 0 && !s_.want_lp && !s_.shape && !has_q;
     if (use_top) {
         ao.top_k   = top_k;
         ao.top_out = &tops_;

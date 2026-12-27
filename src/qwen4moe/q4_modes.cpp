@@ -87,8 +87,8 @@ int32_t greedy_pick(const float * logits, uint32_t n_vocab) {
 }
 
 ids_run_result run_ids(backend & be, const ids_run_options & o) {
-    if (o.trained && (o.sampled || !o.dump_logits.empty() || o.window < 2 || o.window > 8)) {
-        throw error("--ids: trained proposals require greedy verification, window 2..8 and no logits dump");
+    if (o.trained && ((o.sampled && !o.trained->fixed_length()) || !o.dump_logits.empty() || o.window < 2 || o.window > 8)) {
+        throw error("--ids: trained proposals require window 2..8 and no logits dump (greedy only unless DSpine2)");
     }
     const backend_info & bi = be.info();
     if (o.ids.empty()) {
@@ -199,14 +199,16 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         const clk::time_point t1 = clk::now();
         if (o.trained && o.n_predict > 0) {
             sampler greedy((int32_t) bi.n_vocab);
-            greedy.reset(sampling_params{}, 0);
-            greedy.accept(o.ids.data(), o.ids.size());
+            if (!smp) {
+                greedy.reset(sampling_params{}, 0);
+                greedy.accept(o.ids.data(), o.ids.size());
+            }
             auto live = o.ids;
             decode_setup ds;
             ds.be = &be;
             ds.seq = seq;
             ds.live = &live;
-            ds.smp = &greedy;
+            ds.smp = smp ? smp.get() : &greedy;
             ds.end_mask = is_end.data();
             ds.prompt = o.ids.data();
             ds.n_prompt = o.ids.size();
@@ -215,7 +217,8 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
             ds.ablate = o.ablate;
             ds.stat_every = 0;
             ds.draft.window = o.window;
-            ds.draft.n_min = o.window - 1;
+            ds.draft.n_min  = o.trained->fixed_length() ? 1 : (o.window - 1);
+            if (o.trained->fixed_length()) ds.draft.cum = 0.20f;
             ds.more.push_back(o.trained);
             ds.emit = [](const std::string &) {};
             ds.wrote = [&](int32_t id) { r.out.push_back(id); };
