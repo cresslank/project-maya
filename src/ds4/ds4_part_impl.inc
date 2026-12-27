@@ -67,6 +67,7 @@ struct PartTxJob {
     size_t raw_bytes = 0;
     size_t tap_off = 0;
     int tap_nr = 0;
+    uint64_t bulk_gen = 0;
 };
 struct PartTx {
     uint8_t* slot[2] = {nullptr, nullptr};
@@ -84,7 +85,25 @@ struct PartTx {
     int dev_id = 0;
     double send_ms = 0;
     bool shm = false;   // the slots are the shared block's (pshm): the part copies the rows out of them itself
+    bool rdma_bulk = false;
+    bool rdma_bulk_tried = false;
+    uint64_t bulk_gen[2] = {0, 0};
 } ptx;
+// a part server's zero-copy bulk RDMA_WRITE receive slots (paired with front's ptx when negotiated)
+struct PartRxBulk {
+    uint8_t* slot[2] = {nullptr, nullptr};
+    size_t cap = 0;
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool ev_armed[2] = {false, false};
+    int dev_id = 0;
+} prx_bulk;
+static bool part_rdma_bulk_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_POOL_RDMA_BULK");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
 // a part server's fixed pinned staging buffer for decode windows (CUDA-graph-safe H2D before graphs_run)
 uint8_t* part_in_pin = nullptr;
 size_t part_in_pin_cap = 0;
@@ -118,6 +137,8 @@ struct PartRows {
     int T = 0, r0 = 0;   // the hand-off's rows: [r0, T) of the window / chunk
     int k = -1;
     int front_ok = 0;    // (end frame k == -1: 1 = front completed ok, 0 = front failed/stopped)
+    int bulk_slot = -1;  // >= 0: payload slices point into prx_bulk.slot[bulk_slot]
+    uint64_t bulk_gen = 0;
 };
 const PartRows* part_cur = nullptr;
 const FeedPlan* part_plan_force = nullptr;
@@ -130,8 +151,64 @@ std::unique_ptr<PartRows> prx_hold[2];
 std::vector<std::vector<uint8_t>> prx_pool;   // frames' buffers to use again (a chunk's rows: hundreds of MB)
 bool prx_run = false;                         // a run of chunks is being read (the reader holds back past two waiting)
 double prx_wait_ms = 0, prx_copy_ms = 0;      // a run: waiting for the front's rows; copying them out of the block
+void part_bulk_release_frame(PartRows& f) {
+    if (f.bulk_slot < 0) return;
+    const int sl = f.bulk_slot;
+    const uint64_t next_gen = f.bulk_gen + 1;
+    f.bulk_slot = -1;
+    if (prx_bulk.ev_armed[sl] && prx_bulk.ev[sl] != nullptr) {
+        (void) cudaSetDevice(prx_bulk.dev_id);
+        (void) cudaEventSynchronize(prx_bulk.ev[sl]);
+        prx_bulk.ev_armed[sl] = false;
+    }
+    if (pc != nullptr && pc->ok()) {
+        std::string rerr;
+        (void) pc->release_rdma_bulk_slot(sl, next_gen, rerr);
+    }
+}
+void ptx_release_bulk() {
+    if (!ptx.rdma_bulk) return;
+    if (pc != nullptr) pc->clear_rdma_bulk_slots();
+    if (!devs.empty()) (void) cudaSetDevice(ptx.dev_id);
+    for (int i = 0; i < 2; ++i) {
+        if (ptx.slot[i] != nullptr) {
+            (void) cudaHostUnregister(ptx.slot[i]);
+            std::free(ptx.slot[i]);
+            ptx.slot[i] = nullptr;
+        }
+    }
+    ptx.cap = 0;
+    ptx.rdma_bulk = false;
+    ptx.bulk_gen[0] = ptx.bulk_gen[1] = 0;
+}
+void prx_release_bulk() {
+    if (prx_bulk.cap == 0 && prx_bulk.slot[0] == nullptr && prx_bulk.slot[1] == nullptr) return;
+    if (!devs.empty()) (void) cudaSetDevice(prx_bulk.dev_id);
+    for (int i = 0; i < 2; ++i) {
+        if (prx_bulk.ev_armed[i] && prx_bulk.ev[i] != nullptr) {
+            (void) cudaEventSynchronize(prx_bulk.ev[i]);
+            prx_bulk.ev_armed[i] = false;
+        }
+    }
+    if (pc != nullptr) pc->clear_rdma_bulk_slots();
+    for (int i = 0; i < 2; ++i) {
+        if (prx_bulk.slot[i] != nullptr) {
+            (void) cudaHostUnregister(prx_bulk.slot[i]);
+            std::free(prx_bulk.slot[i]);
+            prx_bulk.slot[i] = nullptr;
+        }
+        if (prx_bulk.ev[i] != nullptr) {
+            (void) cudaEventDestroy(prx_bulk.ev[i]);
+            prx_bulk.ev[i] = nullptr;
+        }
+    }
+    prx_bulk.cap = 0;
+}
 void prx_recycle(std::unique_ptr<PartRows>& f) {   // (prx_mu held)
-    if (f != nullptr && f->buf.capacity() > (1u << 20) && prx_pool.size() < 4) prx_pool.push_back(std::move(f->buf));
+    if (f != nullptr) {
+        if (f->bulk_slot >= 0) part_bulk_release_frame(*f);
+        if (f->buf.capacity() > (1u << 20) && prx_pool.size() < 4) prx_pool.push_back(std::move(f->buf));
+    }
     f.reset();
 }
 // pre-drafting: the part drafts the next round right after a verify, with the last draft call's arguments
@@ -322,8 +399,8 @@ bool part_rows_d2h(uint8_t* dst, int64_t p0, int T, const Xfer* hand, int dev, c
         }
     return true;
 }
-// a part server: a rows block read from r (pointers into its frame)
-bool part_rows_parse(part::Reader& r, PartRows& pr) {
+// a part server: a rows block read from r (pointers into its frame, or into raw_ext for kChunkBulk)
+bool part_rows_parse(part::Reader& r, PartRows& pr, const uint8_t* raw_ext = nullptr, size_t raw_ext_len = 0) {
     const uint32_t ns = r.get<uint32_t>();
     struct M {
         int sidx, seq;
@@ -358,25 +435,28 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     if (r.bad || pr.r0 < 0 || (pr.T > 0 && (pr.r0 >= pr.T || !part::valid_hand_mask(pr.hand_mask))) || pr.tap_nr < 0 ||
         (nt_send > 0 && (pr.tap_nr <= 0 || pr.tap_nr > std::max(tap_cap, chunk))))
         return false;
+    part::Reader rr_ext(raw_ext, raw_ext_len);
+    part::Reader& dr = (raw_ext != nullptr) ? rr_ext : r;
     pr.src.clear();
     for (const M& m : ms) {
         if (m.sidx < 0 || m.sidx >= (int) srcs.size()) return false;
         if (m.seq >= 0 && (sqs.empty() || m.seq >= (int) sqs.size())) return false;
         if (m.ng < 0) return false;
         PartRows::S s{m.sidx, m.seq, m.gf, m.ng, nullptr, nullptr};
-        if (m.hc) s.ckv = r.bytes((size_t) m.ng * ckv_rb());
-        if (m.hi) s.ik = r.bytes((size_t) m.ng * ik_rb());
+        if (m.hc) s.ckv = dr.bytes((size_t) m.ng * ckv_rb());
+        if (m.hi) s.ik = dr.bytes((size_t) m.ng * ik_rb());
         pr.src.push_back(s);
     }
-    pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row(pr.hand_mask)) : nullptr;
+    pr.hand = pr.T > 0 ? dr.bytes((size_t) (pr.T - pr.r0) * part_hand_row(pr.hand_mask)) : nullptr;
     pr.taps.clear();
     for (uint32_t i = 0; i < nt_send; ++i) {
         const int j = tap_js[i];
         if (j < 0 || j >= (int) g.d_targets.size()) return false;
-        const uint8_t* ptr = r.bytes((size_t) pr.tap_nr * (size_t) g.dim * sizeof(float));
+        const uint8_t* ptr = dr.bytes((size_t) pr.tap_nr * (size_t) g.dim * sizeof(float));
         if (ptr == nullptr) return false;
         pr.taps.push_back({j, reinterpret_cast<const float*>(ptr)});
     }
+    if (raw_ext != nullptr) return !r.bad && !dr.bad && dr.at == dr.n;
     return !r.bad;
 }
 // a part server: the sources' rows of pr into this device's copies (before the first layer reads them)
@@ -401,6 +481,10 @@ bool part_src_h2d(const PartRows& pr, int di, cudaStream_t s, std::string& err) 
             CK(cudaMemcpyAsync(ik_dst + (size_t) x.g_first * ik_rb(), x.ik, (size_t) x.ng * ik_rb(),
                                cudaMemcpyHostToDevice, s));
     }
+    if (pr.bulk_slot >= 0 && prx_bulk.ev[pr.bulk_slot] != nullptr) {
+        CK(cudaEventRecord(prx_bulk.ev[pr.bulk_slot], s));
+        prx_bulk.ev_armed[pr.bulk_slot] = true;
+    }
     return true;
 }
 bool part_hand_h2d(const PartRows& pr, const Xfer& x, int T, cudaStream_t s, std::string& err) {
@@ -414,6 +498,10 @@ bool part_hand_h2d(const PartRows& pr, const Xfer& x, int T, cudaStream_t s, std
         const size_t row = x.bytes[i] / (size_t) T, n = (size_t) (T - pr.r0) * row;
         CK(cudaMemcpyAsync((uint8_t*) x.dst[i] + (size_t) pr.r0 * row, q, n, cudaMemcpyHostToDevice, s));
         q += n;
+    }
+    if (pr.bulk_slot >= 0 && prx_bulk.ev[pr.bulk_slot] != nullptr) {
+        CK(cudaEventRecord(prx_bulk.ev[pr.bulk_slot], s));
+        prx_bulk.ev_armed[pr.bulk_slot] = true;
     }
     return true;
 }
@@ -582,6 +670,8 @@ void part_lost(const std::string& why) {
     ppipe.inflight_n = 0;
     ppipe.inflight_q[0] = ppipe.inflight_q[1] = -1;
     ppipe.in_use[0] = ppipe.in_use[1] = false;
+    if (!ptx.th.joinable()) ptx_release_bulk();
+    ptx.rdma_bulk_tried = false;
 }
 bool part_connect(std::string& err) {
     pc = std::make_unique<part::Conn>();
@@ -1913,6 +2003,10 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
             cudaHostUnregister(pshm.base());
             pshm.close();
         }
+        if (ptx.rdma_bulk) {
+            ptx_release_bulk();
+            ptx.rdma_bulk_tried = false;
+        }
         ptx.slot[0] = ptx.slot[1] = nullptr;
         ptx.cap = 0;
         ptx.shm = false;
@@ -1929,9 +2023,90 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
                 err = "pool: the link failed";
                 return false;
             }
-            if (!halloc(ptx.slot[0], need, err) || !halloc(ptx.slot[1], need, err)) return false;
+            bool got_bulk = false;
+            if (pc->rdma_active() && part_rdma_bulk_on() && !ptx.rdma_bulk_tried) {
+                ptx.rdma_bulk_tried = true;
+                const size_t slot_bytes = (need + 4095ull) & ~4095ull;
+                const size_t seg_bytes = part::kRdmaBulkDefaultSegBytes;
+                const uint64_t avail_ml = pc->rdma_avail_memlock_bytes();
+                const uint64_t need_ml = 2ull * (uint64_t) slot_bytes + (256ull << 20);
+                std::string bwhy;
+                void* s0 = nullptr;
+                void* s1 = nullptr;
+                bool reg0 = false, reg1 = false;
+                auto fail_bulk = [&](const std::string& reason) {
+                    pc->clear_rdma_bulk_slots();
+                    if (reg0) (void) cudaHostUnregister(s0);
+                    if (reg1) (void) cudaHostUnregister(s1);
+                    std::free(s0);
+                    std::free(s1);
+                    std::fprintf(stderr, "ds4 pool: RDMA bulk zero-copy skipped (%s) - using RDMA ring\n",
+                                 reason.c_str());
+                };
+                if (avail_ml < need_ml) {
+                    bwhy = "avail_memlock=" + std::to_string(avail_ml >> 20) + " MiB < need " +
+                           std::to_string(need_ml >> 20) + " MiB";
+                    fail_bulk(bwhy);
+                } else if (::posix_memalign(&s0, 4096, slot_bytes) != 0 ||
+                           ::posix_memalign(&s1, 4096, slot_bytes) != 0) {
+                    fail_bulk("posix_memalign failed");
+                } else {
+                    std::memset(s0, 0, 4096);
+                    std::memset(s1, 0, 4096);
+                    if (cudaHostRegister(s0, slot_bytes, cudaHostRegisterPortable) != cudaSuccess) {
+                        fail_bulk("cudaHostRegister slot0 failed");
+                    } else {
+                        reg0 = true;
+                        if (cudaHostRegister(s1, slot_bytes, cudaHostRegisterPortable) != cudaSuccess) {
+                            fail_bulk("cudaHostRegister slot1 failed");
+                        } else {
+                            reg1 = true;
+                            if (!pc->register_rdma_bulk_slots(s0, s1, slot_bytes, seg_bytes, false, nullptr, bwhy)) {
+                                fail_bulk(bwhy);
+                            } else {
+                                part::RdmaBulkSetupWire sw{1, (uint64_t) slot_bytes, (uint32_t) seg_bytes, 2};
+                                part::Writer bw;
+                                std::vector<uint8_t> brep;
+                                if (!part::write_rdma_bulk_setup(bw, sw) || !part_send(part::kRdmaBulkSetup, bw) ||
+                                    !part_reply(brep, bwhy)) {
+                                    fail_bulk(bwhy.empty() ? "kRdmaBulkSetup RPC failed" : bwhy);
+                                } else {
+                                    part::Reader br(brep);
+                                    (void) br.get<int32_t>();
+                                    const int32_t ok_flag = br.get<int32_t>();
+                                    if (br.bad || ok_flag != 1) {
+                                        const std::string pwhy = br.str();
+                                        fail_bulk(pwhy.empty() ? "part declined bulk RDMA" : pwhy);
+                                    } else {
+                                        part::RdmaBulkReplyWire rw{};
+                                        if (!part::read_rdma_bulk_reply(br, rw) || br.at != br.n ||
+                                            !pc->connect_rdma_bulk_remote(rw, bwhy)) {
+                                            fail_bulk(bwhy.empty() ? "bad bulk reply" : bwhy);
+                                        } else {
+                                            ptx.slot[0] = (uint8_t*) s0;
+                                            ptx.slot[1] = (uint8_t*) s1;
+                                            ptx.cap = slot_bytes;
+                                            ptx.rdma_bulk = true;
+                                            ptx.bulk_gen[0] = ptx.bulk_gen[1] = 0;
+                                            ptx.dev_id = devs[(size_t) dl].id;
+                                            got_bulk = true;
+                                            std::fprintf(stderr,
+                                                         "ds4 pool: RDMA zero-copy bulk kChunk active (2x%zu MB, seg=%zu MB, %u MRs/slot)\n",
+                                                         slot_bytes >> 20, seg_bytes >> 20, rw.n_segs);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!got_bulk) {
+                if (!halloc(ptx.slot[0], need, err) || !halloc(ptx.slot[1], need, err)) return false;
+                ptx.cap = need;
+            }
         }
-        ptx.cap = need;
+        if (!ptx.rdma_bulk) ptx.cap = need;
     }
     w.put<int64_t>(pos);
     w.put_bytes(tk, (size_t) n * 4);
@@ -2014,6 +2189,11 @@ void part_tx_loop() {
                         }
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
                     }
+                } else if (ptx.rdma_bulk) {
+                    if (!pc->send_bulk_chunk(part::kChunkBulk, sl, j.raw_bytes, j.bulk_gen, h.data(), h.size())) {
+                        ptx.err = "pool: sending bulk chunk: " + pc->last_error();
+                        ptx.bad.store(true);
+                    }
                 } else if (!pc->send_frame(part::kChunk, h.data(), h.size(), ptx.slot[sl], j.raw_bytes)) {
                     ptx.err = "pool: sending a chunk: " + pc->last_error();
                     ptx.bad.store(true);
@@ -2068,7 +2248,8 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k
     {
         std::lock_guard<std::mutex> lk(ptx.mu);
         ptx.hdr.push_back(std::move(h));
-        ptx.q.push_back({k, sl, ptx.hdr.size() - 1, raw, raw - tap_bytes, tap_nr});
+        const uint64_t bgen = ptx.rdma_bulk ? ptx.bulk_gen[sl]++ : 0ull;
+        ptx.q.push_back({k, sl, ptx.hdr.size() - 1, raw, raw - tap_bytes, tap_nr, bgen});
     }
     ptx.cv.notify_one();
     (void) d;
@@ -2232,7 +2413,29 @@ void part_reader_loop() {
             prx_cv.notify_all();
             return;
         }
-        if (op == part::kChunk) {
+        if (op == part::kChunkBulk) {
+            auto f = std::make_unique<PartRows>();
+            part::Reader r(b);
+            part::RdmaBulkChunkMeta meta{};
+            if (!part::read_rdma_bulk_chunk_meta(r, meta) || prx_bulk.slot[meta.slot] == nullptr ||
+                meta.raw_bytes > prx_bulk.cap) {
+                f->k = -3;
+                recycle_buf(b);
+            } else {
+                const size_t hdr_off = r.at;
+                f->buf = std::move(b);
+                part::Reader hr(f->buf.data() + hdr_off, f->buf.size() - hdr_off);
+                f->k = hr.get<int32_t>();
+                if (hr.bad || f->k < 0 ||
+                    !part_rows_parse(hr, *f, prx_bulk.slot[meta.slot], (size_t) meta.raw_bytes)) {
+                    f->k = -3;
+                } else {
+                    f->bulk_slot = meta.slot;
+                    f->bulk_gen = meta.gen;
+                }
+            }
+            prx_chunks.push_back(std::move(f));
+        } else if (op == part::kChunk) {
             auto f = std::make_unique<PartRows>();
             if (b.size() <= (1u << 20) && b.capacity() > (1u << 20)) {
                 f->buf.assign(b.begin(), b.end());
@@ -2323,6 +2526,7 @@ bool part_serve(int port, std::string& err) {
         prx_ops.clear();
         prx_hold[0].reset();
         prx_hold[1].reset();
+        prx_release_bulk();
         prx_pool.clear();
         std::fprintf(stderr, "ds4 pool: front gone (%s)\n", why.c_str());
         std::fflush(stderr);
@@ -3164,6 +3368,88 @@ std::string part_session() {
             const bool got = !r.bad && pshm.open(name, (size_t) cap, e);
             if (!got) std::fprintf(stderr, "ds4 pool: the front's shared memory: %s\n", e.empty() ? "a bad frame" : e.c_str());
             w.put<int32_t>(got ? 1 : 0);
+            break;
+        }
+        case part::kRdmaBulkSetup: {
+            reply = true;
+            part::RdmaBulkSetupWire sw{};
+            auto decline = [&](const std::string& why) {
+                std::fprintf(stderr, "ds4 pool: RDMA bulk zero-copy declined (%s) - using RDMA ring\n", why.c_str());
+                w.put<int32_t>(0);
+                w.put_str(why);
+            };
+            if (!part::read_rdma_bulk_setup(r, sw) || r.at != r.n) {
+                decline("bad kRdmaBulkSetup payload");
+            } else if (!pc->rdma_active() || !part_rdma_bulk_on()) {
+                decline(!pc->rdma_active() ? "RDMA not active" : "MAYA_POOL_RDMA_BULK=0");
+            } else {
+                const uint64_t avail_ml = pc->rdma_avail_memlock_bytes();
+                const uint64_t need_ml = 2ull * sw.slot_bytes + (256ull << 20);
+                if (avail_ml < need_ml) {
+                    decline("avail_memlock=" + std::to_string(avail_ml >> 20) + " MiB < need " +
+                            std::to_string(need_ml >> 20) + " MiB");
+                } else {
+                    prx_release_bulk();
+                    const int dev_idx = (part_lo < g.nl) ? L[(size_t) part_lo].dev : 0;
+                    const int dev_id = devs[(size_t) dev_idx].id;
+                    (void) cudaSetDevice(dev_id);
+                    void* s0 = nullptr;
+                    void* s1 = nullptr;
+                    bool reg0 = false, reg1 = false;
+                    auto fail_rx = [&](const std::string& why) {
+                        pc->clear_rdma_bulk_slots();
+                        if (reg0) (void) cudaHostUnregister(s0);
+                        if (reg1) (void) cudaHostUnregister(s1);
+                        std::free(s0);
+                        std::free(s1);
+                        decline(why);
+                    };
+                    if (::posix_memalign(&s0, 4096, (size_t) sw.slot_bytes) != 0 ||
+                        ::posix_memalign(&s1, 4096, (size_t) sw.slot_bytes) != 0) {
+                        fail_rx("posix_memalign failed");
+                    } else {
+                        std::memset(s0, 0, 4096);
+                        std::memset(s1, 0, 4096);
+                        if (cudaHostRegister(s0, (size_t) sw.slot_bytes, cudaHostRegisterPortable) != cudaSuccess) {
+                            fail_rx("cudaHostRegister slot0 failed");
+                        } else {
+                            reg0 = true;
+                            if (cudaHostRegister(s1, (size_t) sw.slot_bytes, cudaHostRegisterPortable) != cudaSuccess) {
+                                fail_rx("cudaHostRegister slot1 failed");
+                            } else {
+                                reg1 = true;
+                                part::RdmaBulkReplyWire rw{};
+                                std::string rerr;
+                                if (!pc->register_rdma_bulk_slots(s0, s1, (size_t) sw.slot_bytes,
+                                                                  (size_t) sw.seg_bytes, true, &rw, rerr)) {
+                                    fail_rx(rerr);
+                                } else {
+                                    cudaEvent_t e0 = nullptr, e1 = nullptr;
+                                    if (cudaEventCreateWithFlags(&e0, cudaEventDisableTiming) != cudaSuccess ||
+                                        cudaEventCreateWithFlags(&e1, cudaEventDisableTiming) != cudaSuccess) {
+                                        if (e0) (void) cudaEventDestroy(e0);
+                                        if (e1) (void) cudaEventDestroy(e1);
+                                        fail_rx("cudaEventCreateWithFlags failed");
+                                    } else {
+                                        prx_bulk.slot[0] = (uint8_t*) s0;
+                                        prx_bulk.slot[1] = (uint8_t*) s1;
+                                        prx_bulk.cap = (size_t) sw.slot_bytes;
+                                        prx_bulk.ev[0] = e0;
+                                        prx_bulk.ev[1] = e1;
+                                        prx_bulk.ev_armed[0] = prx_bulk.ev_armed[1] = false;
+                                        prx_bulk.dev_id = dev_id;
+                                        w.put<int32_t>(1);
+                                        (void) part::write_rdma_bulk_reply(w, rw);
+                                        std::fprintf(stderr,
+                                                     "ds4 pool: RDMA zero-copy bulk RX active (2x%zu MB, seg=%zu MB, %u MRs/slot)\n",
+                                                     prx_bulk.cap >> 20, (size_t) sw.seg_bytes >> 20, rw.n_segs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             break;
         }
         default:

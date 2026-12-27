@@ -171,6 +171,103 @@ bool read_rdma_bootstrap(Reader& r, RdmaBootstrapWire& b) {
     return true;
 }
 
+bool write_rdma_bulk_setup(Writer& w, const RdmaBulkSetupWire& s) {
+    if (s.version != 1 || s.slot_bytes == 0 || s.seg_bytes < 4096u || s.seg_bytes > (256u << 20) ||
+        s.n_slots != 2u) {
+        return false;
+    }
+    const uint64_t n_segs = (s.slot_bytes + s.seg_bytes - 1u) / s.seg_bytes;
+    if (n_segs == 0 || n_segs > kRdmaBulkMaxSegs) return false;
+    w.put<uint32_t>(s.version);
+    w.put<uint64_t>(s.slot_bytes);
+    w.put<uint32_t>(s.seg_bytes);
+    w.put<uint32_t>(s.n_slots);
+    return true;
+}
+
+bool read_rdma_bulk_setup(Reader& r, RdmaBulkSetupWire& s) {
+    RdmaBulkSetupWire tmp{};
+    tmp.version = r.get<uint32_t>();
+    tmp.slot_bytes = r.get<uint64_t>();
+    tmp.seg_bytes = r.get<uint32_t>();
+    tmp.n_slots = r.get<uint32_t>();
+    if (r.bad) return false;
+    if (tmp.version != 1 || tmp.slot_bytes == 0 || tmp.seg_bytes < 4096u ||
+        tmp.seg_bytes > (256u << 20) || tmp.n_slots != 2u) {
+        return false;
+    }
+    const uint64_t n_segs = (tmp.slot_bytes + tmp.seg_bytes - 1u) / tmp.seg_bytes;
+    if (n_segs == 0 || n_segs > kRdmaBulkMaxSegs) return false;
+    s = tmp;
+    return true;
+}
+
+bool write_rdma_bulk_reply(Writer& w, const RdmaBulkReplyWire& b) {
+    if (b.version != 1 || b.slot_bytes == 0 || b.seg_bytes < 4096u || b.seg_bytes > (256u << 20) ||
+        b.n_segs == 0 || b.n_segs > kRdmaBulkMaxSegs) {
+        return false;
+    }
+    const uint64_t expect = (b.slot_bytes + b.seg_bytes - 1u) / b.seg_bytes;
+    if (expect != b.n_segs) return false;
+    for (int i = 0; i < 2; ++i) {
+        if (b.addr[i] == 0 || b.rkeys[i].size() != b.n_segs) return false;
+        for (uint32_t rk : b.rkeys[i])
+            if (rk == 0) return false;
+    }
+    w.put<uint32_t>(b.version);
+    w.put<uint64_t>(b.slot_bytes);
+    w.put<uint32_t>(b.seg_bytes);
+    w.put<uint32_t>(b.n_segs);
+    for (int i = 0; i < 2; ++i) {
+        w.put<uint64_t>(b.addr[i]);
+        for (uint32_t rk : b.rkeys[i]) w.put<uint32_t>(rk);
+    }
+    return true;
+}
+
+bool read_rdma_bulk_reply(Reader& r, RdmaBulkReplyWire& b) {
+    RdmaBulkReplyWire tmp{};
+    tmp.version = r.get<uint32_t>();
+    tmp.slot_bytes = r.get<uint64_t>();
+    tmp.seg_bytes = r.get<uint32_t>();
+    tmp.n_segs = r.get<uint32_t>();
+    if (r.bad || tmp.version != 1 || tmp.slot_bytes == 0 || tmp.seg_bytes < 4096u ||
+        tmp.seg_bytes > (256u << 20) || tmp.n_segs == 0 || tmp.n_segs > kRdmaBulkMaxSegs) {
+        return false;
+    }
+    const uint64_t expect = (tmp.slot_bytes + tmp.seg_bytes - 1u) / tmp.seg_bytes;
+    if (expect != tmp.n_segs) return false;
+    for (int i = 0; i < 2; ++i) {
+        tmp.addr[i] = r.get<uint64_t>();
+        if (r.bad || tmp.addr[i] == 0) return false;
+        tmp.rkeys[i].resize(tmp.n_segs);
+        for (uint32_t j = 0; j < tmp.n_segs; ++j) {
+            tmp.rkeys[i][j] = r.get<uint32_t>();
+            if (r.bad || tmp.rkeys[i][j] == 0) return false;
+        }
+    }
+    b = std::move(tmp);
+    return true;
+}
+
+bool write_rdma_bulk_chunk_meta(Writer& w, const RdmaBulkChunkMeta& m) {
+    if (m.slot != 0 && m.slot != 1) return false;
+    w.put<int32_t>(m.slot);
+    w.put<uint64_t>(m.raw_bytes);
+    w.put<uint64_t>(m.gen);
+    return true;
+}
+
+bool read_rdma_bulk_chunk_meta(Reader& r, RdmaBulkChunkMeta& m) {
+    RdmaBulkChunkMeta tmp{};
+    tmp.slot = r.get<int32_t>();
+    tmp.raw_bytes = r.get<uint64_t>();
+    tmp.gen = r.get<uint64_t>();
+    if (r.bad || (tmp.slot != 0 && tmp.slot != 1)) return false;
+    m = tmp;
+    return true;
+}
+
 }  // namespace maya::ds4::part
 
 #if !defined(__linux__)
@@ -193,6 +290,25 @@ bool RdmaTransport::init_local(bool, int, std::string& err) {
 }
 
 bool RdmaTransport::connect_peer(const RdmaBootstrapWire&, std::string& err) {
+    err = "RDMA is only supported on Linux";
+    return false;
+}
+
+uint64_t RdmaTransport::avail_memlock_bytes() const { return 0; }
+bool RdmaTransport::register_bulk_slots(void*, void*, size_t, size_t, bool, RdmaBulkReplyWire*, std::string& err) {
+    err = "RDMA is only supported on Linux";
+    return false;
+}
+bool RdmaTransport::connect_bulk_remote(const RdmaBulkReplyWire&, std::string& err) {
+    err = "RDMA is only supported on Linux";
+    return false;
+}
+void RdmaTransport::clear_bulk_slots() {}
+bool RdmaTransport::send_bulk_chunk(uint32_t, int, size_t, uint64_t, const void*, size_t, int, std::string& err) {
+    err = "RDMA is only supported on Linux";
+    return false;
+}
+bool RdmaTransport::release_bulk_slot(int, uint64_t, std::string& err) {
     err = "RDMA is only supported on Linux";
     return false;
 }
@@ -827,9 +943,10 @@ bool find_rocev2_gid(const std::string& dev_name, IbvApi& api, IbvContext* ctx,
 uint64_t read_available_memlock_bytes() {
     struct rlimit rl{};
     if (::getrlimit(RLIMIT_MEMLOCK, &rl) != 0) return 8ull * 1024ull * 1024ull;
-    if (rl.rlim_cur == RLIM_INFINITY) return 64ull * 1024ull * 1024ull;
+    if (rl.rlim_cur == RLIM_INFINITY) return 64ull * 1024ull * 1024ull * 1024ull;
 
     uint64_t locked_bytes = 0;
+    uint64_t pinned_bytes = 0;
     std::ifstream f("/proc/self/status");
     std::string line;
     while (std::getline(f, line)) {
@@ -837,10 +954,14 @@ uint64_t read_available_memlock_bytes() {
             std::istringstream iss(line.substr(6));
             uint64_t kb = 0;
             if (iss >> kb) locked_bytes = kb * 1024ull;
-            break;
+        } else if (line.rfind("VmPin:", 0) == 0) {
+            std::istringstream iss(line.substr(6));
+            uint64_t kb = 0;
+            if (iss >> kb) pinned_bytes = kb * 1024ull;
         }
     }
-    return rl.rlim_cur > locked_bytes ? (rl.rlim_cur - locked_bytes) : 0ull;
+    const uint64_t used = locked_bytes + pinned_bytes;
+    return rl.rlim_cur > used ? (rl.rlim_cur - used) : 0ull;
 }
 
 uint32_t random_psn() {
@@ -935,8 +1056,10 @@ struct RdmaTransport::Impl {
 
     uint32_t tx_n_slots = 0;
     uint32_t tx_slot_bytes = 0;
+    uint32_t tx_max_wr = 0;
     uint32_t rx_n_slots = 0;
     uint32_t rx_slot_bytes = 0;
+    uint32_t local_max_msg_sz = 0;
 
     // Peer parameters (populated by connect_peer).
     uint64_t remote_rx_addr = 0;
@@ -947,18 +1070,32 @@ struct RdmaTransport::Impl {
     uint32_t remote_cred_rkey = 0;
     uint32_t chunk_max = 0;
 
+    // Zero-copy bulk kChunk MR state (optional; negotiated via kRdmaBulkSetup).
+    std::vector<IbvMr*> local_bulk_mrs[2];
+    uint64_t local_bulk_addr[2] = {};
+    size_t local_bulk_slot_bytes = 0;
+    size_t local_bulk_seg_bytes = 0;
+    uint64_t remote_bulk_addr[2] = {};
+    std::vector<uint32_t> remote_bulk_rkeys[2];
+    bool bulk_ready = false;
+
     // Tuning
     uint32_t spin_us = 100;
     uint8_t traffic_class = 0;
 
     // TX state (used only by sender thread)
-    uint64_t tx_posted = 0;
-    uint64_t tx_completed = 0;
+    uint64_t tx_wr_posted = 0;
+    uint64_t tx_wr_completed = 0;
+    uint64_t tx_ring_seq = 0;
+    uint64_t tx_ring_completed = 0;
+    uint64_t tx_bulk_wr_posted = 0;
+    uint64_t tx_bulk_wr_completed = 0;
     bool tx_check_pollin = true;
 
     // RX state (used only by receiver thread)
     uint64_t rx_consumed = 0;
     uint64_t last_cred_sent = 0;
+    std::mutex cred_mu;
     uint32_t cred_unsignaled = 0;
     uint32_t cred_signaled_pending = 0;
     uint64_t next_recv_wr_id = 1;
@@ -970,8 +1107,38 @@ struct RdmaTransport::Impl {
     uint64_t* local_cred_src() const {
         return reinterpret_cast<uint64_t*>(cred_buf + 64);
     }
+    std::atomic<uint64_t>* peer_bulk_free(int slot) const {
+        return reinterpret_cast<std::atomic<uint64_t>*>(cred_buf + 128 + (size_t) (slot & 1) * 8);
+    }
+    uint64_t* local_bulk_free_src(int slot) const {
+        return reinterpret_cast<uint64_t*>(cred_buf + 192 + (size_t) (slot & 1) * 8);
+    }
+
+    void clear_bulk_mrs() {
+        if (api && api->ok) {
+            for (int s = 0; s < 2; ++s) {
+                for (IbvMr* m : local_bulk_mrs[s])
+                    if (m) api->dereg_mr(m);
+                local_bulk_mrs[s].clear();
+                local_bulk_addr[s] = 0;
+                remote_bulk_addr[s] = 0;
+                remote_bulk_rkeys[s].clear();
+            }
+        } else {
+            for (int s = 0; s < 2; ++s) {
+                local_bulk_mrs[s].clear();
+                local_bulk_addr[s] = 0;
+                remote_bulk_addr[s] = 0;
+                remote_bulk_rkeys[s].clear();
+            }
+        }
+        local_bulk_slot_bytes = 0;
+        local_bulk_seg_bytes = 0;
+        bulk_ready = false;
+    }
 
     ~Impl() {
+        clear_bulk_mrs();
         if (api && api->ok) {
             if (tx_qp) api->destroy_qp(tx_qp);
             if (rx_qp) api->destroy_qp(rx_qp);
@@ -1023,7 +1190,9 @@ struct RdmaTransport::Impl {
                           " (vendor_err=" + std::to_string(wc[i].vendor_err) + ")";
                     return false;
                 }
-                ++tx_completed;
+                ++tx_wr_completed;
+                if ((wc[i].wr_id & (1ull << 63)) != 0) ++tx_bulk_wr_completed;
+                else ++tx_ring_completed;
             }
         }
     }
@@ -1054,12 +1223,14 @@ struct RdmaTransport::Impl {
         }
     }
 
-    bool send_credit(uint64_t val, const std::atomic<bool>& closed, std::string& err) {
+    bool send_cred_u64(uint64_t* local_src, uint64_t remote_off, uint64_t val,
+                       const std::atomic<bool>& closed, std::string& err) {
+        std::lock_guard<std::mutex> lk(cred_mu);
         if (!drain_cred_cq(cred_signaled_pending >= 2, closed, err)) return false;
-        *local_cred_src() = val;
+        *local_src = val;
         const bool sig = (cred_unsignaled >= 15);
         IbvSge sge{};
-        sge.addr = (uintptr_t) local_cred_src();
+        sge.addr = (uintptr_t) local_src;
         sge.length = sizeof(uint64_t);
         sge.lkey = cred_mr->lkey;
 
@@ -1069,7 +1240,7 @@ struct RdmaTransport::Impl {
         wr.num_sge = 1;
         wr.opcode = kIbvWrRdmaWrite;
         wr.send_flags = (rx_max_inline >= sizeof(uint64_t) ? kIbvSendInline : 0u) | (sig ? kIbvSendSignaled : 0u);
-        wr.wr.rdma.remote_addr = remote_cred_addr;
+        wr.wr.rdma.remote_addr = remote_cred_addr + remote_off;
         wr.wr.rdma.rkey = remote_cred_rkey;
 
         IbvSendWr* bad = nullptr;
@@ -1084,8 +1255,18 @@ struct RdmaTransport::Impl {
         } else {
             ++cred_unsignaled;
         }
+        return true;
+    }
+
+    bool send_credit(uint64_t val, const std::atomic<bool>& closed, std::string& err) {
+        if (!send_cred_u64(local_cred_src(), 0, val, closed, err)) return false;
         last_cred_sent = val;
         return true;
+    }
+
+    bool send_bulk_credit(int slot, uint64_t val, const std::atomic<bool>& closed, std::string& err) {
+        const int sl = slot & 1;
+        return send_cred_u64(local_bulk_free_src(sl), 128ull + (uint64_t) sl * 8ull, val, closed, err);
     }
 
     bool modify_qp_to_init(IbvQp* qp, std::string& err) {
@@ -1294,6 +1475,7 @@ bool RdmaTransport::init_local(bool is_front, int tcp_fd, std::string& err) {
     im->gid_idx = chosen_gid_idx;
     im->local_gid = chosen_gid;
     im->local_mtu = (uint32_t) chosen_pa.active_mtu;
+    im->local_max_msg_sz = chosen_pa.max_msg_sz;
     if (im->local_mtu < kIbvMtu256 || im->local_mtu > kIbvMtu4096) {
         err = "unexpected active_mtu=" + std::to_string(im->local_mtu) + " on " + im->dev_name;
         return false;
@@ -1344,7 +1526,8 @@ bool RdmaTransport::init_local(bool is_front, int tcp_fd, std::string& err) {
     }
     if (!set_nonblock(im->rx_ch->fd, err)) return false;
 
-    const int tx_cqe = (int) im->tx_n_slots * 2 + 16;
+    im->tx_max_wr = std::max<uint32_t>(im->tx_n_slots + 8u, 64u);
+    const int tx_cqe = (int) im->tx_max_wr * 2 + 16;
     const int rx_cqe = (int) im->rx_n_slots * 2 + 16;
     im->tx_cq = api.create_cq(im->ctx, tx_cqe, nullptr, nullptr, 0);
     im->rx_cq = api.create_cq(im->ctx, rx_cqe, nullptr, im->rx_ch, 0);
@@ -1356,7 +1539,7 @@ bool RdmaTransport::init_local(bool is_front, int tcp_fd, std::string& err) {
 
     const uint32_t tx_inline_tries[3] = {256u, 64u, 0u};
     const uint32_t rx_inline_tries[2] = {64u, 0u};
-    im->tx_qp = im->create_qp_with_inline_fallback(im->tx_cq, im->tx_cq, im->tx_n_slots + 8u, 1u,
+    im->tx_qp = im->create_qp_with_inline_fallback(im->tx_cq, im->tx_cq, im->tx_max_wr, 1u,
                                                      tx_inline_tries, 3, im->tx_max_inline, err);
     if (!im->tx_qp) return false;
     im->rx_qp = im->create_qp_with_inline_fallback(im->rx_cred_cq, im->rx_cq, 32u, im->rx_n_slots * 2u + 4u,
@@ -1426,6 +1609,260 @@ bool RdmaTransport::connect_peer(const RdmaBootstrapWire& remote, std::string& e
     return true;
 }
 
+uint64_t RdmaTransport::avail_memlock_bytes() const {
+    return read_available_memlock_bytes();
+}
+
+void RdmaTransport::clear_bulk_slots() {
+    if (impl_) impl_->clear_bulk_mrs();
+}
+
+bool RdmaTransport::register_bulk_slots(void* slot0, void* slot1, size_t slot_bytes, size_t seg_bytes,
+                                        bool remote_write, RdmaBulkReplyWire* out_wire, std::string& err) {
+    if (!impl_ || !impl_->pd || !impl_->api || !impl_->api->ok) {
+        err = "RDMA transport not ready";
+        return false;
+    }
+    if (!slot0 || !slot1 || slot_bytes == 0 || seg_bytes < 4096u || seg_bytes > (256u << 20)) {
+        err = "invalid RDMA bulk slot arguments";
+        return false;
+    }
+    const size_t n_segs = (slot_bytes + seg_bytes - 1u) / seg_bytes;
+    if (n_segs == 0 || n_segs > kRdmaBulkMaxSegs) {
+        err = "RDMA bulk segment count out of bounds (" + std::to_string(n_segs) + ")";
+        return false;
+    }
+    impl_->clear_bulk_mrs();
+    const int access = (int) (kIbvAccessLocalWrite | (remote_write ? kIbvAccessRemoteWrite : 0u));
+    void* ptrs[2] = {slot0, slot1};
+    for (int s = 0; s < 2; ++s) {
+        impl_->local_bulk_mrs[s].reserve(n_segs);
+        for (size_t off = 0; off < slot_bytes; off += seg_bytes) {
+            const size_t len = std::min(seg_bytes, slot_bytes - off);
+            IbvMr* mr = impl_->api->reg_mr(impl_->pd, (uint8_t*) ptrs[s] + off, len, access);
+            if (!mr) {
+                err = "bulk ibv_reg_mr failed (slot=" + std::to_string(s) + ", off=" +
+                      std::to_string(off >> 20) + "MiB, errno=" + std::to_string(errno) +
+                      ", avail_memlock=" + std::to_string(read_available_memlock_bytes()) + ")";
+                impl_->clear_bulk_mrs();
+                return false;
+            }
+            impl_->local_bulk_mrs[s].push_back(mr);
+        }
+        impl_->local_bulk_addr[s] = (uint64_t) (uintptr_t) ptrs[s];
+        impl_->peer_bulk_free(s)->store(0, std::memory_order_release);
+    }
+    impl_->local_bulk_slot_bytes = slot_bytes;
+    impl_->local_bulk_seg_bytes = seg_bytes;
+    if (out_wire != nullptr) {
+        RdmaBulkReplyWire w{};
+        w.version = 1;
+        w.slot_bytes = slot_bytes;
+        w.seg_bytes = (uint32_t) seg_bytes;
+        w.n_segs = (uint32_t) n_segs;
+        for (int s = 0; s < 2; ++s) {
+            w.addr[s] = impl_->local_bulk_addr[s];
+            w.rkeys[s].reserve(n_segs);
+            for (IbvMr* mr : impl_->local_bulk_mrs[s]) w.rkeys[s].push_back(mr->rkey);
+        }
+        *out_wire = std::move(w);
+    }
+    return true;
+}
+
+bool RdmaTransport::connect_bulk_remote(const RdmaBulkReplyWire& remote, std::string& err) {
+    if (!impl_ || !ready_) {
+        err = "RDMA transport not ready";
+        return false;
+    }
+    if (impl_->local_bulk_slot_bytes == 0 || remote.slot_bytes != impl_->local_bulk_slot_bytes ||
+        remote.seg_bytes != impl_->local_bulk_seg_bytes || remote.n_segs != impl_->local_bulk_mrs[0].size() ||
+        remote.n_segs != impl_->local_bulk_mrs[1].size()) {
+        err = "RDMA bulk geometry mismatch with peer";
+        return false;
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (remote.addr[s] == 0 || remote.rkeys[s].size() != remote.n_segs) {
+            err = "RDMA bulk remote descriptor invalid";
+            return false;
+        }
+        impl_->remote_bulk_addr[s] = remote.addr[s];
+        impl_->remote_bulk_rkeys[s] = remote.rkeys[s];
+        impl_->peer_bulk_free(s)->store(0, std::memory_order_release);
+    }
+    impl_->bulk_ready = true;
+    return true;
+}
+
+bool RdmaTransport::release_bulk_slot(int slot, uint64_t next_gen, std::string& err) {
+    if (!ok() || (slot != 0 && slot != 1)) {
+        err = "no link";
+        return false;
+    }
+    return impl_->send_bulk_credit(slot, next_gen, closed_, err);
+}
+
+bool RdmaTransport::send_bulk_chunk(uint32_t op, int slot, size_t raw_bytes, uint64_t gen,
+                                    const void* hdr, size_t hdr_len, int timeout_ms, std::string& err) {
+    if (!ok() || !impl_->bulk_ready || (slot != 0 && slot != 1) || raw_bytes > impl_->local_bulk_slot_bytes) {
+        err = "RDMA bulk send not ready or exceeds slot size";
+        return false;
+    }
+    const bool has_deadline = timeout_ms > 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    // Step A: wait for receiver to release this bulk slot (credit >= gen).
+    {
+        const auto wait_start = std::chrono::steady_clock::now();
+        for (;;) {
+            if (!impl_->drain_tx_cq(err)) {
+                shutdown();
+                return false;
+            }
+            if (impl_->peer_bulk_free(slot)->load(std::memory_order_acquire) >= gen) break;
+            if (closed_.load(std::memory_order_acquire)) {
+                err = "the link closed";
+                return false;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (has_deadline && now >= deadline) {
+                err = "bulk slot credit timeout (RDMA)";
+                shutdown();
+                return false;
+            }
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - wait_start).count();
+            if (elapsed_us < (int64_t) impl_->spin_us) continue;
+            if (tcp_peer_dead(impl_->tcp_fd, impl_->tx_check_pollin)) {
+                err = "the link closed";
+                shutdown();
+                return false;
+            }
+            pollfd pfds[2] = {
+                {impl_->wake_pipe[0], POLLIN, 0},
+                {impl_->tcp_fd, (short) (POLLHUP | POLLERR
+#if defined(POLLRDHUP)
+                                         | POLLRDHUP
+#endif
+                                         ), 0},
+            };
+            const int pr = ::poll(pfds, impl_->tcp_fd >= 0 ? 2 : 1, 1);
+            if (pr > 0 && ((pfds[0].revents & POLLIN) != 0 ||
+                           (impl_->tcp_fd >= 0 && (pfds[1].revents & (POLLHUP | POLLERR
+#if defined(POLLRDHUP)
+                                                                      | POLLRDHUP
+#endif
+                                                                      )) != 0))) {
+                err = "the link closed";
+                shutdown();
+                return false;
+            }
+        }
+    }
+
+    // Step B: post one-sided segmented RDMA_WRITEs directly from ptx.slot[slot] to prx_bulk.slot[slot].
+    const uint64_t target_bulk_wr = [&]() -> uint64_t {
+        size_t off = 0;
+        size_t seg_i = 0;
+        const size_t seg_bytes = impl_->local_bulk_seg_bytes;
+        const size_t max_msg = impl_->local_max_msg_sz > 0 ? (size_t) impl_->local_max_msg_sz : seg_bytes;
+        const size_t step_cap = std::min(seg_bytes, max_msg);
+        while (off < raw_bytes) {
+            const size_t seg_rem = seg_bytes - (off % seg_bytes);
+            const size_t len = std::min({raw_bytes - off, seg_rem, step_cap});
+            seg_i = off / seg_bytes;
+            const auto wait_start = std::chrono::steady_clock::now();
+            for (;;) {
+                if (!impl_->drain_tx_cq(err)) {
+                    shutdown();
+                    return UINT64_MAX;
+                }
+                if ((impl_->tx_wr_posted - impl_->tx_wr_completed) < impl_->tx_max_wr) break;
+                if (closed_.load(std::memory_order_acquire)) {
+                    err = "the link closed";
+                    return UINT64_MAX;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (has_deadline && now >= deadline) {
+                    err = "bulk TX CQ full timeout (RDMA)";
+                    shutdown();
+                    return UINT64_MAX;
+                }
+                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - wait_start).count();
+                if (elapsed_us >= (int64_t) impl_->spin_us) std::this_thread::yield();
+            }
+
+            const uint64_t bseq = ++impl_->tx_bulk_wr_posted;
+            IbvSge sge{};
+            sge.addr = impl_->local_bulk_addr[slot] + off;
+            sge.length = (uint32_t) len;
+            sge.lkey = impl_->local_bulk_mrs[slot][seg_i]->lkey;
+
+            IbvSendWr wr{};
+            wr.wr_id = (1ull << 63) | bseq;
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+            wr.opcode = kIbvWrRdmaWrite;
+            wr.send_flags = kIbvSendSignaled;
+            wr.wr.rdma.remote_addr = impl_->remote_bulk_addr[slot] + off;
+            wr.wr.rdma.rkey = impl_->remote_bulk_rkeys[slot][seg_i];
+
+            IbvSendWr* bad = nullptr;
+            const int rc = ibv_post_send_inline(impl_->tx_qp, &wr, &bad);
+            if (rc != 0) {
+                err = "RDMA bulk ibv_post_send failed (" + std::to_string(rc) + ")";
+                shutdown();
+                return UINT64_MAX;
+            }
+            ++impl_->tx_wr_posted;
+            off += len;
+        }
+        return impl_->tx_bulk_wr_posted;
+    }();
+    if (target_bulk_wr == UINT64_MAX) return false;
+
+    // Step C: send ordered kChunkBulk control frame on the SAME RC tx_qp (arrives strictly after writes).
+    Writer meta_w;
+    RdmaBulkChunkMeta meta{slot, (uint64_t) raw_bytes, gen};
+    if (!write_rdma_bulk_chunk_meta(meta_w, meta)) {
+        err = "failed to serialize bulk chunk meta";
+        return false;
+    }
+    if (!send_frame(op, meta_w.b.data(), meta_w.b.size(), hdr, hdr_len, nullptr, 0, timeout_ms, err)) {
+        return false;
+    }
+
+    // Step D: wait for all bulk RDMA_WRITE CQEs so NIC is guaranteed done reading local slot before reuse.
+    if (raw_bytes > 0) {
+        const auto wait_start = std::chrono::steady_clock::now();
+        for (;;) {
+            if (!impl_->drain_tx_cq(err)) {
+                shutdown();
+                return false;
+            }
+            if (impl_->tx_bulk_wr_completed >= target_bulk_wr) break;
+            if (closed_.load(std::memory_order_acquire)) {
+                err = "the link closed";
+                return false;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (has_deadline && now >= deadline) {
+                err = "bulk TX write completion timeout (RDMA)";
+                shutdown();
+                return false;
+            }
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - wait_start).count();
+            if (elapsed_us < (int64_t) impl_->spin_us) continue;
+            if (tcp_peer_dead(impl_->tcp_fd, impl_->tx_check_pollin)) {
+                err = "the link closed";
+                shutdown();
+                return false;
+            }
+            std::this_thread::yield();
+        }
+    }
+    return true;
+}
+
 bool RdmaTransport::send_frame(uint32_t op, const void* a, size_t na, const void* b, size_t nb,
                                const void* c, size_t nc, int timeout_ms, std::string& err) {
     if (!ok()) {
@@ -1465,7 +1902,7 @@ bool RdmaTransport::send_frame(uint32_t op, const void* a, size_t na, const void
             err = "the link closed";
             return false;
         }
-        const uint64_t seq = impl_->tx_posted;
+        const uint64_t seq = impl_->tx_ring_seq;
         const auto wait_start = std::chrono::steady_clock::now();
         for (;;) {
             if (!impl_->drain_tx_cq(err)) {
@@ -1473,7 +1910,8 @@ bool RdmaTransport::send_frame(uint32_t op, const void* a, size_t na, const void
                 return false;
             }
             const uint64_t peer_done = impl_->peer_rx_consumed()->load(std::memory_order_acquire);
-            if ((seq - impl_->tx_completed) < impl_->tx_n_slots &&
+            if ((impl_->tx_wr_posted - impl_->tx_wr_completed) < impl_->tx_max_wr &&
+                (seq - impl_->tx_ring_completed) < impl_->tx_n_slots &&
                 (seq - peer_done) < impl_->remote_rx_n_slots) {
                 break;
             }
@@ -1565,7 +2003,8 @@ bool RdmaTransport::send_frame(uint32_t op, const void* a, size_t na, const void
             shutdown();
             return false;
         }
-        ++impl_->tx_posted;
+        ++impl_->tx_wr_posted;
+        ++impl_->tx_ring_seq;
         sent += chunk_len;
     }
     return true;

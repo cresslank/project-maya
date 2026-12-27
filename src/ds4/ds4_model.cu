@@ -4002,6 +4002,8 @@ struct Model::Impl {
         phase_timer.release();
 #if !defined(MAYA_USE_HIP)
         graphs_drop_all();
+        ptx_release_bulk();
+        prx_release_bulk();
         if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
         mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
         mtp_chain_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
@@ -35243,15 +35245,23 @@ struct Model::Impl {
             }
             const bool part_in = part_srv && part_lo < g.nl && L[(size_t) part_lo].dev == di;
             struct PartCurGuard {
+                Impl& self;
                 const PartRows*& ptr;
+                PartRows* hold = nullptr;
                 bool active;
-                ~PartCurGuard() { if (active) ptr = nullptr; }
-            } part_cur_guard_{part_cur, part_in && !ragged.active};
+                ~PartCurGuard() {
+                    if (active) {
+                        ptr = nullptr;
+                        if (hold != nullptr) self.part_bulk_release_frame(*hold);
+                    }
+                }
+            } part_cur_guard_{*this, part_cur, nullptr, part_in && !ragged.active};
             if (part_in) {   // (a part server: chunk k's rows from the front - the sources' first, before any layer)
                 if (!ragged.active) {
                     c.at.store("waiting for the front's rows", std::memory_order_relaxed);
                     if (!part_chunk_in(k, err)) return err == kHalted ? halt_end(di, err) : false;
-                    part_cur = prx_hold[k % 2].get();
+                    part_cur_guard_.hold = prx_hold[k % 2].get();
+                    part_cur = part_cur_guard_.hold;
                     part_cur_chunk_p0 = p0;
                 }
                 if (part_cur != nullptr && !part_src_h2d(*part_cur, di, s, err)) return false;

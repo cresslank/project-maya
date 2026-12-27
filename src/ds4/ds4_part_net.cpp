@@ -475,6 +475,54 @@ bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
     return recv_frame_tcp(op, out);
 }
 
+uint64_t Conn::rdma_avail_memlock_bytes() const {
+    return rdma_ ? rdma_->avail_memlock_bytes() : 0ull;
+}
+
+bool Conn::register_rdma_bulk_slots(void* s0, void* s1, size_t slot_bytes, size_t seg_bytes,
+                                    bool remote_write, RdmaBulkReplyWire* out_wire, std::string& err) {
+    if (!rdma_active_.load(std::memory_order_acquire) || !rdma_) {
+        err = "RDMA not active";
+        return false;
+    }
+    return rdma_->register_bulk_slots(s0, s1, slot_bytes, seg_bytes, remote_write, out_wire, err);
+}
+
+bool Conn::connect_rdma_bulk_remote(const RdmaBulkReplyWire& remote, std::string& err) {
+    if (!rdma_active_.load(std::memory_order_acquire) || !rdma_) {
+        err = "RDMA not active";
+        return false;
+    }
+    return rdma_->connect_bulk_remote(remote, err);
+}
+
+void Conn::clear_rdma_bulk_slots() {
+    if (rdma_) rdma_->clear_bulk_slots();
+}
+
+bool Conn::send_bulk_chunk(uint32_t op, int slot, size_t raw_bytes, uint64_t gen,
+                           const void* hdr, size_t hdr_len) {
+    if (!rdma_active_.load(std::memory_order_acquire) || !rdma_) {
+        err_ = "RDMA not active";
+        return false;
+    }
+    if (!rdma_->send_bulk_chunk(op, slot, raw_bytes, gen, hdr, hdr_len,
+                                timeout_ms_.load(std::memory_order_acquire), err_)) {
+        if (err_.empty()) err_ = "RDMA bulk send failed";
+        close();
+        return false;
+    }
+    return true;
+}
+
+bool Conn::release_rdma_bulk_slot(int slot, uint64_t next_gen, std::string& err) {
+    if (!rdma_active_.load(std::memory_order_acquire) || !rdma_) {
+        err = "RDMA not active";
+        return false;
+    }
+    return rdma_->release_bulk_slot(slot, next_gen, err);
+}
+
 // ---- Shm
 #if defined(_WIN32)
 bool Shm::create(size_t, std::string& err) {
