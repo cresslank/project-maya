@@ -564,6 +564,22 @@ bool part_connect(std::string& err) {
     std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
                  "source(s) shipped, %zu bytes a row\n",
                  K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
+    const part::RdmaMode rm = part::rdma_mode_from_env(std::getenv("MAYA_POOL_RDMA"), /*is_part=*/false);
+    if (rm != part::RdmaMode::kOff) {
+        std::string rdma_err;
+        double rtt_ms = 0.0;
+        if (!pc->upgrade_rdma_front(rdma_err, rm == part::RdmaMode::kRequire, &rtt_ms)) {
+            err = "pool: RDMA required but failed: " + rdma_err;
+            pc->close();
+            return false;
+        }
+        if (pc->rdma_active()) {
+            std::fprintf(stderr, "ds4 pool: RDMA RoCEv2 active (%s, ping %.3f ms)\n",
+                         pc->rdma_summary().c_str(), rtt_ms);
+        } else {
+            std::fprintf(stderr, "ds4 pool: RDMA unavailable (%s) - continuing over TCP\n", rdma_err.c_str());
+        }
+    }
     return true;
 }
 // forward()'s end on a front: the window's frame (its tokens, vl_win mask, sources' new rows, hand-off) built - sent as
@@ -2063,11 +2079,46 @@ bool part_chunk_in(int k, std::string& err) {
     return true;
 }
 void part_reader_loop() {
+    auto recycle_buf = [&](std::vector<uint8_t>& buf) {
+        if (buf.capacity() > (1u << 20) && prx_pool.size() < 4) prx_pool.push_back(std::move(buf));
+    };
     for (;;) {
         uint32_t op = 0;
         std::vector<uint8_t> b;
+        {
+            std::lock_guard<std::mutex> lk(prx_mu);
+            if (prx_run && !prx_pool.empty()) {
+                b = std::move(prx_pool.back());
+                prx_pool.pop_back();
+            }
+        }
         pc->set_timeout(0);
         const bool ok = pc->recv_frame(op, b);
+        if (ok && op == part::kRdmaInit) {
+            std::string rmsg;
+            bool upgraded = false;
+            if (!pc->handle_rdma_init_part(b, rmsg, upgraded)) {
+                std::fprintf(stderr, "ds4 pool: RDMA upgrade failed (%s)\n", rmsg.c_str());
+                std::lock_guard<std::mutex> lk(prx_mu);
+                auto f = std::make_unique<PartRows>();
+                f->k = -2;
+                prx_chunks.push_back(std::move(f));
+                prx_ops.push_back({part::kBye, {}});
+                prx_run = false;
+                prx_cv.notify_all();
+                return;
+            }
+            if (upgraded)
+                std::fprintf(stderr, "ds4 pool: RDMA RoCEv2 active (%s)\n", rmsg.c_str());
+            else if (!rmsg.empty())
+                std::fprintf(stderr, "ds4 pool: RDMA declined (%s) - staying on TCP\n", rmsg.c_str());
+            std::fflush(stderr);
+            {
+                std::lock_guard<std::mutex> lk(prx_mu);
+                recycle_buf(b);
+            }
+            continue;
+        }
         if (ok && op == part::kChunkShm) {
             part::Reader r(b);
             const int sl = r.get<int32_t>();
@@ -2095,6 +2146,7 @@ void part_reader_loop() {
                 lk.lock();
             }
             prx_chunks.push_back(std::move(f));
+            recycle_buf(b);
             prx_cv.notify_all();
             continue;
         }
@@ -2110,7 +2162,12 @@ void part_reader_loop() {
         }
         if (op == part::kChunk) {
             auto f = std::make_unique<PartRows>();
-            f->buf = std::move(b);
+            if (b.size() <= (1u << 20) && b.capacity() > (1u << 20)) {
+                f->buf.assign(b.begin(), b.end());
+                recycle_buf(b);
+            } else {
+                f->buf = std::move(b);
+            }
             part::Reader r(f->buf);
             f->k = r.get<int32_t>();
             if (r.bad) {
@@ -2125,7 +2182,13 @@ void part_reader_loop() {
             prx_chunks.push_back(std::move(f));
         } else {
             if (op == part::kChunks) prx_run = true;
-            prx_ops.push_back({op, std::move(b)});
+            if (b.size() <= (1u << 20) && b.capacity() > (1u << 20)) {
+                std::vector<uint8_t> small(b.begin(), b.end());
+                recycle_buf(b);
+                prx_ops.push_back({op, std::move(small)});
+            } else {
+                prx_ops.push_back({op, std::move(b)});
+            }
         }
         prx_cv.notify_all();
     }
@@ -2188,6 +2251,7 @@ bool part_serve(int port, std::string& err) {
         prx_ops.clear();
         prx_hold[0].reset();
         prx_hold[1].reset();
+        prx_pool.clear();
         std::fprintf(stderr, "ds4 pool: front gone (%s)\n", why.c_str());
         std::fflush(stderr);
     }

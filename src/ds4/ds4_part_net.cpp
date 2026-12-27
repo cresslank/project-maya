@@ -1,5 +1,6 @@
-// src/ds4/ds4_part_net.cpp - the pool's TCP link (ds4_part_net.hpp)
+// src/ds4/ds4_part_net.cpp - the pool's TCP link with optional RoCEv2 RDMA upgrade (ds4_part_net.hpp)
 #include "ds4_part_net.hpp"
+#include "ds4_part_rdma.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -32,6 +33,7 @@ static void part_close(sock_t s) { ::close(s); }
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -72,10 +74,23 @@ std::string addr_str(const sockaddr_in& a) {
 
 Conn::~Conn() {
     close();
+    rdma_active_.store(false, std::memory_order_release);
+    rdma_.reset();
     if (lfd_ >= 0) part_close((sock_t) lfd_);
 }
 
+bool Conn::ok() const {
+    if (fd_ < 0) return false;
+    if (rdma_active_.load(std::memory_order_acquire)) return rdma_ != nullptr && rdma_->ok();
+    return true;
+}
+
+std::string Conn::rdma_summary() const {
+    return rdma_ ? rdma_->summary() : std::string();
+}
+
 void Conn::close() {
+    if (rdma_) rdma_->shutdown();
 #if defined(_WIN32)
     if (fd_ >= 0) shutdown((sock_t) fd_, SD_BOTH);
 #else
@@ -91,6 +106,8 @@ bool Conn::connect(const std::string& host, int port, int timeout_ms, std::strin
         return false;
     }
     close();
+    rdma_active_.store(false, std::memory_order_release);
+    rdma_.reset();
     addrinfo hints{}, *res = nullptr;
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -173,6 +190,8 @@ bool Conn::listen(int port, std::string& err) {
 
 bool Conn::accept(std::string& err) {
     close();
+    rdma_active_.store(false, std::memory_order_release);
+    rdma_.reset();
     for (;;) {
         sockaddr_in a{};
         socklen_t al = sizeof a;
@@ -194,6 +213,7 @@ bool Conn::accept(std::string& err) {
 }
 
 void Conn::set_timeout(int ms) {
+    timeout_ms_.store(ms, std::memory_order_release);
     if (fd_ < 0) return;
 #if defined(_WIN32)
     DWORD t = (DWORD) ms;
@@ -242,7 +262,158 @@ bool Conn::recv_all(void* p, size_t n) {
     return true;
 }
 
-bool Conn::send_frame(uint32_t op, const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc) {
+static constexpr uint32_t kRdmaReadyMagic = 0x52444D41u;  // "RDMA"
+
+bool Conn::upgrade_rdma_front(std::string& err, bool required, double* rtt_ms) {
+    if (fd_ < 0) {
+        err = "no link";
+        return false;
+    }
+    if (rdma_active_.load(std::memory_order_acquire)) return true;
+
+    auto rt = std::make_unique<RdmaTransport>();
+    if (!rt->init_local(true, (int) fd_, err)) return !required;
+
+    Writer w;
+    if (!write_rdma_bootstrap(w, rt->local_bootstrap())) {
+        err = "failed to serialize local RDMA bootstrap";
+        return !required;
+    }
+
+    const int prev_timeout = timeout_ms_.load(std::memory_order_acquire);
+    set_timeout(10000);
+    if (!send_frame_tcp(kRdmaInit, w.b.data(), w.b.size())) {
+        err = err_;
+        return false;
+    }
+    uint32_t op = 0;
+    std::vector<uint8_t> rep;
+    if (!recv_frame_tcp(op, rep) || op != kReply) {
+        err = "no reply to kRdmaInit (" + err_ + ")";
+        return false;
+    }
+    set_timeout(prev_timeout);
+
+    Reader r(rep);
+    const int32_t st = r.get<int32_t>();
+    const std::string msg = r.str();
+    if (r.bad) {
+        err = "malformed kRdmaInit reply";
+        return !required;
+    }
+    if (st != 0) {
+        err = msg.empty() ? "part declined RDMA" : msg;
+        return !required;
+    }
+    RdmaBootstrapWire remote{};
+    if (!read_rdma_bootstrap(r, remote) || r.at != r.n) {
+        err = "malformed part RDMA bootstrap";
+        close();
+        return false;
+    }
+    if (!rt->connect_peer(remote, err)) {
+        close();
+        return false;
+    }
+
+    // Verify end-to-end RDMA path before flipping active flag.
+    Writer pw;
+    pw.put<uint32_t>(kRdmaReadyMagic);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!rt->send_frame(kRdmaReady, pw.b.data(), pw.b.size(), nullptr, 0, nullptr, 0, 5000, err)) {
+        close();
+        return false;
+    }
+    uint32_t rop = 0;
+    std::vector<uint8_t> rbuf;
+    if (!rt->recv_frame(rop, rbuf, 5000, err) || rop != kReply) {
+        if (err.empty()) err = "unexpected reply to kRdmaReady";
+        close();
+        return false;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    if (rtt_ms) *rtt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    Reader rr(rbuf);
+    if (rr.get<uint32_t>() != kRdmaReadyMagic || rr.bad || rr.at != rr.n) {
+        err = "bad kRdmaReady echo";
+        close();
+        return false;
+    }
+
+    rdma_ = std::move(rt);
+    rdma_active_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool Conn::handle_rdma_init_part(const std::vector<uint8_t>& payload, std::string& info_or_err, bool& upgraded) {
+    upgraded = false;
+    auto send_decline = [&](const std::string& why) -> bool {
+        info_or_err = why;
+        Writer h;
+        h.put<int32_t>(1);
+        h.put_str(why);
+        return send_frame_tcp(kReply, h.b.data(), h.b.size());
+    };
+
+    const RdmaMode mode = rdma_mode_from_env(std::getenv("MAYA_POOL_RDMA"), /*is_part=*/true);
+    if (mode == RdmaMode::kOff) {
+        return send_decline("part has MAYA_POOL_RDMA=0");
+    }
+
+    Reader r(payload);
+    RdmaBootstrapWire front_bs{};
+    if (!read_rdma_bootstrap(r, front_bs) || r.at != r.n) {
+        return send_decline("bad kRdmaInit payload");
+    }
+
+    std::string rerr;
+    auto rt = std::make_unique<RdmaTransport>();
+    if (!rt->init_local(false, (int) fd_, rerr) || !rt->connect_peer(front_bs, rerr)) {
+        return send_decline(rerr);
+    }
+
+    // QPs are already in RTS with empty RX WRs posted before sending the TCP reply.
+    Writer h;
+    h.put<int32_t>(0);
+    h.put_str(rt->summary());
+    if (!write_rdma_bootstrap(h, rt->local_bootstrap())) {
+        return send_decline("failed to serialize part RDMA bootstrap");
+    }
+    if (!send_frame_tcp(kReply, h.b.data(), h.b.size())) {
+        info_or_err = err_;
+        return false;
+    }
+
+    uint32_t rop = 0;
+    std::vector<uint8_t> rbuf;
+    if (!rt->recv_frame(rop, rbuf, 5000, rerr) || rop != kRdmaReady) {
+        info_or_err = rerr.empty() ? "expected kRdmaReady over RDMA" : rerr;
+        close();
+        return false;
+    }
+    Reader rr(rbuf);
+    if (rr.get<uint32_t>() != kRdmaReadyMagic || rr.bad || rr.at != rr.n) {
+        info_or_err = "bad kRdmaReady payload";
+        close();
+        return false;
+    }
+    Writer pw;
+    pw.put<uint32_t>(kRdmaReadyMagic);
+    if (!rt->send_frame(kReply, pw.b.data(), pw.b.size(), nullptr, 0, nullptr, 0, 5000, rerr)) {
+        info_or_err = rerr;
+        close();
+        return false;
+    }
+
+    info_or_err = rt->summary();
+    rdma_ = std::move(rt);
+    rdma_active_.store(true, std::memory_order_release);
+    upgraded = true;
+    return true;
+}
+
+bool Conn::send_frame_tcp(uint32_t op, const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc) {
     if (fd_ < 0) {
         err_ = "no link";
         return false;
@@ -261,7 +432,7 @@ bool Conn::send_frame(uint32_t op, const void* a, size_t na, const void* b, size
     return true;
 }
 
-bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
+bool Conn::recv_frame_tcp(uint32_t& op, std::vector<uint8_t>& out) {
     if (fd_ < 0) {
         err_ = "no link";
         return false;
@@ -278,6 +449,30 @@ bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
     }
     out.resize((size_t) len);
     return len == 0 || recv_all(out.data(), (size_t) len);
+}
+
+bool Conn::send_frame(uint32_t op, const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc) {
+    if (rdma_active_.load(std::memory_order_acquire)) {
+        if (!rdma_ || !rdma_->send_frame(op, a, na, b, nb, c, nc, timeout_ms_.load(std::memory_order_acquire), err_)) {
+            if (err_.empty()) err_ = "RDMA send failed";
+            close();
+            return false;
+        }
+        return true;
+    }
+    return send_frame_tcp(op, a, na, b, nb, c, nc);
+}
+
+bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
+    if (rdma_active_.load(std::memory_order_acquire)) {
+        if (!rdma_ || !rdma_->recv_frame(op, out, timeout_ms_.load(std::memory_order_acquire), err_)) {
+            if (err_.empty()) err_ = "RDMA receive failed";
+            close();
+            return false;
+        }
+        return true;
+    }
+    return recv_frame_tcp(op, out);
 }
 
 // ---- Shm

@@ -5,10 +5,13 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "ds4_part_rdma.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +49,8 @@ enum Op : uint32_t {
     kCopyPrefix = 28,
     kFeedRagged = 29,
     kStepBatch = 30, // 2-micro-batch compound RPC: step_runs + verify/sample + optional next-round predrafts
+    kRdmaInit = 31,  // bootstrap RoCEv2 RC QPs over the existing TCP/SSH control connection
+    kRdmaReady = 32, // RDMA ping sent over the newly connected QPs before switching traffic
     kReply = 100,
 };
 
@@ -61,9 +66,13 @@ public:
     bool listen(int port, std::string& err);
     bool accept(std::string& err);
     void close();
-    bool ok() const { return fd_ >= 0; }
+    bool ok() const;
+    bool rdma_active() const { return rdma_active_.load(std::memory_order_acquire); }
+    std::string rdma_summary() const;
     // every wait after this gives up after ms (0: none)
     void set_timeout(int ms);
+    bool upgrade_rdma_front(std::string& err, bool required, double* rtt_ms = nullptr);
+    bool handle_rdma_init_part(const std::vector<uint8_t>& payload, std::string& info_or_err, bool& upgraded);
     bool send_frame(uint32_t op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0,
                     const void* c = nullptr, size_t nc = 0);
     // a frame's header, then its payload into `out` (resized)
@@ -74,8 +83,14 @@ public:
 private:
     bool send_all(const void* p, size_t n);
     bool recv_all(void* p, size_t n);
+    bool send_frame_tcp(uint32_t op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0,
+                        const void* c = nullptr, size_t nc = 0);
+    bool recv_frame_tcp(uint32_t& op, std::vector<uint8_t>& out);
     long long fd_ = -1, lfd_ = -1;
     uint32_t allowed_peer_ = 0;   // listener's front, in network byte order (0: any)
+    std::atomic<int> timeout_ms_{0};
+    std::unique_ptr<RdmaTransport> rdma_;
+    std::atomic<bool> rdma_active_{false};
     std::string err_, peer_;
 };
 
