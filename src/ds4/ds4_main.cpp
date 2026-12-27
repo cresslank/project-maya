@@ -37,6 +37,7 @@
 #include "ds4_model.hpp"
 #include "ds4_parallel_lookup.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_part_net.hpp"
 #include "ds4_ragged_plan.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/slot_pieces.hpp"
@@ -1025,11 +1026,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
           Lookup* lk, DraftCost* dc, bool repeatable = false) {
     const maya::ds4::Stats s_serve0 = m.stats();   // (DS4_PROF: the whole serve's windows, the shutdown line)
     std::vector<int> eos = parse_ids(eos_list);
-    // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
-    //  carried through it: the server is told there are none, and a request that asks is refused below)
-    const bool mixed = m.pool_front();
-    // (serve/mixed_gpus.py runs a request with pictures or log-probabilities on the AMD GPU alone, whose INFO lines
-    //  these are - one that reaches this engine anyway is refused below)
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     std::printf("INFO logprobs=%d\n", maya::ds4::kTopLogprobs);   // (GEN logprobs=<k>: LP lines, k at most this)
     std::printf("INFO logit_bias=1\n");   // (GEN logit_bias=<id>:<bias>,...: added to the logits of every pick)
@@ -1847,10 +1843,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<Pic>& pics = P.pics;
         {
             std::string e;
-            if (geni && mixed) e = "pictures are not read with two GPUs (--mixed-gpus) yet: start without it for them";
-            else if (r.logprobs >= 0 && mixed)
-                e = "log-probabilities are not given with two GPUs (--mixed-gpus) yet: start without it for them";
-            else if (geni && img_tok < 0) e = "this engine has no vision tower, so it cannot read pictures";
+            if (geni && img_tok < 0) e = "this engine has no vision tower, so it cannot read pictures";
             else if (geni && read_pics(r.file, pics, e))
                 for (const Pic& q : pics)
                     if (q.start < 0 || (size_t) q.start >= r.ids.size() || r.ids[(size_t) q.start] != img_tok)
@@ -2763,6 +2756,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<int> got;             // a round's tokens still to write, the last first
             maya::ds4::LogprobRow tok_lp;   // (logprobs=<k>: tok's row, and got's rows as got)
             std::vector<maya::ds4::LogprobRow> got_lp;
+            int pool_pre_tok = -1;          // cross-host pipelined predrafts for next round (MAYA_POOL_PIPE=1)
+            std::vector<int> pool_pre_d;
+            std::vector<float> pool_pre_c;
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -3376,7 +3372,177 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto pipe_drain = [&] {
             while (!pipe_q.empty()) pipe_take();
         };
-        pipe_drain_fn = pipe_drain;
+        // MAYA_POOL_PIPE=1 (Model::pool_pipe_ready): 2-micro-batch cross-host speculative pipelining over --remote-part.
+        // Splits ready conversations into disjoint A/B micro-batches so front runs B's local layers while part runs A's
+        // tail layers + verify/sample + piggybacked next-round predrafts.
+        struct PoolPipeGroup {
+            int slot = 0;
+            bool spec = false;
+            std::vector<Act*> acts;
+            std::vector<char> closing, tried;
+            std::vector<uint8_t> made_none;
+            std::vector<std::vector<int>> drafts;
+            std::vector<std::vector<float>> confs;
+        };
+        std::deque<PoolPipeGroup> pool_pipe_q;
+        const bool pool_pipe_on = [] {
+            const char* v = std::getenv("MAYA_POOL_PIPE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const int pool_pipe_min = std::max(2, env_count("MAYA_POOL_PIPE_MIN", 2));
+        const auto pool_pipe_put = [&](const std::vector<Act*>& grp) -> bool {
+            PoolPipeGroup pg;
+            pg.slot = pool_pipe_q.empty() ? 0 : (pool_pipe_q.back().slot ^ 1);
+            pg.acts = grp;
+            const size_t gn = grp.size();
+            pg.closing.assign(gn, 0);
+            pg.tried.assign(gn, 0);
+            pg.made_none.assign(gn, 0);
+            pg.drafts.resize(gn);
+            pg.confs.resize(gn);
+            const int share = std::max(1, m.verify_max() / (int) gn);
+            std::vector<maya::ds4::Model::PoolBatchItem> items;
+            items.reserve(gn);
+            bool any_draft = false;
+            for (size_t i = 0; i < gn; ++i) {
+                Act& a = *grp[i];
+                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                const bool closing = close_think(a);
+                pg.closing[i] = closing ? 1 : 0;
+                if (closing) room = 1;
+                else if (a.in_think)
+                    room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
+                const bool spec_cfg = (a.r.spec < 0 ? spec : a.r.spec != 0) && m.draft_block() > 0;
+                const bool spec_on = spec_cfg && !a.cool && room > 1;
+                if (spec_on && a.pool_pre_tok == a.tok && !a.pool_pre_d.empty()) {
+                    const float raw_cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
+                    const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.5f;
+                    const float cum_min = a.r.cum >= 0 ? a.r.cum : dspark_cum_default();
+                    const int max_keep = std::min(room, share) - 1;
+                    int keep = 0;
+                    float cum = 1.0f;
+                    while (keep < (int) a.pool_pre_d.size() && keep < max_keep &&
+                           a.pool_pre_c[(size_t) keep] >= cmin &&
+                           (cum *= a.pool_pre_c[(size_t) keep]) >= cum_min)
+                        ++keep;
+                    pg.drafts[i].assign(a.pool_pre_d.begin(), a.pool_pre_d.begin() + keep);
+                    pg.confs[i].assign(a.pool_pre_c.begin(), a.pool_pre_c.begin() + keep);
+                    pg.tried[i] = 1;
+                    pg.made_none[i] = keep == 0 ? 1 : 0;
+                    any_draft = any_draft || keep > 0;
+                }
+                a.pool_pre_tok = -1;
+                a.pool_pre_d.clear();
+                a.pool_pre_c.clear();
+                maya::ds4::Model::PoolBatchItem it;
+                it.seq = a.seq;
+                it.tokens.push_back(a.tok);
+                it.tokens.insert(it.tokens.end(), pg.drafts[i].begin(), pg.drafts[i].end());
+                it.temperature = a.r.temperature;
+                it.top_p = a.r.top_p;
+                it.min_p = a.r.min_p;
+                it.top_k = a.r.top_k;
+                it.seed = a.r.seed;
+                it.counter = a.counter;
+                it.pen_n = a.r.pen_n < 0 ? INT_MAX : a.r.pen_n;
+                it.pen_repeat = std::isfinite(a.r.pen_repeat) && a.r.pen_repeat > 0.0f ? a.r.pen_repeat : 1.0f;
+                it.pen_freq = std::isfinite(a.r.pen_freq) ? a.r.pen_freq : 0.0f;
+                it.pen_present = std::isfinite(a.r.pen_present) ? a.r.pen_present : 0.0f;
+                it.bias = a.r.bias;
+                it.lp_k = a.r.logprobs;
+                it.lp_force = closing ? a.r.think_end : -1;
+                it.want_predraft = spec_cfg && !closing;
+                items.push_back(std::move(it));
+            }
+            pg.spec = any_draft;
+            const maya::ds4::Stats ps0 = m.stats();
+            const bool ok = m.pool_pipe_submit(pg.slot, items, pg.spec, err);
+            const maya::ds4::Stats ps1 = m.stats();
+            for (Act* a : grp) add_step_stats(*a, ps0, ps1, gn > 1);
+            if (!ok) {
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                fault_why = err;
+                for (Act* a : grp) {
+                    a->finish = "cancel";
+                    a->done = true;
+                }
+                return false;
+            }
+            for (Act* a : grp) a->inflight = true;
+            pool_pipe_q.push_back(std::move(pg));
+            return true;
+        };
+        const auto pool_pipe_take = [&] {
+            PoolPipeGroup pg = std::move(pool_pipe_q.front());
+            pool_pipe_q.pop_front();
+            std::vector<maya::ds4::Model::PoolBatchResult> res;
+            const maya::ds4::Stats pc0 = m.stats();
+            const bool ok = m.pool_pipe_complete(pg.slot, res, err);
+            const maya::ds4::Stats pc1 = m.stats();
+            for (Act* a : pg.acts) {
+                a->exp_tot += pc1.experts - pc0.experts;
+                a->exp_cpu += pc1.cpu_experts - pc0.cpu_experts;
+                a->store_hits += pc1.store_hits - pc0.store_hits;
+                a->store_misses += pc1.store_misses - pc0.store_misses;
+                a->stream_exp += pc1.stream_experts - pc0.stream_experts;
+                a->store_wait_ms += pc1.store_wait_ms - pc0.store_wait_ms;
+                a->engram_ms += pc1.engram_ms - pc0.engram_ms;
+            }
+            if (!ok || res.size() != pg.acts.size()) {
+                if (!ok) {
+                    std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                    fault_why = err;
+                } else if (fault_why.empty()) {
+                    fault_why = "pool pipe result count mismatch";
+                }
+                for (Act* a : pg.acts) {
+                    a->inflight = false;
+                    a->finish = "cancel";
+                    a->done = true;
+                }
+                return;
+            }
+            for (size_t i = 0; i < pg.acts.size(); ++i) {
+                Act& a = *pg.acts[i];
+                a.inflight = false;
+                auto& ri = res[i];
+                if (pg.spec) {
+                    const std::vector<int>& d = pg.drafts[i];
+                    const int acc = ri.accepted;
+                    a.counter += (unsigned long long) acc + 1;
+                    a.d_off += (long long) d.size();
+                    a.d_acc += acc;
+                    a.cool = pg.tried[i] != 0 && d.empty() && (dc == nullptr || a.r.cum >= 0 || pg.made_none[i] != 0);
+                    a.got.assign(d.begin(), d.begin() + acc);
+                    a.got.push_back(ri.next);
+                    if (pg.closing[i]) a.got.back() = a.r.think_end;
+                    std::reverse(a.got.begin(), a.got.end());
+                    if (a.r.logprobs >= 0) {
+                        a.got_lp = ri.lp;
+                        a.got_lp.resize(a.got.size());
+                        std::reverse(a.got_lp.begin(), a.got_lp.end());
+                    }
+                    next_tok(a);
+                } else {
+                    a.counter += 1;
+                    a.tok = pg.closing[i] ? a.r.think_end : ri.next;
+                    if (a.r.logprobs >= 0 && !ri.lp.empty()) a.tok_lp = ri.lp.back();
+                    a.cool = false;
+                }
+                if (ri.has_predraft && !ri.predrafts.empty() && !pg.closing[i]) {
+                    a.pool_pre_tok = ri.next;
+                    a.pool_pre_d = std::move(ri.predrafts);
+                    a.pool_pre_c = std::move(ri.preconf);
+                }
+            }
+        };
+        const auto pool_pipe_drain = [&] {
+            while (!pool_pipe_q.empty()) pool_pipe_take();
+        };
+        pipe_drain_fn = [&] {
+            pipe_drain();
+            pool_pipe_drain();
+        };
         // each running request writes its next token; those whose next one the model must make go below (with
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
@@ -3479,7 +3645,38 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 pipe_take();   // (the older group: its later layers ran beside this round's earlier ones)
                 return;
             }
+            // Cross-host 2-micro-batch speculative pipelining (MAYA_POOL_PIPE=1)
+            size_t pool_in_air = 0;
+            for (const PoolPipeGroup& pg : pool_pipe_q) pool_in_air += pg.acts.size();
+            const bool pool_pipe_go =
+                !in_between && pool_pipe_on && need.size() + pool_in_air >= (size_t) pool_pipe_min && m.pool_pipe_ready();
+            if (pool_pipe_go) {
+                pipe_drain();
+                if (!pool_pipe_q.empty() && !need.empty() && need.size() + 1 < pool_pipe_q.front().acts.size()) {
+                    for (Act* a : need) a->held = true;
+                    pool_pipe_take();
+                    return;
+                }
+                if (pool_pipe_q.empty()) {
+                    int na = 0, nb = 0;
+                    if (maya::ds4::part::split_micro_batches((int) need.size(), na, nb)) {
+                        const std::vector<Act*> ga(need.begin(), need.begin() + na);
+                        const std::vector<Act*> gb(need.begin() + na, need.end());
+                        if (pool_pipe_put(ga) && pool_pipe_put(gb)) pool_pipe_take();
+                        else pool_pipe_drain();
+                        return;
+                    }
+                } else {
+                    if (!need.empty() && !pool_pipe_put(need)) {
+                        pool_pipe_drain();
+                        return;
+                    }
+                    pool_pipe_take();
+                    return;
+                }
+            }
             pipe_drain();   // (not pipelined: any group in flight first)
+            pool_pipe_drain();
             if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
                 Act& a = *need[0];
                 bind(a.seq);
@@ -5799,10 +5996,6 @@ int main(int argc, char** argv) {
         }
         std::printf("MIXED_PLAN %d %s\n", k, msg.c_str());
         return 0;
-    }
-    if (!o.remote_part.empty() && o.seqs > 1) {
-        std::fprintf(stderr, "maya-ds4: --remote-part runs one conversation: --parallel %d is not covered\n", o.seqs);
-        return 2;
     }
     if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
                            spec_eval_path.empty())) {

@@ -4,10 +4,13 @@
 // buffers, a timeout on every wait (a dead link is an error, never a hang).
 #pragma once
 
+#include "ds4_logprobs.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace maya::ds4::part {
@@ -33,6 +36,16 @@ enum Op : uint32_t {
     kBye = 18,
     kShm = 19,       // a front on the part's own PC: the name and size of the shared memory its chunks' rows go through
     kChunkShm = 20,  // a chunk whose rows wait in a slot of that memory: the slot, the bytes, then kChunk's header
+    kBind = 21,      // --parallel: switch active conversation slot
+    kStepMulti = 22, // --parallel: multi-sequence step_runs (plain or spec)
+    kSampleMulti = 23,
+    kVerifyMulti = 24,
+    kDraftMulti = 25,
+    kSlotSave = 26,
+    kSlotLoad = 27,
+    kCopyPrefix = 28,
+    kFeedRagged = 29,
+    kStepBatch = 30, // 2-micro-batch compound RPC: step_runs + verify/sample + optional next-round predrafts
     kReply = 100,
 };
 
@@ -264,6 +277,247 @@ inline bool parse_and_validate_pool_chunk_reply(const std::vector<uint8_t>& wire
     (void) r.get<int32_t>();
     their = r.get<int32_t>();
     return validate_pool_chunk_reply(ok_here, their, r.bad, err, r.at != r.n);
+}
+
+inline constexpr uint32_t kProtocolVersion = 3;
+
+// Split n >= 2 active sequences into two disjoint micro-batches (A, B) for 2-micro-batch cross-host pipelining.
+inline bool split_micro_batches(int n, int& na, int& nb) {
+    if (n < 2) {
+        na = 0;
+        nb = 0;
+        return false;
+    }
+    na = n / 2;
+    nb = n - na;
+    return true;
+}
+
+inline void write_logprob_rows(Writer& w, const std::vector<LogprobRow>& rows) {
+    w.put<uint32_t>((uint32_t) rows.size());
+    for (const LogprobRow& row : rows) {
+        const int32_t nn = (row.n > 0 && row.n <= kTopLogprobs) ? row.n : 0;
+        w.put<int32_t>(row.id);
+        w.put<float>(row.lp);
+        w.put<int32_t>(nn);
+        for (int32_t j = 0; j < nn; ++j) {
+            w.put<int32_t>(row.top[j]);
+            w.put<float>(row.top_lp[j]);
+        }
+    }
+}
+
+inline bool read_logprob_rows(Reader& r, std::vector<LogprobRow>& rows) {
+    const uint32_t count = r.get<uint32_t>();
+    if (r.bad || count > 1024u) return false;
+    rows.clear();
+    rows.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        LogprobRow row;
+        row.id = r.get<int32_t>();
+        row.lp = r.get<float>();
+        const int32_t nn = r.get<int32_t>();
+        if (r.bad || nn < 0 || nn > kTopLogprobs) return false;
+        row.n = nn;
+        for (int32_t j = 0; j < nn; ++j) {
+            row.top[j] = r.get<int32_t>();
+            row.top_lp[j] = r.get<float>();
+        }
+        if (r.bad) return false;
+        rows.push_back(row);
+    }
+    return true;
+}
+
+struct PoolBatchItemWire {
+    int32_t seq = 0;
+    int64_t p0 = 0;
+    std::vector<int32_t> tokens;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int32_t top_k = 0;
+    uint64_t seed = 0;
+    uint64_t counter = 0;
+    int32_t pen_n = 0;
+    float pen_repeat = 1.0f;
+    float pen_freq = 0.0f;
+    float pen_present = 0.0f;
+    std::vector<std::pair<int32_t, float>> bias;
+    int32_t lp_k = -1;
+    int32_t lp_force = -1;
+    uint8_t want_predraft = 0;
+    float draft_conf_min = 0.0f;
+    float draft_cum_min = 0.0f;
+    int32_t draft_max_n = 0;
+    int32_t draft_min_n = 0;
+};
+
+struct PoolBatchResultWire {
+    int32_t accepted = 0;
+    int32_t next = -1;
+    std::vector<LogprobRow> lp;
+    uint8_t has_predraft = 0;
+    std::vector<int32_t> predrafts;
+    std::vector<float> preconf;
+};
+
+inline bool write_batch_items(Writer& w, const std::vector<PoolBatchItemWire>& items) {
+    if (items.empty() || items.size() > 64u) return false;
+    w.put<uint32_t>((uint32_t) items.size());
+    for (const PoolBatchItemWire& it : items) {
+        if (it.tokens.empty() || it.tokens.size() > 64u || it.bias.size() > 4096u) return false;
+        w.put<int32_t>(it.seq);
+        w.put<int64_t>(it.p0);
+        w.put<uint32_t>((uint32_t) it.tokens.size());
+        for (int32_t t : it.tokens) w.put<int32_t>(t);
+        w.put<float>(it.temperature);
+        w.put<float>(it.top_p);
+        w.put<float>(it.min_p);
+        w.put<int32_t>(it.top_k);
+        w.put<uint64_t>(it.seed);
+        w.put<uint64_t>(it.counter);
+        w.put<int32_t>(it.pen_n);
+        w.put<float>(it.pen_repeat);
+        w.put<float>(it.pen_freq);
+        w.put<float>(it.pen_present);
+        w.put<uint32_t>((uint32_t) it.bias.size());
+        for (const auto& kv : it.bias) {
+            w.put<int32_t>(kv.first);
+            w.put<float>(kv.second);
+        }
+        w.put<int32_t>(it.lp_k);
+        w.put<int32_t>(it.lp_force);
+        w.put<uint8_t>(it.want_predraft ? 1 : 0);
+        w.put<float>(it.draft_conf_min);
+        w.put<float>(it.draft_cum_min);
+        w.put<int32_t>(it.draft_max_n);
+        w.put<int32_t>(it.draft_min_n);
+    }
+    return true;
+}
+
+inline bool read_batch_items(Reader& r, std::vector<PoolBatchItemWire>& items) {
+    const uint32_t n = r.get<uint32_t>();
+    if (r.bad || n == 0 || n > 64u) return false;
+    items.clear();
+    items.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        PoolBatchItemWire it;
+        it.seq = r.get<int32_t>();
+        it.p0 = r.get<int64_t>();
+        const uint32_t nt = r.get<uint32_t>();
+        if (r.bad || nt == 0 || nt > 64u) return false;
+        it.tokens.resize(nt);
+        for (uint32_t j = 0; j < nt; ++j) it.tokens[j] = r.get<int32_t>();
+        it.temperature = r.get<float>();
+        it.top_p = r.get<float>();
+        it.min_p = r.get<float>();
+        it.top_k = r.get<int32_t>();
+        it.seed = r.get<uint64_t>();
+        it.counter = r.get<uint64_t>();
+        it.pen_n = r.get<int32_t>();
+        it.pen_repeat = r.get<float>();
+        it.pen_freq = r.get<float>();
+        it.pen_present = r.get<float>();
+        const uint32_t nb = r.get<uint32_t>();
+        if (r.bad || nb > 4096u) return false;
+        it.bias.resize(nb);
+        for (uint32_t j = 0; j < nb; ++j) {
+            it.bias[j].first = r.get<int32_t>();
+            it.bias[j].second = r.get<float>();
+        }
+        it.lp_k = r.get<int32_t>();
+        it.lp_force = r.get<int32_t>();
+        it.want_predraft = r.get<uint8_t>() != 0 ? 1 : 0;
+        it.draft_conf_min = r.get<float>();
+        it.draft_cum_min = r.get<float>();
+        it.draft_max_n = r.get<int32_t>();
+        it.draft_min_n = r.get<int32_t>();
+        if (r.bad) return false;
+        items.push_back(std::move(it));
+    }
+    return true;
+}
+
+inline bool write_batch_results(Writer& w, const std::vector<PoolBatchResultWire>& results) {
+    if (results.size() > 64u) return false;
+    w.put<uint32_t>((uint32_t) results.size());
+    for (const PoolBatchResultWire& res : results) {
+        if (res.predrafts.size() != res.preconf.size() || res.predrafts.size() > 64u) return false;
+        w.put<int32_t>(res.accepted);
+        w.put<int32_t>(res.next);
+        write_logprob_rows(w, res.lp);
+        w.put<uint8_t>(res.has_predraft ? 1 : 0);
+        if (res.has_predraft) {
+            w.put<uint32_t>((uint32_t) res.predrafts.size());
+            for (int32_t d : res.predrafts) w.put<int32_t>(d);
+            for (float c : res.preconf) w.put<float>(c);
+        }
+    }
+    return true;
+}
+
+inline bool read_batch_results(Reader& r, std::vector<PoolBatchResultWire>& results) {
+    const uint32_t n = r.get<uint32_t>();
+    if (r.bad || n > 64u) return false;
+    results.clear();
+    results.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        PoolBatchResultWire res;
+        res.accepted = r.get<int32_t>();
+        res.next = r.get<int32_t>();
+        if (r.bad || !read_logprob_rows(r, res.lp)) return false;
+        res.has_predraft = r.get<uint8_t>() != 0 ? 1 : 0;
+        if (r.bad) return false;
+        if (res.has_predraft) {
+            const uint32_t nd = r.get<uint32_t>();
+            if (r.bad || nd > 64u) return false;
+            res.predrafts.resize(nd);
+            res.preconf.resize(nd);
+            for (uint32_t j = 0; j < nd; ++j) res.predrafts[j] = r.get<int32_t>();
+            for (uint32_t j = 0; j < nd; ++j) res.preconf[j] = r.get<float>();
+            if (r.bad) return false;
+        }
+        results.push_back(std::move(res));
+    }
+    return true;
+}
+
+inline bool validate_hello_v3(uint32_t ver, int seqs_front, int seqs_part, std::string& err) {
+    if (ver != kProtocolVersion) {
+        err = "pool protocol version mismatch (got " + std::to_string(ver) + ", need " +
+              std::to_string(kProtocolVersion) + ")";
+        return false;
+    }
+    if (seqs_front < 1 || seqs_front > seqs_part) {
+        err = "pool --parallel mismatch (front " + std::to_string(seqs_front) + " > part " +
+              std::to_string(seqs_part) + ")";
+        return false;
+    }
+    return true;
+}
+
+inline void pack_vl_words(const uint8_t* is_vl, int T, std::vector<uint32_t>& words) {
+    words.clear();
+    if (is_vl == nullptr || T <= 0) return;
+    bool any = false;
+    for (int t = 0; t < T; ++t)
+        if (is_vl[t] != 0) {
+            any = true;
+            break;
+        }
+    if (!any) return;
+    words.assign((size_t) ((T + 31) / 32), 0u);
+    for (int t = 0; t < T; ++t)
+        if (is_vl[t] != 0) words[(size_t) (t >> 5)] |= (1u << (t & 31));
+}
+
+inline bool vl_word_bit(const std::vector<uint32_t>& words, int idx) {
+    if (idx < 0) return false;
+    const size_t wi = (size_t) (idx >> 5);
+    if (wi >= words.size()) return false;
+    return (words[wi] & (1u << (idx & 31))) != 0u;
 }
 
 }  // namespace maya::ds4::part
