@@ -1768,9 +1768,12 @@ struct Model::Impl {
     bool ly_between = false;
     bool ly_said = false;
     LayerYieldBarrier ly_barrier;
-    std::vector<std::future<void>*> ly_eg;
     std::vector<std::unique_ptr<Worker>> ly_workers;
     std::vector<float> ly_saved_taps;
+    std::vector<int32_t> ly_eg_ctoks;
+    int64_t ly_eg_p0 = 0;
+    std::vector<std::vector<int32_t>> ly_rag_ctoks;
+    std::vector<int64_t> ly_rag_p0;
     // Ragged multi-sequence prefill (Model::feed_ragged, MAYA_DS4_RAGGED_PREFILL=1)
     struct RaggedSlice {
         int seq = 0, off = 0, n = 0;
@@ -1829,7 +1832,6 @@ struct Model::Impl {
             return;
         }
         ly_barrier.reset(devs.size());
-        ly_eg.assign(devs.size(), nullptr);
         ly_run = true;
         ly_last = now_ms();
     }
@@ -1839,8 +1841,6 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(s));
         if ((size_t) di < chunks.size() && chunks[(size_t) di] != nullptr && chunks[(size_t) di]->cs != nullptr)
             CK(cudaStreamSynchronize(chunks[(size_t) di]->cs));
-        if ((size_t) di < ly_eg.size() && ly_eg[(size_t) di] != nullptr && ly_eg[(size_t) di]->valid())
-            ly_eg[(size_t) di]->wait();
         const bool ok = ly_barrier.park(di, [&] { return chunk_sig.is_aborted(); });
         if (!ok) {
             err = chunk_sig.abort_reason();
@@ -18792,7 +18792,7 @@ struct Model::Impl {
     //  read ahead before they are fed: eg_ahead_start)
     void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b, bool account = true, bool submit = true,
                   bool defer_dups = false, const WinPlan* rows = nullptr, const int32_t* cts = nullptr,
-                  int64_t cts_p0 = 0) {
+                  int64_t cts_p0 = 0, bool low = false) {
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         const size_t per = (size_t) cols * (hd + hd / 32);
         b.clear();
@@ -18919,7 +18919,7 @@ struct Model::Impl {
             eg_hits_n += hits + (int64_t) b.dups.size();
             eg_reads_n += (int64_t) b.reads.size();
         }
-        if (submit) eg_io.submit(b);
+        if (submit) eg_io.submit(b, low);
     }
     // b's rows all in place (any thread; a group's members may ask at once: one finishes, the others wait for it)
     void eg_finish(EgBatch& b, bool account = true) {
@@ -19064,17 +19064,22 @@ struct Model::Impl {
         eg_pre.reset();
     }
     // the chunked prompt path: rows of Engram layer `only` into dst, now (a helper thread, a chunk ahead)
-    void engram_rows(int64_t p0, int T, int only, uint8_t* dst, bool account = true) {
+    void engram_rows(int64_t p0, int T, int only, uint8_t* dst, bool account = true,
+                     const int32_t* cts = nullptr, int64_t cts_p0 = 0, bool low = false) {
         EgBatch b;
-        eg_issue(p0, T, only, dst, b, account);
+        eg_issue(p0, T, only, dst, b, account, true, false, nullptr, cts, cts_p0, low);
         eg_finish(b, account);
     }
-    void engram_rows_ragged(int only, uint8_t* dst, bool account = true) {
+    void engram_rows_ragged(int only, uint8_t* dst, bool account = true, bool low = false) {
         const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
-        for (const RaggedSlice& sl : ragged.slices) {
+        for (size_t si = 0; si < ragged.slices.size(); ++si) {
+            const RaggedSlice& sl = ragged.slices[si];
+            const bool use_snap = ly_run && si < ly_rag_ctoks.size() && !ly_rag_ctoks[si].empty();
+            const int32_t* cts = use_snap ? ly_rag_ctoks[si].data() : seq_ctoks_ref(sl.seq).data();
+            const int64_t cts_p0 = use_snap ? ly_rag_p0[si] : 0;
             EgBatch b;
             eg_issue(sl.p0, sl.n, only, dst + (size_t) sl.off * eg_per, b, account, true, false, nullptr,
-                     seq_ctoks_ref(sl.seq).data(), 0);
+                     cts, cts_p0, low);
             eg_finish(b, account);
         }
     }
@@ -30941,12 +30946,26 @@ struct Model::Impl {
             Chunk& src = *chunks[(size_t) eg_src_dev(l.dev)];
             if (wp.eg_late) {   // (DS4_EG_LATE) this table's rows of the chunk: the reader puts them out table by table
                 const double te = now_ms();
-                const auto ew = admission.wait_late_engram(src.eg_layer_seq[slot][l.eg], wp.win, wp.k, devs.size(), eg_abort);
-                if (ew == ChunkAdmissionState::LateEngramWait::kAborted) {
-                    err = "the Engram rows' reader stopped";
-                    return false;
+                if (ly_run) {
+                    while ((int) (src.eg_layer_seq[slot][l.eg].load(std::memory_order_acquire) - wp.win) < 0) {
+                        if (eg_abort.load(std::memory_order_acquire) || chunk_sig.is_aborted()) {
+                            err = "the Engram rows' reader stopped";
+                            return false;
+                        }
+                        if (past_halt(wp.k)) return halt_end(l.dev, err);
+                        if (ly_barrier.req.load(std::memory_order_acquire) && !layer_park(l.dev, s, err))
+                            return false;
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                } else {
+                    const auto ew =
+                        admission.wait_late_engram(src.eg_layer_seq[slot][l.eg], wp.win, wp.k, devs.size(), eg_abort);
+                    if (ew == ChunkAdmissionState::LateEngramWait::kAborted) {
+                        err = "the Engram rows' reader stopped";
+                        return false;
+                    }
+                    if (ew == ChunkAdmissionState::LateEngramWait::kHalted) return halt_end(l.dev, err);
                 }
-                if (ew == ChunkAdmissionState::LateEngramWait::kHalted) return halt_end(l.dev, err);
                 if (mi == 0) st.engram_ms += now_ms() - te;
             }
             uint8_t* host = src.eg_host[slot] + (size_t) l.eg * c.C * per;
@@ -33559,9 +33578,11 @@ struct Model::Impl {
             for (int li : egs) {
                 if (eg_pf != nullptr) eg_pf->wait_unit(li, k);
                 if (ragged.active)
-                    engram_rows_ragged(li, c.eg_host[sl] + (size_t) li * c.C * eg_per);
+                    engram_rows_ragged(li, c.eg_host[sl] + (size_t) li * c.C * eg_per, true, ly_run);
                 else
-                    engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[sl] + (size_t) li * c.C * eg_per);
+                    engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[sl] + (size_t) li * c.C * eg_per,
+                                true, (ly_run && !ly_eg_ctoks.empty()) ? ly_eg_ctoks.data() : nullptr, ly_eg_p0,
+                                ly_run);
                 if (eg_pf != nullptr) eg_pf->finish_unit(li, k);
                 if (li < 8) c.eg_layer_seq[sl][li].store(run.seq[(size_t) k], std::memory_order_release);   // (DS4_EG_LATE)
             }
@@ -33570,6 +33591,12 @@ struct Model::Impl {
         };
         const bool eg_late0 = !egs.empty() && eg_late_on() && eg_pf == nullptr && pk.eg_layers <= 8;
         std::future<void> eg_next;
+        struct JoinEg {
+            std::future<void>& f;
+            ~JoinEg() {
+                if (f.valid()) f.wait();
+            }
+        } join_eg{eg_next};
         if (!egs.empty() && eg_src == di) {
             eg_next = std::async(std::launch::async, [read_eg, eg_late0, nk, this] {
                 read_eg(0);
@@ -33689,6 +33716,7 @@ struct Model::Impl {
         // while the H2D DMA engine is idle during attention projections) so recv_stage never locks the single H2D
         // engine behind a monolithic 682 MB copy during allreduce_host.
         auto advance_recv_prefetch = [&](int pk, bool flush_all, int layers_left = 1) -> bool {
+            if (ly_run) return true;
             if (!trunk_participant_hand || hand_il_in < 0 || pk <= 0 || pk >= nk) return true;
             if (hand_pref_k == pk && hand_pref_done >= kHandPrefSlices) return true;
             if (!run.runs(pk, hand_il_in) || c.hand_st == nullptr) return true;
@@ -33762,14 +33790,6 @@ struct Model::Impl {
             }
             return true;
         };
-        struct LyEg {
-            std::vector<std::future<void>*>& v;
-            int di;
-            ~LyEg() {
-                if (di >= 0 && (size_t) di < v.size()) v[(size_t) di] = nullptr;
-            }
-        } ly_eg_end{ly_eg, di};
-        if (ly_run && (size_t) di < ly_eg.size() && !egs.empty() && eg_src == di) ly_eg[(size_t) di] = &eg_next;
         for (int k = 0; k < nk; ++k) {
             if (chunk_sig.is_aborted()) {
                 err = chunk_sig.abort_reason();
@@ -33805,6 +33825,16 @@ struct Model::Impl {
                 const double te = now_ms();
                 if (eg_src == di) {
                     c.at.store("reading the Engram rows", std::memory_order_relaxed);
+                    if (ly_run) {
+                        while (eg_next.wait_for(std::chrono::microseconds(50)) != std::future_status::ready) {
+                            if (chunk_sig.is_aborted()) {
+                                err = chunk_sig.abort_reason();
+                                return false;
+                            }
+                            if (ly_barrier.req.load(std::memory_order_acquire) && !layer_park(di, s, err))
+                                return false;
+                        }
+                    }
                     eg_next.get();
                     if (k + 1 < nk) eg_next = std::async(std::launch::async, read_eg, k + 1);
                 } else {
@@ -36981,6 +37011,22 @@ struct Model::Impl {
         bool halting = false, stopping = false;
         run_yields = yield_to != nullptr && !lm && !logits_all && !part_run;
         ly_setup(lm || logits_all || part_run || part_srv || yc_active);
+        if (ly_run && pk.eg_layers > 0 && !run.p0.empty()) {
+            ly_eg_p0 = std::max<int64_t>(0, run.p0.front() - pk.eg_ngram);
+            const int64_t p1 = std::min<int64_t>((int64_t) ctoks.size(), run.p0.back() + run.T.back());
+            if (p1 > ly_eg_p0) ly_eg_ctoks.assign(ctoks.begin() + ly_eg_p0, ctoks.begin() + p1);
+            else ly_eg_ctoks.clear();
+        } else {
+            ly_eg_ctoks.clear();
+            ly_eg_p0 = 0;
+        }
+        struct LyEgSnapGuard {
+            Impl* p;
+            ~LyEgSnapGuard() {
+                p->ly_eg_ctoks.clear();
+                p->ly_eg_p0 = 0;
+            }
+        } ly_eg_snap_guard_{this};
         eg_abort.store(false);
         if (prefetch) prefetch->start();
         // (DS4_FLOW_HELPER_CHECK: the load's first N runs)
@@ -37752,6 +37798,29 @@ struct Model::Impl {
         clear_need_chunk_reset();
         run_yields = false;
         ly_setup(false);
+        if (ly_run && pk.eg_layers > 0) {
+            ly_rag_ctoks.resize(slices.size());
+            ly_rag_p0.resize(slices.size());
+            for (size_t si = 0; si < slices.size(); ++si) {
+                const RaggedSlice& sl = slices[si];
+                const auto& ct_src = seq_ctoks_ref(sl.seq);
+                const int64_t p0_s = std::max<int64_t>(0, sl.p0 - pk.eg_ngram);
+                const int64_t p1_s = std::min<int64_t>((int64_t) ct_src.size(), sl.p0 + sl.n);
+                ly_rag_p0[si] = p0_s;
+                if (p1_s > p0_s) ly_rag_ctoks[si].assign(ct_src.begin() + p0_s, ct_src.begin() + p1_s);
+                else ly_rag_ctoks[si].clear();
+            }
+        } else {
+            ly_rag_ctoks.clear();
+            ly_rag_p0.clear();
+        }
+        struct LyRagSnapGuard {
+            Impl* p;
+            ~LyRagSnapGuard() {
+                p->ly_rag_ctoks.clear();
+                p->ly_rag_p0.clear();
+            }
+        } ly_rag_snap_guard_{this};
         eg_abort.store(false);
         run_arb0.assign(devs.size(), 0u);
         for (size_t i = 0; i < devs.size(); ++i)
