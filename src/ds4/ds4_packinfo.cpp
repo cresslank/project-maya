@@ -268,7 +268,8 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
     if (ne == 0 || k == 0 || ff == 0 || vocab == 0)
         cannot.push_back("ds4.txt: n_routed_experts, num_experts_per_tok, moe_intermediate_size or vocab_size missing");
 
-    // ---- the drafter (DSpark): the engine loads its blocks only with a block size and their compress ratios
+    // ---- the drafter (DSpark or DSpine2): the engine loads its blocks only with a block size and their compress ratios
+    const bool is_dspine2 = d.str("drafter_arch") == "dspine2";
     const long long d_block = d.num("dspark_block_size", 0), d_noise = d.num("dspark_noise_token_id", 0);
     const long long d_rank = d.num("dspark_markov_rank", 0), d_ne = d.num("dspark_n_routed_experts", 0);
     const long long d_k = d.num("dspark_num_experts_per_tok", 0);
@@ -282,7 +283,7 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
     if (mtp_in_pack > 0 && d_block <= 0)
         warn.push_back("dspark_block_size " + d.str("dspark_block_size", "missing") + " beside " +
                        std::to_string(mtp_in_pack) + " drafter blocks in the tensors: the engine does not load the "
-                       "drafter (no DSpark drafts; DeepSeek's checkpoint says 5)");
+                       "drafter (no drafts)");
     if (mtp_in_pack > 0 && d_block > 0 && (long long) ratios.size() <= nl)
         warn.push_back("compress_ratios has no entries past the trunk's " + std::to_string(nl) + " layers: the engine does "
                        "not load the drafter's " + std::to_string(mtp_in_pack) + " blocks");
@@ -305,11 +306,30 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
         for (int il : d_targets)
             if (il < 0 || il >= nl)
                 warn.push_back("dspark_target_layer_ids names layer " + std::to_string(il) + ", not a trunk layer");
-        if (const Tensor* te = d.get("mtp." + std::to_string(n_mtp - 1) + ".markov_head.embed.weight"))
+        if (is_dspine2) {
+            const char* req_dsp2[] = {
+                "aux_hidden_fusion.down.weight",
+                "aux_hidden_fusion.gate.weight",
+                "aux_hidden_fusion.up.weight",
+                "mtp.0.mtp_fusion.eh_proj.weight",
+                "mtp.0.slot_conv.slot_embed",
+                "mtp.0.ctx_slot_init.down.weight",
+                "selected_prefix_bridge.core_ids",
+                "selected_prefix_bridge.spine_pfx_q.weight",
+                "selected_prefix_bridge.tail_gate_proj.weight",
+                "selected_prefix_bridge.tail_up_proj.weight",
+                "selected_prefix_bridge.tail_down_proj.weight",
+                "selected_prefix_bridge.fp32_controls.tail_scales",
+            };
+            for (const char* rn : req_dsp2)
+                if (d.get(rn) == nullptr)
+                    cannot.push_back(std::string("DSpine2 missing required tensor: ") + rn);
+        } else if (const Tensor* te = d.get("mtp." + std::to_string(n_mtp - 1) + ".markov_head.embed.weight")) {
             if (te->dtype != "BF16" || te->bytes != (uint64_t) vocab * (uint64_t) std::max(0LL, d_rank) * 2)
                 warn.push_back("dspark_markov_rank " + std::to_string(d_rank) + " does not match the markov embed (" +
                                te->dtype + ", " + std::to_string(te->bytes) +
                                " bytes): a tensor-parallel head stops the load at it");
+        }
     }
 
     // ---- the routed experts: the trunk's layers, then the drafter's blocks
@@ -396,7 +416,10 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
             b_unread += (double) x.bytes;
             continue;
         }
-        double& part = starts_with(name, "mtp.") ? b_mtp : starts_with(name, "head.") ? b_head : b_dense;
+        double& part = (starts_with(name, "mtp.") || starts_with(name, "aux_hidden_fusion.") ||
+                        starts_with(name, "selected_prefix_bridge."))
+                           ? b_mtp
+                           : starts_with(name, "head.") ? b_head : b_dense;
         part += (double) x.bytes;
         if (ends_with(name, ".trellis")) {
             std::string ty;
@@ -508,10 +531,11 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
     std::fprintf(out, "pack-info %s\n", dir.c_str());
     std::fprintf(out, "  %s, model_dir %s\n", fitq_fmt ? "FITQ 1.0" : (gguf ? "GGUF" : "EXL3"),
                  md.empty() ? "(none)" : md.c_str());
+    const std::string drafter_tag = is_dspine2 ? "the DSpine2 drafter: " : "the DSpark drafter: ";
     std::fprintf(out, "  %lld layers x %lld routed experts, %lld a token; dim %lld, ff %lld, vocab %lld; %s\n", nl, ne, k,
                  dim, ff, vocab,
-                 n_mtp > 0 ? ("the DSpark drafter: " + std::to_string(n_mtp) + " blocks").c_str()
-                 : mtp_in_pack > 0 ? "the DSpark drafter's blocks are in the tensors, not loaded (below)" : "no drafter");
+                 n_mtp > 0 ? (drafter_tag + std::to_string(n_mtp) + " blocks").c_str()
+                 : mtp_in_pack > 0 ? "the drafter's blocks are in the tensors, not loaded (below)" : "no drafter");
     std::fprintf(out, "routed experts (gate, up / down; an expert's bytes, a token's picks):\n");
     std::fprintf(out, "  %6s  %-22s %-22s %12s %12s\n", "layer", "gate, up", "down", "an expert", "a token");
     for (const Layer& L : lays) {
@@ -601,11 +625,21 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
         }
     }
     // the drafter's and the Engram's metadata, as the engine reads them
-    if (mtp_in_pack > 0 || d.has("dspark_block_size"))
-        std::fprintf(out, "drafter: %d blocks in the tensors, %d loaded; block size %lld, noise token %lld, markov rank "
-                          "%lld, %lld experts (%lld a token), reading trunk layers %s\n",
-                     mtp_in_pack, n_mtp, d_block, d_noise, d_rank, d_ne, d_k,
-                     d.str("dspark_target_layer_ids", "(none)").c_str());
+    if (mtp_in_pack > 0 || d.has("dspark_block_size")) {
+        if (is_dspine2)
+            std::fprintf(out, "drafter (DSpine2): %d blocks in the tensors, %d loaded; block size %lld, mask token %lld, "
+                              "%lld experts (%lld a token), targets %s, core_k %lld, top_m %lld, sparse_topk %lld, "
+                              "pass1_topk %lld\n",
+                         mtp_in_pack, n_mtp, d_block, d_noise, d_ne, d_k,
+                         d.str("dspark_target_layer_ids", "(none)").c_str(), d.num("dspine2_qsp_core_k", 8192),
+                         d.num("dspine2_qsp_top_m", 16), d.num("dspine2_sparse_topk", 768),
+                         d.num("dspine2_pass1_topk_cand", 1024));
+        else
+            std::fprintf(out, "drafter: %d blocks in the tensors, %d loaded; block size %lld, noise token %lld, markov rank "
+                              "%lld, %lld experts (%lld a token), reading trunk layers %s\n",
+                         mtp_in_pack, n_mtp, d_block, d_noise, d_rank, d_ne, d_k,
+                         d.str("dspark_target_layer_ids", "(none)").c_str());
+    }
     std::string egt;
     for (const std::string& t : eg_types) egt += (egt.empty() ? "" : ", ") + t;
     std::fprintf(out, "Engram: layers %s, tables in %s\n", d.str("engram_layer_ids", "(none)").c_str(),

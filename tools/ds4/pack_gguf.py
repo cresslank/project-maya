@@ -818,19 +818,34 @@ def main() -> int:
     vocab = next(t[5][0] for t in tensors if t[0] == "embed.weight")
     geo = geometry(kv, vocab)
     dinfo = json.loads(drafter.read_text()) if drafter_in else {}
-    if drafter_in:   # (its geometry: the GGUF's, else filled in - a drafter without it never drafts: left out, said so)
+    if drafter_in:   # (its geometry: DSpine2 overrides GGUF dspark_*; DSpark fills missing keys)
         verify_existing_gguf(drafter.with_suffix(".bin"), dinfo)
-        fill, src = dspark_fill(geo, dinfo, vocab)
-        if fill is None:
-            print("WARNING: the DSpark drafter %s is left out of the pack: the GGUF has no %s for it (and this is not "
-                  "DeepSeek-V4.1-Flash's trunk, whose own values the pack would take) - with them 0 the engine would "
-                  "load the drafter and never draft.  Drafting stays off; a GGUF with the dspark.* metadata drafts"
-                  % (drafter, ", ".join(src)), file=sys.stderr)
-            drafter_in = False
-        elif fill:
-            geo.update(fill)
-            print("DSpark geometry not in the GGUF, taken from %s: %s" %
-                  (src, ", ".join("%s %s" % (k, fill[k]) for k in DSPARK_KEYS if k in fill)))
+        if dinfo.get("arch") == "dspine2":
+            cfg_d = dict(dinfo.get("config") or {})
+            cfg_d["drafter_arch"] = "dspine2"
+            geo.update(cfg_d)
+            nl = int(geo.get("num_hidden_layers") or 40)
+            nst = int(cfg_d.get("dspine2_num_stages") or 3)
+            cr = list(geo.get("compress_ratios") or [])[:nl]
+            while len(cr) < nl:
+                cr.append(0)
+            geo["compress_ratios"] = cr + [0] * nst
+            print("DSpine2 drafter config applied from %s: B=%s, noise=%s, experts=%sx%s, targets=%s" %
+                  (drafter.name, geo.get("dspark_block_size"), geo.get("dspark_noise_token_id"),
+                   geo.get("dspark_n_routed_experts"), geo.get("dspark_num_experts_per_tok"),
+                   geo.get("dspark_target_layer_ids")))
+        else:
+            fill, src = dspark_fill(geo, dinfo, vocab)
+            if fill is None:
+                print("WARNING: the DSpark drafter %s is left out of the pack: the GGUF has no %s for it (and this is not "
+                      "DeepSeek-V4.1-Flash's trunk, whose own values the pack would take) - with them 0 the engine would "
+                      "load the drafter and never draft.  Drafting stays off; a GGUF with the dspark.* metadata drafts"
+                      % (drafter, ", ".join(src)), file=sys.stderr)
+                drafter_in = False
+            elif fill:
+                geo.update(fill)
+                print("DSpark geometry not in the GGUF, taken from %s: %s" %
+                      (src, ", ".join("%s %s" % (k, fill[k]) for k in DSPARK_KEYS if k in fill)))
     if drafter_in:
         try:
             drafter_file = os.path.relpath(drafter.with_suffix(".bin"), model).replace(os.sep, "/")

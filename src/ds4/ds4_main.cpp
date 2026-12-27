@@ -573,7 +573,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         // running product), the plain cut the product too
         const bool dc_win = dc != nullptr && cum_min < 0;
         const float eff_conf = conf_min >= 0.0f ? conf_min : 0.5f;
-        if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
+        if (!dc_win && cum_min < 0) cum_min = m.is_dspine2() ? 0.0f : dspark_cum_default();
         const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
         const double td = now_ms();
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, eff_conf,
@@ -594,7 +594,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             dc->alone.chain(conf.data(), n, q);
             keep = dc->alone.window(q, n, room) - 1;
         } else {
-            if (cum_min < 0) cum_min = dspark_cum_default();
+            if (cum_min < 0) cum_min = m.is_dspine2() ? 0.0f : dspark_cum_default();
             float cum = 1.0f;
             while (keep < (int) drafts.size() && keep < room - 1 && conf[(size_t) keep] >= eff_conf &&
                    (cum *= conf[(size_t) keep]) >= cum_min)
@@ -5879,8 +5879,11 @@ int main(int argc, char** argv) {
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
     if (dspark_on_asked && !o.vision_only && !m.has_drafter())
-        std::fprintf(stderr, "maya-ds4: warning: --dspark on, but this pack has no DSpark drafter blocks (mtp.* tensors): "
-                             "decoding with prompt lookup only (no drafter)\n");
+        std::fprintf(stderr, "maya-ds4: warning: --dspark on, but this pack has no DSpark/DSpine2 drafter blocks "
+                             "(mtp.* tensors): decoding with prompt lookup only (no drafter)\n");
+    if (m.is_dspine2() && !o.vision_only)
+        std::fprintf(stderr, "maya-ds4: DSpine2 drafter active (B=%d, 0 B/tok persistent draft KV)\n",
+                     m.draft_block());
     std::unique_ptr<Lookup> lk;   // (prompt lookup beside DSpark, or alone: one policy over every request of this run)
     if (suffix_draft > 0)
         lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
@@ -5916,8 +5919,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    const float eff_dspark_conf = o.dspark_conf;
-    (void) dspark_conf_set;
+    const float eff_dspark_conf = (m.is_dspine2() && !dspark_conf_set) ? 0.0f : o.dspark_conf;
     if (serve_mode) {
         g_vram_gpus = o.gpus;
         return serve(m, eos, spec, eff_dspark_conf, o.pack, lk.get(), dc.get(), o.repeatable);

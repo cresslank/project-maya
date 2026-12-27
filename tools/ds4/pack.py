@@ -365,11 +365,14 @@ def main() -> int:
                                      "and without DeepSeek's shard 1 beside it (default: <model>/../vision)")
     ap.add_argument("--drafter-experts", type=pathlib.Path,
                     help="expert-major Safetensors file of 3-bit EXL3 DSpark routed experts (requires a separate --out)")
+    ap.add_argument("--drafter", type=pathlib.Path,
+                    help="drafter_pack.py .json (e.g. dspine2.json) to overlay onto an EXL3 pack (requires separate --out)")
     a = ap.parse_args()
     model = pathlib.Path(a.model).expanduser().resolve()
     out = pathlib.Path(a.out).expanduser() if a.out else model / "maya-ds4"
-    if a.drafter_experts and (not a.out or out.resolve() == (model / "maya-ds4").resolve()):
-        ap.error("--drafter-experts requires --out separate from <model>/maya-ds4")
+    if (a.drafter_experts or a.drafter) and (not a.out or out.resolve() == (model / "maya-ds4").resolve()):
+        flag = "--drafter-experts" if a.drafter_experts else "--drafter"
+        ap.error(f"{flag} requires --out separate from <model>/maya-ds4")
     cfg = json.loads((model / "config.json").read_text())
     t = cfg["text_config"]
     q = cfg.get("quantization_config", {})
@@ -414,13 +417,46 @@ def main() -> int:
             count = use_drafter_experts(st, model, donor, t)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, struct.error) as exc:
             raise SystemExit(f"--drafter-experts {donor}: {exc}") from exc
+    drafter_overlay = None
+    if a.drafter:
+        dj = a.drafter.expanduser().resolve()
+        db = dj.with_suffix(".bin")
+        if not dj.is_file() or not db.is_file():
+            raise SystemExit(f"--drafter {dj}: missing .json or .bin")
+        dinfo = json.loads(dj.read_text())
+        try:
+            rel_d = os.path.relpath(db, model).replace(os.sep, "/")
+        except ValueError as exc:
+            raise SystemExit(f"--drafter {db}: must be on the model's drive") from exc
+        if any(c.isspace() for c in rel_d):
+            raise SystemExit(f"--drafter {db}: relative path cannot contain whitespace")
+        for k_old in [k for k in st.t if k.startswith("mtp.")]:
+            del st.t[k_old]
+        st.files.append(rel_d)
+        groups = int(t["o_groups"])
+        for dname, dt, off, nb, shape in dinfo["tensors"]:
+            if dname.endswith(".attn.wo_a.weight"):
+                for i in range(groups):
+                    st.t[f"{dname[:-len('.weight')]}.slice.{i}.weight"] = (
+                        rel_d, dt, (shape[0] // groups, shape[1]), off + i * (nb // groups), nb // groups)
+                continue
+            st.t[dname] = (rel_d, dt, tuple(shape), off, nb)
+        if dinfo.get("arch") == "dspine2":
+            cfg_d = dict(dinfo.get("config") or {})
+            cfg_d["drafter_arch"] = "dspine2"
+            t = dict(t)
+            t.update(cfg_d)
+            nl = int(t["num_hidden_layers"])
+            nst = int(cfg_d.get("dspine2_num_stages", 3))
+            t["compress_ratios"] = list(t["compress_ratios"])[:nl] + [0] * nst
+        drafter_overlay = (dj, len(dinfo["tensors"]))
     out.mkdir(parents=True, exist_ok=True)
 
     with (out / "ds4.txt").open("w") as f:
         for k, v in t.items():
             if isinstance(v, bool):
                 v = int(v)
-            if isinstance(v, (int, float)):
+            if isinstance(v, (int, float, str)):
                 f.write("%s %s\n" % (k, v))
             elif isinstance(v, list) and all(isinstance(x, (int, float)) for x in v):
                 f.write("%s %s\n" % (k, ",".join(str(x) for x in v)))
@@ -451,6 +487,8 @@ def main() -> int:
         print("  exl3_k_map.json: every one of %d EXL3 matrices' K agrees" % nk)
     if a.drafter_experts:
         print(f"  DSpark: using {count} routed expert tensors from {donor}")
+    if drafter_overlay is not None:
+        print(f"  drafter overlay: {drafter_overlay[1]} tensors from {drafter_overlay[0]}")
     return 0
 
 
