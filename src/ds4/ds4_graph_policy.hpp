@@ -116,6 +116,8 @@ struct GraphBucketKey {
     unsigned n_logits = 0;
     bool spec = false;
     bool head_fast = false;
+    bool multi = false;
+    uint64_t multi_shape_hash = 0;
     uint64_t comp_phase = 0;
     uint64_t host_free_hash = 0;
     uint64_t kv_vmm_epoch = 0;
@@ -124,10 +126,66 @@ struct GraphBucketKey {
 
     bool operator==(const GraphBucketKey& o) const {
         return seq == o.seq && T == o.T && n_logits == o.n_logits && spec == o.spec && head_fast == o.head_fast &&
-               comp_phase == o.comp_phase && host_free_hash == o.host_free_hash && kv_vmm_epoch == o.kv_vmm_epoch &&
+               multi == o.multi && multi_shape_hash == o.multi_shape_hash && comp_phase == o.comp_phase &&
+               host_free_hash == o.host_free_hash && kv_vmm_epoch == o.kv_vmm_epoch &&
                vram_tab_epoch == o.vram_tab_epoch && ptr_hash == o.ptr_hash;
     }
     bool operator!=(const GraphBucketKey& o) const { return !(*this == o); }
 };
+
+struct DraftGraphBucketKey {
+    unsigned n = 0;
+    unsigned T = 0;
+    uint64_t host_free_hash = 0;
+    uint64_t kv_vmm_epoch = 0;
+    uint64_t vram_tab_epoch = 0;
+    uint64_t ptr_hash = 0;
+
+    bool operator==(const DraftGraphBucketKey& o) const {
+        return n == o.n && T == o.T && host_free_hash == o.host_free_hash && kv_vmm_epoch == o.kv_vmm_epoch &&
+               vram_tab_epoch == o.vram_tab_epoch && ptr_hash == o.ptr_hash;
+    }
+    bool operator!=(const DraftGraphBucketKey& o) const { return !(*this == o); }
+};
+
+// Pure-host planner for funding DS4_KV_ELASTIC=1 unmapped KV chunks and alignment/cold-start padding
+// from surplus expert-budget VRAM before carving static trunk experts into shrinkable VMM slabs.
+struct ElasticSurplusPlan {
+    size_t pad_from_surplus = 0;
+    size_t static_pad_rem = 0;
+    size_t pre_chunks = 0;
+    size_t pre_bytes = 0;
+    size_t surplus_left = 0;
+    size_t rem_target_reclaim = 0;
+};
+
+inline ElasticSurplusPlan plan_elastic_surplus(size_t surplus_bytes, size_t static_pad_bytes,
+                                               size_t unmapped_max_bytes, size_t target_reclaim_bytes,
+                                               size_t gran, size_t el_pad_reserve_bytes = 0) {
+    ElasticSurplusPlan p{};
+    p.pad_from_surplus = surplus_bytes < static_pad_bytes ? surplus_bytes : static_pad_bytes;
+    p.static_pad_rem = static_pad_bytes - p.pad_from_surplus;
+    size_t rem = surplus_bytes - p.pad_from_surplus;
+    if (gran > 0 && unmapped_max_bytes > 0) {
+        const size_t need_aligned = ((unmapped_max_bytes + gran - 1) / gran) * gran;
+        if (rem >= need_aligned) {
+            p.pre_chunks = need_aligned / gran;
+        } else {
+            const size_t hold = rem < el_pad_reserve_bytes ? rem : el_pad_reserve_bytes;
+            p.pre_chunks = (rem - hold) / gran;
+        }
+        p.pre_bytes = p.pre_chunks * gran;
+        rem -= p.pre_bytes;
+    }
+    p.surplus_left = rem;
+    if (p.pre_bytes >= unmapped_max_bytes) {
+        p.rem_target_reclaim = 0;
+    } else if (target_reclaim_bytes > p.pre_bytes) {
+        p.rem_target_reclaim = target_reclaim_bytes - p.pre_bytes;
+    } else {
+        p.rem_target_reclaim = 0;
+    }
+    return p;
+}
 
 }  // namespace maya::ds4

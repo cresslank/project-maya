@@ -21,9 +21,15 @@ int part_port = 0, part_k = 0;
 bool part_failed = false;   // a front: the link failed under the last call
 bool part_pending = false;  // a front: the link failed between calls - the conversation must be read again here
 bool front_dead = false;    // a MAYA_MIXED_FRONT front whose link failed: it cannot go on (broken(): the engine ends)
-bool part_defer = false;    // a front: forward()/step_runs() keeps its frame in part_w (verify / kStepBatch sends it)
+bool part_defer = false;    // a front: forward()/step_runs() keeps its frame in part_w + part_out_pin (verify / kStepBatch sends it)
 int part_timeout_ms = 20000;
 part::Writer part_w;
+size_t part_w_raw = 0;
+uint8_t* part_out_pin = nullptr;
+size_t part_out_pin_cap = 0;
+bool part_first_ix_src = false;
+bool part_tail_uses_cand = false;
+int part_tail_cand_min_ratio = 1;
 double part_net_ms = 0, part_wait_ms = 0, part_local_ms = 0;   // a front: time sending; waiting for replies; own layers
 double part_remote_ms = 0;   // a front: the part's own time on the calls it answered (it says so in each answer)
 double part_busy_ms = 0;     // a part: its time on the calls since its last answer
@@ -108,6 +114,7 @@ struct PartRows {
     std::vector<uint32_t> vl_words;
     int tap_nr = 0;
     const uint8_t* hand = nullptr;
+    uint8_t hand_mask = part::kHandAll;
     int T = 0, r0 = 0;   // the hand-off's rows: [r0, T) of the window / chunk
     int k = -1;
     int front_ok = 0;    // (end frame k == -1: 1 = front completed ok, 0 = front failed/stopped)
@@ -148,9 +155,9 @@ struct PreDraft {
 } part_pre;
 // 2-micro-batch cross-host speculative pipeline state (front side)
 struct PoolPipeState {
-    int inflight_slot = -1;   // -1: none; 0 or 1: frame sent, awaiting reply
-    bool pending[2] = {false, false};
-    part::Writer pending_w[2];
+    int inflight_q[2] = {-1, -1};
+    int inflight_n = 0;
+    bool in_use[2] = {false, false};
     bool spec[2] = {false, false};
     std::vector<Model::PoolBatchItem> items[2];
     double submit_ms[2] = {0, 0};
@@ -175,7 +182,40 @@ static bool part_skip_dense() {
     return on;
 }
 bool part_link() const { return pc != nullptr && pc->ok() && part_hi < g.nl; }
-size_t part_hand_row() const { return (size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
+static bool part_hand_trim_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_POOL_HAND_TRIM");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+uint8_t part_hand_mask_for(int64_t max_pos) const {
+    return part::compute_hand_mask(part_first_ix_src, part_tail_uses_cand, part_tail_cand_min_ratio, max_pos,
+                                   g.cand_blk, g.cand_topk, part_hand_trim_on());
+}
+size_t part_hand_row(uint8_t mask = part::kHandAll) const {
+    size_t b = 0;
+    if (mask & part::kHandH) b += (size_t) g.hc * g.dim * 4;
+    if (mask & part::kHandPre) b += 8 * 4;
+    if (mask & part::kHandTopk) b += topk_stride() * 4;
+    if (mask & part::kHandCand) b += cand_stride() * 4;
+    return b;
+}
+bool part_ensure_out_pin(size_t need, std::string& err) {
+    if (need <= part_out_pin_cap) return true;
+    const size_t alloc = std::max(need, (size_t) 4u << 20);
+    if (part_out_pin != nullptr) {
+        for (Dev& dv : devs) {
+            (void) cudaSetDevice(dv.id);
+            (void) cudaStreamSynchronize(dv.st);
+        }
+        part_out_pin = nullptr;
+        part_out_pin_cap = 0;
+    }
+    if (!halloc(part_out_pin, alloc, err)) return false;
+    part_out_pin_cap = alloc;
+    return true;
+}
 void part_src_list(int K) {
     part_srcs.clear();
     part_front_taps.clear();
@@ -187,6 +227,18 @@ void part_src_list(int K) {
     }
     for (int j = 0; j < (int) g.d_targets.size(); ++j)
         if (g.d_targets[(size_t) j] < K) part_front_taps.push_back(j);
+    part_first_ix_src = (K >= 0 && K < g.nl && L[(size_t) K].ix_src);
+    part_tail_uses_cand = false;
+    part_tail_cand_min_ratio = 0;
+    for (int il = std::max(0, K); il < g.nl; ++il) {
+        if (L[(size_t) il].uses_cand) {
+            part_tail_uses_cand = true;
+            const int r = std::max(1, L[(size_t) il].ratio);
+            if (part_tail_cand_min_ratio == 0 || r < part_tail_cand_min_ratio) part_tail_cand_min_ratio = r;
+        }
+        if (L[(size_t) il].cand_src) break;
+    }
+    if (part_tail_cand_min_ratio == 0) part_tail_cand_min_ratio = 1;
 }
 // a run's / window's rows of the sources: g_first, ng of source s for positions [p0, p0 + T)
 void part_src_rows(int s, int64_t p0, int T, int64_t& g_first, int& ng) const {
@@ -197,7 +249,7 @@ void part_src_rows(int s, int64_t p0, int T, int64_t& g_first, int& ng) const {
 // the header of a rows block (sources, then the hand-off of T rows or none, then front taps, then vl_words) and its
 // raw bytes
 size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0, int tap_nr = 0,
-                     const std::vector<uint32_t>* vl_words = nullptr) const {
+                     const std::vector<uint32_t>* vl_words = nullptr, uint8_t hand_mask = part::kHandAll) const {
     size_t raw = 0;
     w.put<uint32_t>((uint32_t) part_srcs.size());
     for (const PartSrc& ps : part_srcs) {
@@ -216,6 +268,7 @@ size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int
     }
     w.put<int32_t>(hand ? T : 0);
     w.put<int32_t>(hand ? r0 : 0);
+    w.put<uint8_t>(hand ? hand_mask : 0u);
     const uint32_t nt_send = tap_nr > 0 ? (uint32_t) part_front_taps.size() : 0u;
     w.put<uint32_t>(nt_send);
     w.put<int32_t>(nt_send > 0 ? tap_nr : 0);
@@ -223,7 +276,7 @@ size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int
     const uint32_t nvl = vl_words != nullptr ? (uint32_t) vl_words->size() : 0u;
     w.put<uint32_t>(nvl);
     for (uint32_t i = 0; i < nvl; ++i) w.put<uint32_t>((*vl_words)[i]);
-    if (hand) raw += (size_t) (T - r0) * part_hand_row();
+    if (hand) raw += (size_t) (T - r0) * part_hand_row(hand_mask);
     if (nt_send > 0) raw += (size_t) nt_send * (size_t) tap_nr * (size_t) g.dim * sizeof(float);
     return raw;
 }
@@ -239,10 +292,10 @@ void part_taps_pack(uint8_t* dst, int tap_nr, const float* src_taps = nullptr) c
         out += (size_t) tap_nr * D;
     }
 }
-// the raw bytes after it, from device dev into dst on stream s: each source's KV rows, its index keys, then the four
-// parts of the hand-off (x: the window's or the chunk's buffers)
+// the raw bytes after it, from device dev into dst on stream s: each source's KV rows, its index keys, then the
+// masked parts of the hand-off (x: the window's or the chunk's buffers)
 bool part_rows_d2h(uint8_t* dst, int64_t p0, int T, const Xfer* hand, int dev, cudaStream_t s, std::string& err,
-                   int r0 = 0) {
+                   int r0 = 0, uint8_t hand_mask = part::kHandAll) {
     for (const PartSrc& ps : part_srcs) {
         const Src& sr = srcs[(size_t) ps.sidx];
         int64_t gf;
@@ -261,7 +314,8 @@ bool part_rows_d2h(uint8_t* dst, int64_t p0, int T, const Xfer* hand, int dev, c
         }
     }
     if (hand != nullptr)
-        for (int i = 0; i < hand->n; ++i) {   // (each part's rows [r0, T))
+        for (int i = 0; i < hand->n; ++i) {   // (each ticked part's rows [r0, T))
+            if ((hand_mask & (1u << i)) == 0) continue;
             const size_t row = hand->bytes[i] / (size_t) T, n = (size_t) (T - r0) * row;
             CK(cudaMemcpyAsync(dst, (const uint8_t*) hand->src[i] + (size_t) r0 * row, n, cudaMemcpyDeviceToHost, s));
             dst += n;
@@ -291,6 +345,7 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     }
     pr.T = r.get<int32_t>();
     pr.r0 = r.get<int32_t>();
+    pr.hand_mask = r.get<uint8_t>();
     const uint32_t nt_send = r.get<uint32_t>();
     pr.tap_nr = r.get<int32_t>();
     std::vector<int> tap_js;
@@ -300,7 +355,7 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     if (r.bad || nvl > 4096u) return false;
     pr.vl_words.resize(nvl);
     for (uint32_t i = 0; i < nvl && !r.bad; ++i) pr.vl_words[i] = r.get<uint32_t>();
-    if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T) || pr.tap_nr < 0 ||
+    if (r.bad || pr.r0 < 0 || (pr.T > 0 && (pr.r0 >= pr.T || !part::valid_hand_mask(pr.hand_mask))) || pr.tap_nr < 0 ||
         (nt_send > 0 && (pr.tap_nr <= 0 || pr.tap_nr > std::max(tap_cap, chunk))))
         return false;
     pr.src.clear();
@@ -313,7 +368,7 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
         if (m.hi) s.ik = r.bytes((size_t) m.ng * ik_rb());
         pr.src.push_back(s);
     }
-    pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row()) : nullptr;
+    pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row(pr.hand_mask)) : nullptr;
     pr.taps.clear();
     for (uint32_t i = 0; i < nt_send; ++i) {
         const int j = tap_js[i];
@@ -355,6 +410,7 @@ bool part_hand_h2d(const PartRows& pr, const Xfer& x, int T, cudaStream_t s, std
     }
     const uint8_t* q = pr.hand;
     for (int i = 0; i < x.n; ++i) {
+        if ((pr.hand_mask & (1u << i)) == 0) continue;
         const size_t row = x.bytes[i] / (size_t) T, n = (size_t) (T - pr.r0) * row;
         CK(cudaMemcpyAsync((uint8_t*) x.dst[i] + (size_t) pr.r0 * row, q, n, cudaMemcpyHostToDevice, s));
         q += n;
@@ -411,6 +467,7 @@ bool part_preload_window(int T, std::string& err) {
         return false;
     }
     for (int i = 0; i < hx.n; ++i) {
+        if ((pr.hand_mask & (1u << i)) == 0) continue;
         const size_t row = hx.bytes[i] / (size_t) T;
         need += (size_t) (T - pr.r0) * row;
     }
@@ -430,6 +487,7 @@ bool part_preload_window(int T, std::string& err) {
     staged.T = pr.T;
     staged.r0 = pr.r0;
     staged.tap_nr = pr.tap_nr;
+    staged.hand_mask = pr.hand_mask;
     uint8_t* p = part_in_pin;
     for (const PartRows::S& x : pr.src) {
         PartRows::S sx{x.sidx, x.seq, x.g_first, x.ng, nullptr, nullptr};
@@ -448,7 +506,9 @@ bool part_preload_window(int T, std::string& err) {
         staged.src.push_back(sx);
     }
     size_t hand_total = 0;
-    for (int i = 0; i < hx.n; ++i) hand_total += (size_t) (T - pr.r0) * (hx.bytes[i] / (size_t) T);
+    for (int i = 0; i < hx.n; ++i)
+        if ((pr.hand_mask & (1u << i)) != 0)
+            hand_total += (size_t) (T - pr.r0) * (hx.bytes[i] / (size_t) T);
     std::memcpy(p, pr.hand, hand_total);
     staged.hand = p;
     p += hand_total;
@@ -465,14 +525,18 @@ bool part_preload_window(int T, std::string& err) {
 }
 
 // ---- the front
-bool part_send(uint32_t op, const part::Writer& w, const void* raw = nullptr, size_t nraw = 0) {
+bool part_send_3(uint32_t op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0,
+                 const void* c = nullptr, size_t nc = 0) {
     if (!part_link()) return false;
     const double t0 = now_ms();
-    const bool ok = pc->send_frame(op, w.b.data(), w.b.size(), raw, nraw);
+    const bool ok = pc->send_frame(op, a, na, b, nb, c, nc);
     part_net_ms += now_ms() - t0;
-    part_tx_bytes += (int64_t) (w.b.size() + nraw);
+    part_tx_bytes += (int64_t) (na + nb + nc);
     if (!ok) part_lost("sending: " + pc->last_error());
     return ok;
+}
+bool part_send(uint32_t op, const part::Writer& w, const void* raw = nullptr, size_t nraw = 0) {
+    return part_send_3(op, w.b.data(), w.b.size(), raw, nraw, nullptr, 0);
 }
 // a reply: its status (0 ok, else the part's error, given in err)
 bool part_reply(std::vector<uint8_t>& out, std::string& err, int timeout_ms = -1) {
@@ -515,8 +579,9 @@ void part_lost(const std::string& why) {
     part_failed = true;
     part_pending = true;
     part_pre.have = false;
-    ppipe.inflight_slot = -1;
-    ppipe.pending[0] = ppipe.pending[1] = false;
+    ppipe.inflight_n = 0;
+    ppipe.inflight_q[0] = ppipe.inflight_q[1] = -1;
+    ppipe.in_use[0] = ppipe.in_use[1] = false;
 }
 bool part_connect(std::string& err) {
     pc = std::make_unique<part::Conn>();
@@ -561,9 +626,13 @@ bool part_connect(std::string& err) {
     part_src_list(K);
     part_pending = false;
     part_failed = false;
+    const uint8_t mask_short = part_hand_mask_for(0);
+    const uint8_t mask_long = part_hand_mask_for(o.max_context > 0 ? o.max_context - 1 : 0);
     std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
-                 "source(s) shipped, %zu bytes a row\n",
-                 K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
+                 "source(s) shipped, hand_trim=%s first_ix_src=%d tail_uses_cand=%d row_short=%zuB row_long=%zuB\n",
+                 K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(),
+                 part_hand_trim_on() ? "on" : "off", part_first_ix_src ? 1 : 0, part_tail_uses_cand ? 1 : 0,
+                 part_hand_row(mask_short), part_hand_row(mask_long));
     const part::RdmaMode rm = part::rdma_mode_from_env(std::getenv("MAYA_POOL_RDMA"), /*is_part=*/false);
     if (rm != part::RdmaMode::kOff) {
         std::string rdma_err;
@@ -600,12 +669,12 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
     w.put_bytes(tk, (size_t) T * 4);
     const size_t tap_nr = part_front_taps.empty() ? 0u : (size_t) T;
     const size_t tap_bytes = tap_nr * part_front_taps.size() * (size_t) g.dim * sizeof(float);
-    const size_t raw = part_rows_hdr(w, p0, T, true, dl, 0, (int) tap_nr);
-    const size_t at = w.b.size();
-    w.b.resize(at + raw);
+    const uint8_t hmask = part_hand_mask_for(p0 + T - 1);
+    const size_t raw = part_rows_hdr(w, p0, T, true, dl, 0, (int) tap_nr, nullptr, hmask);
+    if (!part_ensure_out_pin(raw, err)) return false;
     const Xfer x = hand_xfer(nullptr, d, T, true);
     Xfer hx = x;   // (the device side of the hand-off: x.src)
-    if (!part_rows_d2h(w.b.data() + at, p0, T, &hx, dl, d.st, err)) return false;
+    if (!part_rows_d2h(part_out_pin, p0, T, &hx, dl, d.st, err, 0, hmask)) return false;
     CK(cudaStreamSynchronize(d.st));
     if (tap_bytes > 0) {
         for (int j : part_front_taps) {
@@ -616,14 +685,15 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
             }
         }
         CK(cudaSetDevice(d.id));
-        part_taps_pack(w.b.data() + at + (raw - tap_bytes), (int) tap_nr);
+        part_taps_pack(part_out_pin + (raw - tap_bytes), (int) tap_nr);
     }
     part_local_ms += 0;
     if (part_defer) {
         part_w = std::move(w);
+        part_w_raw = raw;
         return true;
     }
-    if (!part_send(part::kWin, w)) {
+    if (!part_send_3(part::kWin, w.b.data(), w.b.size(), part_out_pin, raw)) {
         err = "pool: the link failed";
         return false;
     }
@@ -654,8 +724,8 @@ bool part_verify(int y, const std::vector<int>& drafts, float temperature, float
     w.put<float>(min_p);
     w.put<uint64_t>(seed);
     w.put<uint64_t>(counter);
-    w.put_bytes(part_w.b.data(), part_w.b.size());
-    if (!part_send(part::kVerify, w)) {
+    if (!part_send_3(part::kVerify, w.b.data(), w.b.size(), part_w.b.data(), part_w.b.size(), part_out_pin,
+                     part_w_raw)) {
         err = "pool: the link failed";
         return false;
     }
@@ -853,20 +923,25 @@ bool part_copy_prefix(int src_seq, int64_t limit, int64_t here_pos, std::string&
 }
 // build a multi-sequence step frame (kStepMulti / kVerifyMulti / kStepBatch payload) from the front's L[part_hi - 1]
 bool part_step_runs_build(const int* sv, const int* tk, const int* lens, int n, int T, bool spec, part::Writer& w,
-                          std::string& err) {
+                          size_t& out_raw, std::string& err) {
     const int dl = L[(size_t) part_hi - 1].dev;
     Dev& d = devs[(size_t) dl];
     CK(cudaSetDevice(d.id));
     w = part::Writer{};
+    out_raw = 0;
     w.put<int32_t>(n);
     w.put<uint8_t>(spec ? 1 : 0);
     w.put<int32_t>(T);
+    int64_t max_pos = 0;
     for (int i = 0; i < n; ++i) {
+        const int64_t p0 = sqs[(size_t) sv[i]].pos;
         w.put<int32_t>(sv[i]);
         w.put<int32_t>(lens[i]);
-        w.put<int64_t>(sqs[(size_t) sv[i]].pos);
+        w.put<int64_t>(p0);
+        if (lens[i] > 0) max_pos = std::max(max_pos, p0 + lens[i] - 1);
     }
     w.put_bytes(tk, (size_t) T * 4);
+    const uint8_t hmask = part_hand_mask_for(max_pos);
 
     // Header: per-(seq, part_src) KV rows, T handoff rows, T front taps
     size_t raw = 0;
@@ -903,19 +978,19 @@ bool part_step_runs_build(const int* sv, const int* tk, const int* lens, int n, 
     }
     w.put<int32_t>(T);   // hand rows
     w.put<int32_t>(0);   // r0
+    w.put<uint8_t>(hmask);
     const uint32_t nt_send = part_front_taps.empty() ? 0u : (uint32_t) part_front_taps.size();
     const int tap_nr = nt_send > 0 ? T : 0;
     w.put<uint32_t>(nt_send);
     w.put<int32_t>(tap_nr);
     for (uint32_t i = 0; i < nt_send; ++i) w.put<int32_t>(part_front_taps[i]);
     w.put<uint32_t>(0u);   // no vl_words for multi-seq decode
-    const size_t hand_bytes = (size_t) T * part_hand_row();
+    const size_t hand_bytes = (size_t) T * part_hand_row(hmask);
     const size_t tap_bytes = (size_t) nt_send * (size_t) tap_nr * (size_t) g.dim * sizeof(float);
     raw += hand_bytes + tap_bytes;
 
-    const size_t at = w.b.size();
-    w.b.resize(at + raw);
-    uint8_t* dst = w.b.data() + at;
+    if (!part_ensure_out_pin(raw, err)) return false;
+    uint8_t* dst = part_out_pin;
     for (const SrcJob& sj : sjobs) {
         if (sj.ng <= 0) continue;
         const SeqState& q = sqs[(size_t) sj.seq];
@@ -932,6 +1007,7 @@ bool part_step_runs_build(const int* sv, const int* tk, const int* lens, int n, 
     }
     const Xfer hx = hand_xfer(nullptr, d, T, true);
     for (int i = 0; i < hx.n; ++i) {
+        if ((hmask & (1u << i)) == 0) continue;
         CK(cudaMemcpyAsync(dst, hx.src[i], hx.bytes[i], cudaMemcpyDeviceToHost, d.st));
         dst += hx.bytes[i];
     }
@@ -947,12 +1023,14 @@ bool part_step_runs_build(const int* sv, const int* tk, const int* lens, int n, 
         CK(cudaSetDevice(d.id));
         part_taps_pack(dst, tap_nr);
     }
+    out_raw = raw;
     return true;
 }
 bool part_step_runs_out(const int* sv, const int* tk, const int* lens, int n, int T, bool spec, std::string& err) {
     part::Writer w;
-    if (!part_step_runs_build(sv, tk, lens, n, T, spec, w, err)) return false;
-    if (!part_send(part::kStepMulti, w)) {
+    size_t raw = 0;
+    if (!part_step_runs_build(sv, tk, lens, n, T, spec, w, raw, err)) return false;
+    if (!part_send_3(part::kStepMulti, w.b.data(), w.b.size(), part_out_pin, raw)) {
         err = "pool: the link failed";
         return false;
     }
@@ -1150,19 +1228,23 @@ bool part_feed_ragged_send(const std::vector<RaggedSlice>& slices, int T_total, 
     }
     w.put<int32_t>(T_total);
     w.put<int32_t>(0);
+    int64_t max_pos = 0;
+    for (const RaggedSlice& sl : slices)
+        if (sl.n > 0) max_pos = std::max(max_pos, sl.p0 + sl.n - 1);
+    const uint8_t hmask = part_hand_mask_for(max_pos);
+    w.put<uint8_t>(hmask);
     const uint32_t nt_send = (tap_total > 0 && !part_front_taps.empty()) ? (uint32_t) part_front_taps.size() : 0u;
     const int tap_nr = nt_send > 0 ? tap_total : 0;
     w.put<uint32_t>(nt_send);
     w.put<int32_t>(tap_nr);
     for (uint32_t i = 0; i < nt_send; ++i) w.put<int32_t>(part_front_taps[i]);
     w.put<uint32_t>(0u);   // no vision in ragged prefill
-    const size_t hand_bytes = (size_t) T_total * part_hand_row();
+    const size_t hand_bytes = (size_t) T_total * part_hand_row(hmask);
     const size_t tap_bytes = (size_t) nt_send * (size_t) tap_nr * (size_t) g.dim * sizeof(float);
     raw += hand_bytes + tap_bytes;
 
-    const size_t at = w.b.size();
-    w.b.resize(at + raw);
-    uint8_t* dst = w.b.data() + at;
+    if (!part_ensure_out_pin(raw, err)) return false;
+    uint8_t* dst = part_out_pin;
     for (const SrcJob& sj : sjobs) {
         if (sj.ng <= 0) continue;
         const SeqState& q = sqs[(size_t) sj.seq];
@@ -1179,12 +1261,13 @@ bool part_feed_ragged_send(const std::vector<RaggedSlice>& slices, int T_total, 
     }
     const Xfer hx = chunk_xfer(nullptr, c, T_total, true);
     for (int i = 0; i < hx.n; ++i) {
+        if ((hmask & (1u << i)) == 0) continue;
         CK(cudaMemcpyAsync(dst, hx.src[i], hx.bytes[i], cudaMemcpyDeviceToHost, d.st));
         dst += hx.bytes[i];
     }
     CK(cudaStreamSynchronize(d.st));
     if (tap_bytes > 0) part_taps_pack(dst, tap_nr, h_taps_rag);
-    if (!part_send(part::kFeedRagged, w)) {
+    if (!part_send_3(part::kFeedRagged, w.b.data(), w.b.size(), part_out_pin, raw)) {
         err = "pool: the link failed";
         return false;
     }
@@ -1197,14 +1280,14 @@ bool pool_pipe_ready() const {
     return part_link() && !sqs.empty() && o.seqs > 1 && devs.size() >= 1 && L.size() > 0 && !away(0) &&
            L[0].ring_bak_slot[1] != nullptr;
 }
-bool pool_pipe_inflight() const { return ppipe.inflight_slot >= 0; }
+bool pool_pipe_inflight() const { return ppipe.inflight_n > 0; }
 bool pool_pipe_submit(int slot, const std::vector<Model::PoolBatchItem>& items, bool spec, std::string& err) {
     slot &= 1;
     if (!pool_pipe_ready() || items.empty()) {
         err = "pool pipe: not ready";
         return false;
     }
-    if (ppipe.pending[slot] || ppipe.inflight_slot == slot) {
+    if (ppipe.in_use[slot] || ppipe.inflight_n >= 2) {
         err = "pool pipe: slot busy";
         return false;
     }
@@ -1259,45 +1342,33 @@ bool pool_pipe_submit(int slot, const std::vector<Model::PoolBatchItem>& items, 
         err = "pool pipe: failed to serialize batch items";
         return false;
     }
-    w.put_bytes(part_w.b.data(), part_w.b.size());
 
+    // Immediate dispatch over RDMA/TCP so micro-batch B arrives in bailey's reader queue while bailey GPU finishes A.
+    if (!part_send_3(part::kStepBatch, w.b.data(), w.b.size(), part_w.b.data(), part_w.b.size(), part_out_pin,
+                     part_w_raw)) {
+        err = "pool: the link failed";
+        return false;
+    }
     ppipe.spec[slot] = spec;
     ppipe.items[slot] = items;
     ppipe.submit_ms[slot] = t0;
-    if (ppipe.inflight_slot < 0) {
-        if (!part_send(part::kStepBatch, w)) {
-            err = "pool: the link failed";
-            return false;
-        }
-        ppipe.inflight_slot = slot;
-    } else {
-        ppipe.pending_w[slot] = std::move(w);
-        ppipe.pending[slot] = true;
-    }
+    ppipe.in_use[slot] = true;
+    ppipe.inflight_q[ppipe.inflight_n++] = slot;
     return true;
 }
 bool pool_pipe_complete(int slot, std::vector<Model::PoolBatchResult>& out, std::string& err) {
     slot &= 1;
     out.clear();
-    if (ppipe.inflight_slot != slot) {
-        err = "pool pipe: slot not inflight";
+    if (ppipe.inflight_n <= 0 || ppipe.inflight_q[0] != slot) {
+        err = "pool pipe: slot not at inflight head";
         return false;
     }
+    ppipe.inflight_q[0] = ppipe.inflight_n > 1 ? ppipe.inflight_q[1] : -1;
+    ppipe.inflight_q[1] = -1;
+    --ppipe.inflight_n;
+    ppipe.in_use[slot] = false;
     std::vector<uint8_t> rep;
-    const bool r_ok = part_reply(rep, err);
-    ppipe.inflight_slot = -1;
-    // Immediately dispatch the other micro-batch if queued so bailey starts right away!
-    const int other = 1 - slot;
-    if (r_ok && ppipe.pending[other]) {
-        ppipe.pending[other] = false;
-        if (!part_send(part::kStepBatch, ppipe.pending_w[other])) {
-            err = "pool: the link failed";
-            return false;
-        }
-        ppipe.pending_w[other].b.clear();
-        ppipe.inflight_slot = other;
-    }
-    if (!r_ok) return false;
+    if (!part_reply(rep, err)) return false;
     part::Reader r(rep);
     (void) r.get<int32_t>();
     std::vector<part::PoolBatchResultWire> wres;
@@ -1977,12 +2048,13 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k
         for (int t = 0; t < T; ++t) is_vl[(size_t) t] = in_image(p0 + t) ? 1 : 0;
         part::pack_vl_words(is_vl.data(), T, vl_words);
     }
+    const uint8_t hmask = hand ? part_hand_mask_for(p0 + T - 1) : 0u;
     std::vector<uint8_t> h;
     size_t raw = 0;
     {
         part::Writer w;
         w.put<int32_t>(k);
-        raw = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr, vl_words.empty() ? nullptr : &vl_words);
+        raw = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr, vl_words.empty() ? nullptr : &vl_words, hmask);
         if (raw > ptx.cap) {
             err = "pool: a chunk larger than its slot";
             return false;
@@ -1990,7 +2062,7 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k
         h = std::move(w.b);
     }
     const Xfer x = chunk_xfer(nullptr, c, T, true);
-    if (!part_rows_d2h(ptx.slot[sl], p0, T, hand ? &x : nullptr, di, s, err, r0)) return false;
+    if (!part_rows_d2h(ptx.slot[sl], p0, T, hand ? &x : nullptr, di, s, err, r0, hmask)) return false;
     CK(cudaEventRecord(ptx.ev[sl], s));
     ptx.busy[sl].store(1, std::memory_order_release);
     {

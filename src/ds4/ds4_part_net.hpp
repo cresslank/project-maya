@@ -294,7 +294,35 @@ inline bool parse_and_validate_pool_chunk_reply(const std::vector<uint8_t>& wire
     return validate_pool_chunk_reply(ok_here, their, r.bad, err, r.at != r.n);
 }
 
-inline constexpr uint32_t kProtocolVersion = 3;
+inline constexpr uint32_t kProtocolVersion = 4;
+
+inline constexpr uint8_t kHandH    = 1u << 0;
+inline constexpr uint8_t kHandPre  = 1u << 1;
+inline constexpr uint8_t kHandTopk = 1u << 2;
+inline constexpr uint8_t kHandCand = 1u << 3;
+inline constexpr uint8_t kHandAll  = kHandH | kHandPre | kHandTopk | kHandCand;
+
+// Strictly lossless hand-off mask between front layers [0, K) and part layers [K, nl):
+// - h and pre are always required.
+// - topk is dead when L[K].ix_src is true (layer K computes fresh topk before attention).
+// - cand is only read by layers >= K (before any cand_src layer) when (n + cand_blk - 1) / cand_blk > cand_topk.
+inline uint8_t compute_hand_mask(bool first_is_ix_src, bool tail_uses_cand, int min_cand_ratio,
+                                 int64_t max_pos, int cand_blk, int cand_topk, bool trim_enabled = true) {
+    if (!trim_enabled) return kHandAll;
+    uint8_t mask = kHandH | kHandPre;
+    if (!first_is_ix_src) mask |= kHandTopk;
+    if (tail_uses_cand) {
+        const int r = min_cand_ratio > 0 ? min_cand_ratio : 1;
+        const int64_t n = max_pos >= 0 ? ((max_pos + 1) / r) : 0;
+        const int blk = cand_blk > 0 ? cand_blk : 1;
+        if ((n + blk - 1) / blk > cand_topk) mask |= kHandCand;
+    }
+    return mask;
+}
+
+inline bool valid_hand_mask(uint8_t mask) {
+    return (mask & ~kHandAll) == 0 && (mask & (kHandH | kHandPre)) == (kHandH | kHandPre);
+}
 
 // Split n >= 2 active sequences into two disjoint micro-batches (A, B) for 2-micro-batch cross-host pipelining.
 inline bool split_micro_batches(int n, int& na, int& nb) {

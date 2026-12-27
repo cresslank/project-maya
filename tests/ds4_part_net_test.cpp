@@ -101,15 +101,43 @@ int main() {
         }
     }
 
-    // Protocol v3 helpers: hello version/parallel check, batch wire roundtrips, vl_words bitpack, split_micro_batches.
+    // Protocol v4 helpers: hello version/parallel check, hand_mask trimming, batch wire roundtrips, vl_words bitpack, split_micro_batches.
     {
         std::string herr;
         CHECK(!validate_hello_v3(2, 1, 1, herr));
+        CHECK(!validate_hello_v3(3, 1, 1, herr));
         CHECK(validate_hello_v3(kProtocolVersion, 1, 1, herr));
         CHECK(validate_hello_v3(kProtocolVersion, 4, 8, herr));
         CHECK(validate_hello_v3(kProtocolVersion, 8, 8, herr));
         CHECK(!validate_hello_v3(kProtocolVersion, 0, 8, herr));
         CHECK(!validate_hello_v3(kProtocolVersion, 9, 8, herr));
+    }
+    {
+        // K=28 (first_is_ix_src=true, tail_uses_cand=true, ratio=1, cand_blk=8, cand_topk=2048):
+        // pos=16383 -> n=16384 -> 2048 blocks <= 2048 (cand dead), topk dead -> H | Pre only.
+        CHECK(compute_hand_mask(true, true, 1, 0, 8, 2048, true) == (kHandH | kHandPre));
+        CHECK(compute_hand_mask(true, true, 1, 16383, 8, 2048, true) == (kHandH | kHandPre));
+        // pos=16384 -> n=16385 -> 2049 blocks > 2048 (cand live), topk dead -> H | Pre | Cand.
+        CHECK(compute_hand_mask(true, true, 1, 16384, 8, 2048, true) == (kHandH | kHandPre | kHandCand));
+        // K=27 (first_is_ix_src=false): topk always live.
+        CHECK(compute_hand_mask(false, true, 1, 16383, 8, 2048, true) == (kHandH | kHandPre | kHandTopk));
+        CHECK(compute_hand_mask(false, true, 1, 16384, 8, 2048, true) == kHandAll);
+        // No tail layer uses cand before next cand_src.
+        CHECK(compute_hand_mask(true, false, 1, 1000000, 8, 2048, true) == (kHandH | kHandPre));
+        // Ratio=2 doubles the threshold position (n = (pos + 1) / 2).
+        CHECK(compute_hand_mask(true, true, 2, 32768, 8, 2048, true) == (kHandH | kHandPre));
+        CHECK(compute_hand_mask(true, true, 2, 32769, 8, 2048, true) == (kHandH | kHandPre | kHandCand));
+        // Trim disabled always returns kHandAll.
+        CHECK(compute_hand_mask(true, false, 1, 0, 8, 2048, false) == kHandAll);
+
+        CHECK(valid_hand_mask(kHandH | kHandPre));
+        CHECK(valid_hand_mask(kHandH | kHandPre | kHandTopk));
+        CHECK(valid_hand_mask(kHandH | kHandPre | kHandCand));
+        CHECK(valid_hand_mask(kHandAll));
+        CHECK(!valid_hand_mask(0));
+        CHECK(!valid_hand_mask(kHandH));
+        CHECK(!valid_hand_mask(kHandPre));
+        CHECK(!valid_hand_mask(static_cast<uint8_t>(kHandAll | (1u << 4))));
     }
     {
         std::vector<PoolBatchItemWire> items;

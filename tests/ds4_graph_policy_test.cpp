@@ -228,6 +228,115 @@ void test_epoch_invalidation_and_bucket_keys() {
     CHECK(tr_novram.kv_vmm_epoch == 1 && tr_novram.invalidations_kv == 1);
     CHECK(tr_novram.note_borrow_change());
     CHECK(tr_novram.kv_vmm_epoch == 2 && tr_novram.invalidations_borrow == 1);
+
+    // Multi-seq bucket separation and DraftGraphBucketKey equality/invalidation.
+    {
+        auto m0 = base;
+        m0.multi = true;
+        m0.seq = 0xFFFFFFFFu;
+        m0.multi_shape_hash = 0xabc1ull;
+        CHECK(m0 != base);
+        auto m1 = m0;
+        m1.multi_shape_hash = 0xabc2ull;
+        CHECK(m1 != m0);
+        auto m2 = m0;
+        m2.vram_tab_epoch = 1;
+        CHECK(m2 != m0);
+    }
+    {
+        DraftGraphBucketKey d0{};
+        d0.n = 4;
+        d0.T = 5;
+        d0.host_free_hash = 0x11ull;
+        d0.kv_vmm_epoch = 0;
+        d0.vram_tab_epoch = 0;
+        d0.ptr_hash = 0x22ull;
+        DraftGraphBucketKey d1 = d0;
+        CHECK(d1 == d0);
+        d1.n = 2;
+        CHECK(d1 != d0);
+        d1 = d0;
+        d1.T = 3;
+        CHECK(d1 != d0);
+        d1 = d0;
+        d1.host_free_hash ^= 1ull;
+        CHECK(d1 != d0);
+        d1 = d0;
+        d1.kv_vmm_epoch = 1;
+        CHECK(d1 != d0);
+        d1 = d0;
+        d1.vram_tab_epoch = 1;
+        CHECK(d1 != d0);
+        d1 = d0;
+        d1.ptr_hash ^= 1ull;
+        CHECK(d1 != d0);
+    }
+}
+
+void test_elastic_surplus_plan() {
+    constexpr size_t kMiB = 1024ull * 1024ull;
+    constexpr size_t kGran = 2ull * kMiB;
+
+    // Bailey K=28 case: surplus (2.41 GiB) covers static pad (320 MiB) + unmapped KV (1000 MiB) with 0 carving.
+    {
+        const auto p = plan_elastic_surplus(2410ull * kMiB, 320ull * kMiB, 1000ull * kMiB, 1080ull * kMiB, kGran);
+        CHECK(p.pad_from_surplus == 320ull * kMiB);
+        CHECK(p.static_pad_rem == 0);
+        CHECK(p.pre_chunks == 500);
+        CHECK(p.pre_bytes == 1000ull * kMiB);
+        CHECK(p.rem_target_reclaim == 0);
+        CHECK(p.surplus_left == 1090ull * kMiB);
+    }
+    // Kdesk case: zero surplus -> full target_reclaim carved, 0 pre-funded.
+    {
+        const auto p = plan_elastic_surplus(0, 320ull * kMiB, 1000ull * kMiB, 1080ull * kMiB, kGran);
+        CHECK(p.pad_from_surplus == 0);
+        CHECK(p.static_pad_rem == 320ull * kMiB);
+        CHECK(p.pre_chunks == 0);
+        CHECK(p.pre_bytes == 0);
+        CHECK(p.rem_target_reclaim == 1080ull * kMiB);
+        CHECK(p.surplus_left == 0);
+    }
+    // Partial surplus case: covers static pad + part of unmapped KV (odd byte aligned down to 2 MiB chunk).
+    {
+        const auto p = plan_elastic_surplus(501ull * kMiB, 200ull * kMiB, 1000ull * kMiB, 1080ull * kMiB, kGran);
+        CHECK(p.pad_from_surplus == 200ull * kMiB);
+        CHECK(p.static_pad_rem == 0);
+        CHECK(p.pre_chunks == 150);
+        CHECK(p.pre_bytes == 300ull * kMiB);
+        CHECK(p.surplus_left == 1ull * kMiB);
+        CHECK(p.rem_target_reclaim == 780ull * kMiB);
+    }
+    // Surplus smaller than static pad: pad partially absorbed, 0 pre-funded.
+    {
+        const auto p = plan_elastic_surplus(100ull * kMiB, 320ull * kMiB, 1000ull * kMiB, 1080ull * kMiB, kGran);
+        CHECK(p.pad_from_surplus == 100ull * kMiB);
+        CHECK(p.static_pad_rem == 220ull * kMiB);
+        CHECK(p.pre_chunks == 0);
+        CHECK(p.pre_bytes == 0);
+        CHECK(p.surplus_left == 0);
+        CHECK(p.rem_target_reclaim == 1080ull * kMiB);
+    }
+    // Partial surplus with el_pad_reserve_bytes: holds back reserve so el_slabs don't trim static experts.
+    {
+        const auto p =
+            plan_elastic_surplus(501ull * kMiB, 200ull * kMiB, 1000ull * kMiB, 1080ull * kMiB, kGran, 24ull * kMiB);
+        CHECK(p.pad_from_surplus == 200ull * kMiB);
+        CHECK(p.static_pad_rem == 0);
+        CHECK(p.pre_chunks == (301ull * kMiB - 24ull * kMiB) / kGran);
+        CHECK(p.pre_bytes == 276ull * kMiB);
+        CHECK(p.surplus_left >= 24ull * kMiB);
+        CHECK(p.rem_target_reclaim == 804ull * kMiB);
+    }
+    // Full surplus with el_pad_reserve_bytes: reserve NOT deducted because el_k == 0.
+    {
+        const auto p =
+            plan_elastic_surplus(2410ull * kMiB, 320ull * kMiB, 1000ull * kMiB, 1080ull * kMiB, kGran, 24ull * kMiB);
+        CHECK(p.pre_bytes == 1000ull * kMiB);
+        CHECK(p.pre_chunks == 500);
+        CHECK(p.rem_target_reclaim == 0);
+        CHECK(p.surplus_left == 1090ull * kMiB);
+    }
 }
 
 }  // namespace
@@ -235,6 +344,7 @@ void test_epoch_invalidation_and_bucket_keys() {
 int main() {
     test_gate_eligibility();
     test_epoch_invalidation_and_bucket_keys();
+    test_elastic_surplus_plan();
     std::puts("ds4_graph_policy_test: PASS");
     return 0;
 }

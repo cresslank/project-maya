@@ -9039,6 +9039,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr) {
+    graphs::Dyn dyn;
     if (d != 512 || a.gen != 0 || T < 1 || T > kWin || !attn_scr_fits(T, sel_stride, scr)) return false;
     pdl_launch(unpack_sel_rows_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, c, sel, sel_stride, a, scr->cap,
                scr->rows);
@@ -9060,9 +9061,11 @@ void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, c
     pdl_launch(ring_to_ext_kernel, n, kThreads, 0, s, ring, ext, (long long) p0, n, d);
 }
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s) {
+    graphs::Dyn dyn;
     if (r.runs > 0) pdl_launch(ring_to_ext_runs_kernel, dim3(n, r.runs), kThreads, 0, s, r, ext, n, d);
 }
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s) {
+    graphs::Dyn dyn;
     if (d % 32 != 0) {
         std::fprintf(stderr, "ds4 ext_to_ring_runs: row of %d not covered\n", d);
         return;
@@ -9106,6 +9109,7 @@ void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_s
 }
 void iota_rows(int* out, int T, int n, int stride, cudaStream_t s) { pdl_launch(iota_rows_kernel, T, 64, 0, s, out, n, stride); }
 void iota_rows_at(int* out, int T, const IotaRows& r, int stride, cudaStream_t s) {
+    graphs::Dyn dyn;
     if (T > 0) pdl_launch(iota_rows_at_kernel, T, 64, 0, s, out, r, stride);
 }
 void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R, cudaStream_t s) {
