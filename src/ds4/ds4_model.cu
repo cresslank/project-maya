@@ -79,6 +79,7 @@
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
 #include "ds4_slot_pieces.hpp"
+#include "ds4_dspine2.cuh"
 #include "ds4_reader_cpus.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
@@ -722,9 +723,10 @@ struct Geo {
     float eps = 1e-20f, hc_eps = 1e-6f, route_scale = 1.0f, lim = 0.0f;
     double rope_theta = 1e4, comp_theta = 1e4, factor = 1.0, beta_fast = 32, beta_slow = 1;
     std::vector<int> ratios, kv_src, ix_src, eg_layers;
-    // the DSpark drafter (the checkpoint's mtp.* blocks): a block of [seed, noise x (block - 1)] through n_mtp blocks
+    // the DSpark / DSpine2 drafter (the checkpoint's mtp.* blocks)
     int n_mtp = 0, d_block = 0, d_noise = 0, d_rank = 0, d_n_exp = 0, d_k = 0;
     std::vector<int> d_targets;
+    dsp2::Geo dsp2;
 
     void from(const Pack& p) {
         vocab = (int) p.num("vocab_size", 0), dim = (int) p.num("hidden_size", 0);
@@ -750,11 +752,35 @@ struct Geo {
         d_block = (int) p.num("dspark_block_size", 0), d_noise = (int) p.num("dspark_noise_token_id", 0);
         d_rank = (int) p.num("dspark_markov_rank", 0), d_n_exp = (int) p.num("dspark_n_routed_experts", 0);
         d_k = (int) p.num("dspark_num_experts_per_tok", 0), d_targets = p.list("dspark_target_layer_ids");
-        // the DSpark blocks: an EXL3 pack's, or a GGUF pack's from DeepSeek's checkpoint (tools/ds4/drafter_pack.py)
+        // the DSpark / DSpine2 blocks: an EXL3 pack's, or a GGUF pack's from DeepSeek's checkpoint (tools/ds4/drafter_pack.py)
         n_mtp = d_block > 0 && (int) ratios.size() > nl &&
                         (p.get("mtp.0.attn.wq_a.trellis") != nullptr || p.get("mtp.0.attn.wq_a.weight") != nullptr ||
                          p.fitq_idx.get("mtp.0.attn.wq_a") != nullptr)
                     ? (int) ratios.size() - nl : 0;
+        const auto sit = p.kv.find("drafter_arch");
+        if (n_mtp > 0 && sit != p.kv.end() && sit->second == "dspine2") {
+            dsp2.active = true;
+            dsp2.num_stages = (int) p.num("dspine2_num_stages", n_mtp);
+            dsp2.block_size = d_block;
+            dsp2.aux_rank = (int) p.num("dspine2_aux_fusion_rank", 1024);
+            dsp2.ctx_rank = (int) p.num("dspine2_ctx_slot_rank", 512);
+            dsp2.sparse_topk = (int) p.num("dspine2_sparse_topk", 768);
+            dsp2.global_kv_layer = (int) p.num("dspine2_global_kv_layer", 20);
+            dsp2.index_layer = (int) p.num("dspine2_index_layer", 36);
+            dsp2.aux_index_layer = (int) p.num("dspine2_aux_index_layer", 32);
+            dsp2.num_hops = (int) p.num("dspine2_qsp_num_hops", 2);
+            dsp2.core_k = (int) p.num("dspine2_qsp_core_k", 8192);
+            dsp2.top_m = (int) p.num("dspine2_qsp_top_m", 16);
+            dsp2.trans_rank = (int) p.num("dspine2_qsp_translator_rank", 512);
+            dsp2.spine_dim = (int) p.num("dspine2_qsp_spine_dim", 512);
+            dsp2.spine_heads = (int) p.num("dspine2_qsp_spine_heads", 8);
+            dsp2.tail_inter = (int) p.num("dspine2_tail_intermediate_size", 5120);
+            dsp2.pass1_topk = (int) p.num("dspine2_pass1_topk_cand", 1024);
+            dsp2.bridge_eps = (float) p.num("dspine2_bridge_rms_norm_eps", 1e-6);
+            dsp2.hybrid_swa_residual = (int) p.num("dspine2_hybrid_swa", 1) != 0;
+            dsp2.protect_slot0 = (int) p.num("dspine2_protect_slot0", 1) != 0;
+            dsp2.tail_protect_slot0 = (int) p.num("dspine2_tail_protect_slot0", 1) != 0;
+        }
     }
 };
 
@@ -1800,6 +1826,7 @@ struct Model::Impl {
     bool& seq_dirty_mut(int s) { return s == sq_bound ? state_dirty : sqs[(size_t) s].state_dirty; }
     bool& seq_slot_held_mut(int s) { return s == sq_bound ? slot_held : sqs[(size_t) s].slot_held; }
     bool ragged_ready() const {
+        if (g.dsp2.active) return false;
         if (chunk <= 0 || lend_broken || is_drain_broken() || yc_active || part_srv || part_link() || sqs.empty())
             return false;
         for (int il = 0; il < g.nl; ++il)
@@ -2332,6 +2359,25 @@ struct Model::Impl {
     int d_dev = 0;                    // the drafter's first block's device
     std::vector<int> draft_dev;       // DS4_DRAFT_DEV: each block's member of the drafter's group (draft_devs; empty: the lead)
     std::vector<int> draft_vram;      // DS4_DRAFT_VRAM: each block's VRAM experts at most (draft_caps; empty: all)
+    // DSpine2 drafter runtime state (active only when g.dsp2.active)
+    dsp2::Weights dsp2_w;
+    dsp2::Scratch dsp2_sc;
+    std::vector<dsp2::SeqState> dsp2_seqs;
+    int dsp2_src_glob = -1;
+    int dsp2_B_run = 0;
+    int dsp2_bs = 0;
+    int dsp2_c_rows = 0;
+    int dsp2_c_l32_valid = 0;
+    int dsp2_c_l36_valid = 0;
+    int64_t dsp2_anc_pos_h[dsp2::kMaxBlock] = {};
+    int32_t dsp2_anc_ids_h[dsp2::kMaxBlock] = {};
+    const uint16_t* dsp2_swa_ptrs_h[dsp2::kMaxStages][dsp2::kMaxBlock] = {};
+    const int32_t* dsp2_sparse_ptrs_h[dsp2::kMaxBlock] = {};
+    const uint16_t* dsp2_prevh_ptrs_h[dsp2::kMaxBlock] = {};
+    const uint16_t** dsp2_swa_ptrs_d[dsp2::kMaxStages] = {};
+    const int32_t** dsp2_sparse_ptrs_d = nullptr;
+    const uint16_t** dsp2_prevh_ptrs_d = nullptr;
+    bool dsp2_in_draft = false;
     std::vector<int> ay_hot_cap;      // per layer (L index) the auto-yield hot cap when that branch placed it, else -1
     // DS4_FLOW_HELPER=1: the prompt's streamed experts the helper holds in its pool (not its recent slots', which
     // their fills rewrite) copied into staging out of the helper's memory instead of read from the model's files - the
@@ -2748,6 +2794,7 @@ struct Model::Impl {
         int64_t pos = -1;
         std::vector<std::vector<uint8_t>> win;
         std::vector<std::vector<float>> comp;
+        dsp2::HostCheck dsp2_ck;
         bool shared = false;          // (a mark's: the end of a shared start, kept before the others)
         uint64_t used = 0;            // (a mark's: its last use, mark_clock)
         uint8_t prio = 0;             // (FreeToken: semantic retention priority, in-memory only; 0 = default/tail)
@@ -7140,6 +7187,14 @@ struct Model::Impl {
                 if (!has_draft) { err = "DS4_HELPER_SHARED: place DSpark blocks on the helper using DS4_DRAFT_GPU"; return false; }
             }
             head_dev = L[(size_t) g.nl - 1].dev;
+            if (g.dsp2.active) {
+                for (int i = 0; i < g.n_mtp; ++i) {
+                    Layer& ml = L[(size_t) (g.nl + i)];
+                    ml.grp = L[(size_t) g.nl - 1].grp;
+                    ml.dev = head_dev;
+                    ml.nm = 1;
+                }
+            }
             d_dev = g.n_mtp > 0 ? L[(size_t) g.nl].dev : 0;
         }
         // the dense weights (attention, the shared experts, the head) always live in VRAM - only the routed experts
@@ -7385,6 +7440,18 @@ struct Model::Impl {
                     if (l0.grp != L[(size_t) srcs[(size_t) l.ik_src].layer].grp) srcs[(size_t) l.ik_src].remote = true;
                 }
             }
+        if (g.dsp2.active) {
+            dsp2_src_glob = -1;
+            for (size_t j = 0; j < srcs.size(); ++j)
+                if (srcs[j].layer == g.dsp2.global_kv_layer) dsp2_src_glob = (int) j;
+            if (dsp2_src_glob < 0) {
+                err = "DSpine2: global KV source layer " + std::to_string(g.dsp2.global_kv_layer) + " not in kv_source_layer_ids";
+                return false;
+            }
+            Src& gs = srcs[(size_t) dsp2_src_glob];
+            gs.ckv[(size_t) head_dev] = (uint8_t*) 1;
+            if (L[(size_t) gs.layer].grp != L[(size_t) g.nl - 1].grp) gs.remote = true;
+        }
 
         // per device: size indexer score/bitmap/topk scratch to the layers this device actually runs
         // (e.g. uses_cand-only GPUs never score > cand_topk * cand_blk keys and never touch d.bm or d.tks;
@@ -7884,7 +7951,14 @@ struct Model::Impl {
                 err = "embed.weight: not a BF16, F16, Q8_0, Q4_K, Q5_K, Q6_K, or FITQ_INT8ROW [vocab][dim] table";
                 return false;
             }
-            if (!halloc(embed_pinned, nv, err)) return false;
+            if (g.dsp2.active) {
+                std::string merr;
+                if (!hmap(embed_pinned, nv, merr)) {
+                    if (!halloc(embed_pinned, nv, err)) return false;
+                }
+            } else {
+                if (!halloc(embed_pinned, nv, err)) return false;
+            }
             if (fitq_i8) {
                 const Tensor* ts = pk.get("embed.weight.scale");
                 if (ts == nullptr || ts->bytes != (size_t) g.vocab * 2u) {
@@ -7954,6 +8028,7 @@ struct Model::Impl {
                 return false;
             }
         }
+        if (g.dsp2.active && !dsp2_bind_embed(err)) return false;
         // the host side of the CPU lane and the Engram rows
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * kPicks, err) ||
@@ -12015,7 +12090,7 @@ struct Model::Impl {
             if (g.n_mtp > 0 && !f32(d, "mtp." + std::to_string(g.n_mtp - 1) + ".norm.weight", d.d_norm, err, acct, (size_t) g.dim))
                 return false;
             if (!dalloc(d, d.logits_part, (size_t) kWin * ((g.vocab / 128 + hn - 1) / hn * 128), err)) return false;
-            if (g.n_mtp > 0 && hn > 1) {   // the markov steps over the group (mk_split): this member's rows of the head
+            if (g.n_mtp > 0 && !g.dsp2.active && hn > 1) {   // the markov steps over the group (mk_split): this member's rows of the head
                 const Tensor* th = pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.head.weight");
                 const int R = g.d_rank;
                 head_cols(hn, d.mi, d.mk_v0, d.mk_vn);   // (its share of the head's columns: the same rows)
@@ -12053,7 +12128,7 @@ struct Model::Impl {
             head = d.head;
             norm_w = d.norm_w;
             d_norm = d.d_norm;
-            if (g.n_mtp > 0) {
+            if (g.n_mtp > 0 && !g.dsp2.active) {
                 const std::string Z = "mtp." + std::to_string(g.n_mtp - 1) + ".";
                 if (!f32(d, Z + "confidence_head.proj.weight", d_conf, err, acct, (size_t) (g.dim + g.d_rank)))
                     return false;
@@ -12068,8 +12143,11 @@ struct Model::Impl {
                                 : f16raw(d, Z + "markov_head.head.weight", d_mk_head, err, acct)))
                     return false;
             }
+            if (g.dsp2.active) {
+                if (!dsp2_load(d, err, acct)) return false;
+            }
         }
-        if (g.n_mtp > 0 && block_dev(di)) {   // (every device with a block seeds its own: DS4_DRAFT_DEV)
+        if (g.n_mtp > 0 && !g.dsp2.active && block_dev(di)) {   // (every device with a block seeds its own: DS4_DRAFT_DEV)
             if (!mat(d, "mtp.0.main_proj", d.d_proj, err, acct) ||
                 !f32(d, "mtp.0.main_norm.weight", d.d_proj_norm, err, acct, (size_t) g.dim))
                 return false;
@@ -12325,7 +12403,7 @@ struct Model::Impl {
     // the answers can move slightly, the quality vs the full-precision model the same (KLD within noise).  Where every
     // expert fits, or MAYA_DS4_DRAFT_SPREAD=0: on the lead, as before
     bool draft_spread() {
-        if (g.n_mtp < 2 || ds4_env("DS4_DRAFT_GPU") != nullptr) return true;
+        if (g.dsp2.active || g.n_mtp < 2 || ds4_env("DS4_DRAFT_GPU") != nullptr) return true;
         if (const char* s = ds4_env("DS4_DRAFT_SPREAD"); s != nullptr && std::atoi(s) == 0) return true;
         const Group& G = groups[(size_t) L[(size_t) g.nl].grp];
         const int nm = (int) G.mem.size();
@@ -17299,6 +17377,30 @@ struct Model::Impl {
                 err = "seq_copy_prefix: stream sync failed"; return 0;
             }
         }
+        if (g.dsp2.active && !dsp2_seqs.empty()) {
+            if (use_ck) {
+                if (!dsp2_restore_seq(best_ck->dsp2_ck, dsp2_seqs[(size_t) sq_bound])) {
+                    err = "seq_copy_prefix: dspine2 ck restore failed"; return 0;
+                }
+            } else if (n_pos == S.pos) {
+                const dsp2::SeqState& src_ds = dsp2_seqs[(size_t) src_seq];
+                dsp2::SeqState& dst_ds = dsp2_seqs[(size_t) sq_bound];
+                Dev& hd = devs[(size_t) head_dev];
+                cudaSetDevice(hd.id);
+                const size_t sb = (size_t) g.dsp2.num_stages * (size_t) g.win * (size_t) g.hd * 2;
+                const size_t lb = (size_t) g.dim * 2;
+                const size_t pb = (size_t) g.dsp2.sparse_topk * 4;
+                if (cudaMemcpyAsync(dst_ds.swa_ring, src_ds.swa_ring, sb, cudaMemcpyDeviceToDevice, hd.st) != cudaSuccess ||
+                    cudaMemcpyAsync(dst_ds.last_hidden, src_ds.last_hidden, lb, cudaMemcpyDeviceToDevice, hd.st) != cudaSuccess ||
+                    cudaMemcpyAsync(dst_ds.sparse_slots, src_ds.sparse_slots, pb, cudaMemcpyDeviceToDevice, hd.st) != cudaSuccess ||
+                    cudaStreamSynchronize(hd.st) != cudaSuccess) {
+                    err = "seq_copy_prefix: dspine2 D2D failed"; return 0;
+                }
+                dst_ds.valid = src_ds.valid;
+            } else {
+                dsp2_reset_seq(dsp2_seqs[(size_t) sq_bound]);
+            }
+        }
         pos = n_pos;
         toks.assign(S.toks.begin(), S.toks.begin() + (size_t) n_pos);
         ctoks.assign(S.ctoks.begin(), S.ctoks.begin() + (size_t) n_pos);
@@ -17602,6 +17704,10 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        if (g.dsp2.active && !dsp2_seqs.empty()) {
+            const int si = sqs.empty() ? 0 : sq_bound;
+            dsp2_reset_seq(dsp2_seqs[(size_t) si]);
+        }
         if (kv_elastic) maybe_shrink_kv(sqs.empty() ? 0 : sq_bound);
     }
 
@@ -17650,6 +17756,11 @@ struct Model::Impl {
                 (void) cudaGetLastError();
                 return false;
             }
+        }
+        if (g.dsp2.active && !dsp2_seqs.empty()) {
+            const int si = sqs.empty() ? 0 : sq_bound;
+            std::string derr;
+            if (!dsp2_snap_seq(dsp2_seqs[(size_t) si], tmp.dsp2_ck, derr)) return false;
         }
         tmp.pos = pos;
         c = std::move(tmp);
@@ -17774,6 +17885,7 @@ struct Model::Impl {
     size_t check_bytes() const {
         size_t n = 16;
         for (const Layer& l : L) n += (size_t) g.win * win_rb() + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
+        if (g.dsp2.active) n += dsp2::state_bytes(g.dsp2, g.win, g.hd, g.dim);
         return n;
     }
 
@@ -17823,6 +17935,10 @@ struct Model::Impl {
                 return false;
             }
         }
+        if (g.dsp2.active && !dsp2_seqs.empty()) {
+            const int si = sqs.empty() ? 0 : sq_bound;
+            if (!dsp2_restore_seq(c.dsp2_ck, dsp2_seqs[(size_t) si])) return false;
+        }
         pos = c.pos;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -17860,6 +17976,7 @@ struct Model::Impl {
         size_t n = 8 + 8 + slot_identity().size() + 8 + (size_t) pos * 4;
         n += 8 + n_pics * 24;   // (a picture: start, hash, len)
         for (const Layer& l : L) n += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
+        if (g.dsp2.active) n += dsp2::state_bytes(g.dsp2, g.win, g.hd, g.dim);
         for (const Src& s : srcs) n += 8 + (size_t) src_rows(s) * (ckv_rb() + ik_rb());
         n += 8 + slot_checks().size() * check_bytes();   // (the checkpoints: what the slot can be taken back at)
         return n + 8;
@@ -17944,6 +18061,17 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        if (g.dsp2.active) {
+            const int si = sqs.empty() ? 0 : sq_bound;
+            dsp2::HostCheck hc;
+            if (!dsp2_snap_seq(dsp2_seqs[(size_t) si], hc, err)) return 0;
+            const size_t sb = hc.swa.size() * 2, lb = hc.last_h.size() * 2, pb = hc.sparse.size() * 4;
+            const uint64_t vf = hc.valid ? 1ull : 0ull;
+            put(hc.swa.data(), sb);
+            put(hc.last_h.data(), lb);
+            put(hc.sparse.data(), pb);
+            put(&vf, 8);
+        }
         for (const Src& s : srcs) {
             const uint64_t rows = (uint64_t) src_rows(s);
             put(&rows, 8);
@@ -17979,6 +18107,19 @@ struct Model::Impl {
                         put(c.comp[2 * i].data(), (size_t) L[i].ratio * g.hd * 4);
                         put(c.comp[2 * i + 1].data(), (size_t) L[i].ratio * g.hd * 4);
                     }
+                }
+                if (g.dsp2.active) {
+                    const size_t swa_n = (size_t) g.dsp2.num_stages * (size_t) g.win * (size_t) g.hd;
+                    const size_t lh_n = (size_t) g.dim;
+                    const size_t sp_n = (size_t) g.dsp2.sparse_topk;
+                    const uint64_t vf = c.dsp2_ck.valid ? 1ull : 0ull;
+                    if (c.dsp2_ck.swa.size() == swa_n) put(c.dsp2_ck.swa.data(), swa_n * 2);
+                    else off += swa_n * 2;
+                    if (c.dsp2_ck.last_h.size() == lh_n) put(c.dsp2_ck.last_h.data(), lh_n * 2);
+                    else off += lh_n * 2;
+                    if (c.dsp2_ck.sparse.size() == sp_n) put(c.dsp2_ck.sparse.data(), sp_n * 4);
+                    else off += sp_n * 4;
+                    put(&vf, 8);
                 }
             }
         }
@@ -18131,6 +18272,34 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        if (g.dsp2.active) {
+            const size_t sb = (size_t) g.dsp2.num_stages * (size_t) g.win * (size_t) g.hd * 2;
+            const size_t lb = (size_t) g.dim * 2;
+            const size_t pb = (size_t) g.dsp2.sparse_topk * 4;
+            if (!room(sb + lb + pb + 8)) {
+                err = "the slot is cut short (dspine2)";
+                return false;
+            }
+            dsp2::HostCheck hc;
+            hc.swa.resize(sb / 2);
+            hc.last_h.resize(lb / 2);
+            hc.sparse.resize(pb / 4);
+            uint64_t vf = 0;
+            std::memcpy(hc.swa.data(), data + off, sb);
+            off += sb;
+            std::memcpy(hc.last_h.data(), data + off, lb);
+            off += lb;
+            std::memcpy(hc.sparse.data(), data + off, pb);
+            off += pb;
+            std::memcpy(&vf, data + off, 8);
+            off += 8;
+            hc.valid = (vf != 0);
+            const int si = sqs.empty() ? 0 : sq_bound;
+            if (!dsp2_restore_seq(hc, dsp2_seqs[(size_t) si])) {
+                err = "dspine2 slot restore failed";
+                return false;
+            }
+        }
         for (const Src& s : srcs) {
             uint64_t rows = 0;
             if (!room(8)) {
@@ -18215,6 +18384,28 @@ struct Model::Impl {
                         off += 2 * cb;
                     }
                 }
+                if (g.dsp2.active) {
+                    const size_t sb = (size_t) g.dsp2.num_stages * (size_t) g.win * (size_t) g.hd * 2;
+                    const size_t lb = (size_t) g.dim * 2;
+                    const size_t pb = (size_t) g.dsp2.sparse_topk * 4;
+                    if (!room(sb + lb + pb + 8)) {
+                        err = "the slot is cut short (dspine2 check)";
+                        return false;
+                    }
+                    c.dsp2_ck.swa.resize(sb / 2);
+                    c.dsp2_ck.last_h.resize(lb / 2);
+                    c.dsp2_ck.sparse.resize(pb / 4);
+                    uint64_t vf = 0;
+                    std::memcpy(c.dsp2_ck.swa.data(), data + off, sb);
+                    off += sb;
+                    std::memcpy(c.dsp2_ck.last_h.data(), data + off, lb);
+                    off += lb;
+                    std::memcpy(c.dsp2_ck.sparse.data(), data + off, pb);
+                    off += pb;
+                    std::memcpy(&vf, data + off, 8);
+                    off += 8;
+                    c.dsp2_ck.valid = (vf != 0);
+                }
             }
         }
         uint64_t end = 0;
@@ -18264,6 +18455,7 @@ struct Model::Impl {
         SlotShape s;
         for (const Layer& l : L)
             s.state += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
+        if (g.dsp2.active) s.state += dsp2::state_bytes(g.dsp2, g.win, g.hd, g.dim);
         for (const Src& x : srcs) s.ratios.push_back(x.ratio);
         s.row = ckv_rb();
         s.key = ik_rb();
@@ -18278,7 +18470,7 @@ struct Model::Impl {
             return ec ? 0ull : (unsigned long long) s;
         };
         std::ostringstream id;
-        id << "maya-ds4-session-2 engine=" << MAYA_VERSION << " mtp=" << g.n_mtp << " dim=" << g.dim << " hd=" << g.hd
+        id << "maya-ds4-session-2 engine=" << MAYA_VERSION << (g.dsp2.active ? " arch=dspine2" : "") << " mtp=" << g.n_mtp << " dim=" << g.dim << " hd=" << g.hd
            << " win=" << g.win << " ratios=";
         for (int r : g.ratios) id << r << ",";
         id << " kv=";
@@ -27476,12 +27668,940 @@ struct Model::Impl {
         return a;
     }
 
+    // ---- DSpine2 helpers (B=8, 0 B/tok dedicated persistent draft KV) ----
+    bool dsp2_reset_seq(dsp2::SeqState& s) {
+        if (s.swa_ring == nullptr) return true;
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        const size_t sb = (size_t) g.dsp2.num_stages * (size_t) g.win * (size_t) g.hd * 2;
+        const size_t lb = (size_t) g.dim * 2;
+        const size_t pb = (size_t) g.dsp2.sparse_topk * 4;
+        cudaMemsetAsync(s.swa_ring, 0, sb, hd.st);
+        cudaMemsetAsync(s.last_hidden, 0, lb, hd.st);
+        cudaMemsetAsync(s.sparse_slots, 0xFF, pb, hd.st);   // -1 int32
+        cudaStreamSynchronize(hd.st);
+        s.valid = false;
+        return true;
+    }
+    bool dsp2_snap_seq(const dsp2::SeqState& s, dsp2::HostCheck& out, std::string& err) {
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        const size_t sn = (size_t) g.dsp2.num_stages * (size_t) g.win * (size_t) g.hd;
+        const size_t ln = (size_t) g.dim;
+        const size_t pn = (size_t) g.dsp2.sparse_topk;
+        out.swa.resize(sn);
+        out.last_h.resize(ln);
+        out.sparse.resize(pn);
+        out.valid = s.valid;
+        if (cudaMemcpyAsync(out.swa.data(), s.swa_ring, sn * 2, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess ||
+            cudaMemcpyAsync(out.last_h.data(), s.last_hidden, ln * 2, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess ||
+            cudaMemcpyAsync(out.sparse.data(), s.sparse_slots, pn * 4, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess ||
+            cudaStreamSynchronize(hd.st) != cudaSuccess) {
+            err = "dspine2 snap failed";
+            return false;
+        }
+        return true;
+    }
+    bool dsp2_restore_seq(const dsp2::HostCheck& hc, dsp2::SeqState& s) {
+        Dev& hd = devs[(size_t) head_dev];
+        if (cudaSetDevice(hd.id) != cudaSuccess) return false;
+        const size_t sn = (size_t) g.dsp2.num_stages * (size_t) g.win * (size_t) g.hd;
+        const size_t ln = (size_t) g.dim;
+        const size_t pn = (size_t) g.dsp2.sparse_topk;
+        if (!hc.valid || hc.swa.size() != sn || hc.last_h.size() != ln || hc.sparse.size() != pn) {
+            return dsp2_reset_seq(s);
+        }
+        if (cudaMemcpyAsync(s.swa_ring, hc.swa.data(), sn * 2, cudaMemcpyHostToDevice, hd.st) != cudaSuccess ||
+            cudaMemcpyAsync(s.last_hidden, hc.last_h.data(), ln * 2, cudaMemcpyHostToDevice, hd.st) != cudaSuccess ||
+            cudaMemcpyAsync(s.sparse_slots, hc.sparse.data(), pn * 4, cudaMemcpyHostToDevice, hd.st) != cudaSuccess ||
+            cudaStreamSynchronize(hd.st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        s.valid = true;
+        return true;
+    }
+    // Quantize a [rows, cols] BF16 or Q8_0 matrix into Rowwise-FP8 (E4M3 + FP32 scale) on device.
+    bool dsp2_load_fp8_mat(Dev& d, const std::string& name, int rows, int cols,
+                           uint8_t*& dst_q, float*& dst_s, std::string& err, size_t* acct) {
+        const Tensor* tw = pk.get(name + ".weight");
+        if (tw == nullptr || (tw->dtype != "BF16" && tw->dtype != "Q8_0")) {
+            err = name + ".weight: DSpine2 FP8 expects BF16 or Q8_0";
+            return false;
+        }
+        const bool is_q8 = (tw->dtype == "Q8_0");
+        const size_t rb = is_q8 ? gg::q8_row_bytes(cols) : (size_t) cols * 2u;
+        if (tw->bytes != (size_t) rows * rb) {
+            err = name + ".weight: unexpected byte size for [" + std::to_string(rows) + ", " + std::to_string(cols) + "]";
+            return false;
+        }
+        if (!dalloc(d, dst_q, (size_t) rows * cols, err, acct) || !dalloc(d, dst_s, (size_t) rows, err, acct))
+            return false;
+        constexpr int kChunkR = 2048;
+        std::vector<uint8_t> raw((size_t) kChunkR * rb);
+        std::vector<uint8_t> hq((size_t) kChunkR * cols);
+        std::vector<float> hs((size_t) kChunkR);
+        std::vector<float> rf((size_t) cols);
+        for (int r0 = 0; r0 < rows; r0 += kChunkR) {
+            const int rn = std::min(kChunkR, rows - r0);
+            if (!pk.read_at(tw->file, tw->off + (uint64_t) r0 * rb, (size_t) rn * rb, raw.data())) {
+                err = name + ".weight: read failed";
+                return false;
+            }
+            for (int r = 0; r < rn; ++r) {
+                const uint8_t* rp = raw.data() + (size_t) r * rb;
+                if (is_q8) {
+                    rf = q8_values(rp, (size_t) cols);
+                } else {
+                    const uint16_t* bp = reinterpret_cast<const uint16_t*>(rp);
+                    for (int c = 0; c < cols; ++c) rf[(size_t) c] = bf16_to_f32(bp[c]);
+                }
+                dsp2::quantize_rows_fp8_host(rf.data(), 1, cols, hq.data() + (size_t) r * cols, hs.data() + r);
+            }
+            CK(cudaMemcpyAsync(dst_q + (size_t) r0 * cols, hq.data(), (size_t) rn * cols, cudaMemcpyHostToDevice, d.st));
+            CK(cudaMemcpyAsync(dst_s + r0, hs.data(), (size_t) rn * 4u, cudaMemcpyHostToDevice, d.st));
+        }
+        CK(cudaStreamSynchronize(d.st));
+        return true;
+    }
+    // Split a [rows, 2*D] BF16 or Q8_0 matrix: left [rows, D] as x3::Mat, right [rows, D] as Rowwise-FP8.
+    bool dsp2_load_tail_split(Dev& d, const std::string& name, int rows, int D,
+                              x3::Mat& left, uint8_t*& right_q, float*& right_s,
+                              std::string& err, size_t* acct) {
+        const Tensor* tw = pk.get(name + ".weight");
+        if (tw == nullptr || (tw->dtype != "BF16" && tw->dtype != "Q8_0")) {
+            err = name + ".weight: DSpine2 expects BF16 or Q8_0";
+            return false;
+        }
+        const bool is_q8 = (tw->dtype == "Q8_0");
+        const size_t half_rb = is_q8 ? gg::q8_row_bytes(D) : (size_t) D * 2u;
+        const size_t full_rb = half_rb * 2u;
+        if (tw->bytes != (size_t) rows * full_rb) {
+            err = name + ".weight: unexpected byte size for [" + std::to_string(rows) + ", " + std::to_string(2 * D) + "]";
+            return false;
+        }
+        std::vector<uint8_t> raw(tw->bytes), h0((size_t) rows * half_rb);
+        std::vector<uint8_t> h1_q((size_t) rows * D);
+        std::vector<float> h1_s((size_t) rows), rf((size_t) D);
+        if (!pk.read(*tw, raw.data())) {
+            err = name + ".weight: read failed";
+            return false;
+        }
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* row_src = raw.data() + (size_t) r * full_rb;
+            std::memcpy(h0.data() + (size_t) r * half_rb, row_src, half_rb);
+            const uint8_t* rp = row_src + half_rb;
+            if (is_q8) {
+                rf = q8_values(rp, (size_t) D);
+            } else {
+                const uint16_t* bp = reinterpret_cast<const uint16_t*>(rp);
+                for (int c = 0; c < D; ++c) rf[(size_t) c] = bf16_to_f32(bp[c]);
+            }
+            dsp2::quantize_rows_fp8_host(rf.data(), 1, D, h1_q.data() + (size_t) r * D, h1_s.data() + r);
+        }
+        uint8_t* p0 = nullptr;
+        if (!dalloc(d, p0, h0.size(), err, acct) ||
+            !dalloc(d, right_q, h1_q.size(), err, acct) ||
+            !dalloc(d, right_s, h1_s.size(), err, acct))
+            return false;
+        CK(cudaMemcpy(p0, h0.data(), h0.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(right_q, h1_q.data(), h1_q.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(right_s, h1_s.data(), h1_s.size() * 4u, cudaMemcpyHostToDevice));
+        left = x3::Mat{};
+        left.fmt = is_q8 ? gg::kFmtQ8_0 : gg::kFmtBF16;
+        left.k = D;
+        left.n = rows;
+        left.raw = p0;
+        return true;
+    }
+    bool dsp2_load(Dev& d, std::string& err, size_t* acct) {
+        const int D = g.dim, HD = g.hd, V = g.vocab, B = g.d_block;
+        const auto& cfg = g.dsp2;
+        if (cfg.num_stages != g.n_mtp || cfg.num_stages > dsp2::kMaxStages || B < 2 || B > dsp2::kMaxBlock) {
+            err = "DSpine2: unsupported num_stages=" + std::to_string(cfg.num_stages) + " block=" + std::to_string(B);
+            return false;
+        }
+        for (int st = 0; st < cfg.num_stages; ++st) {
+            const int target_il = g.nl - cfg.num_stages + st;
+            if (L[(size_t) target_il].dev != head_dev) {
+                err = "DSpine2: target window layer " + std::to_string(target_il) + " must lead on head_dev";
+                return false;
+            }
+        }
+        mk_split = false;
+        markov_q8 = false;
+        // Helper for BF16 raw copy
+        auto bf16_raw = [&](const std::string& nm, uint16_t*& dst, size_t expect) -> bool {
+            const Tensor* t = pk.get(nm);
+            if (t == nullptr || t->dtype != "BF16" || t->bytes != expect * 2u) {
+                err = nm + ": expected BF16 of " + std::to_string(expect) + " elems";
+                return false;
+            }
+            if (!dalloc(d, dst, expect, err, acct) || !upload(d, *t, dst, err)) return false;
+            return true;
+        };
+        auto f32_raw_host = [&](const std::string& nm, std::vector<float>& out) -> bool {
+            const Tensor* t = pk.get(nm);
+            if (t == nullptr || t->dtype != "F32") {
+                err = nm + ": expected F32";
+                return false;
+            }
+            out.resize(t->bytes / 4u);
+            return pk.read(*t, out.data());
+        };
+        // 1. aux_hidden_fusion
+        std::vector<float*> an_h(dsp2::kMaxAux, nullptr);
+        for (int i = 0; i < (int) g.d_targets.size() && i < dsp2::kMaxAux; ++i) {
+            if (!f32(d, "aux_hidden_fusion.aux_norms." + std::to_string(i) + ".weight", dsp2_w.aux_norms[i], err, acct, (size_t) D))
+                return false;
+            an_h[(size_t) i] = dsp2_w.aux_norms[i];
+        }
+        if (!dalloc(d, dsp2_w.aux_norms_d, (size_t) dsp2::kMaxAux, err, acct)) return false;
+        CK(cudaMemcpy(dsp2_w.aux_norms_d, an_h.data(), sizeof(float*) * dsp2::kMaxAux, cudaMemcpyHostToDevice));
+        if (!f32(d, "aux_hidden_fusion.l40_norm.weight", dsp2_w.l40_norm, err, acct, (size_t) D) ||
+            !mat(d, "aux_hidden_fusion.down", dsp2_w.aux_down, err, acct) ||
+            !mat(d, "aux_hidden_fusion.gate", dsp2_w.aux_gate, err, acct) ||
+            !f32(d, "aux_hidden_fusion.gate.bias", dsp2_w.aux_gate_bias, err, acct, (size_t) cfg.aux_rank) ||
+            !mat(d, "aux_hidden_fusion.up", dsp2_w.aux_up, err, acct))
+            return false;
+        // 2. Hybrid Own-SWA per stage
+        for (int st = 0; st < cfg.num_stages; ++st) {
+            const std::string P = "mtp." + std::to_string(st) + ".attn.";
+            if (!f32(d, P + "swa_in_norm.weight", dsp2_w.swa_in_norm[st], err, acct, (size_t) D) ||
+                !mat(d, P + "swa_wkv", dsp2_w.swa_wkv[st], err, acct) ||
+                !f32(d, P + "swa_kv_norm.weight", dsp2_w.swa_kv_norm[st], err, acct, (size_t) HD) ||
+                !f32(d, P + "swa_gate", dsp2_w.swa_gate[st], err, acct, (size_t) HD))
+                return false;
+        }
+        // 3. Stage-0 entry fusion
+        if (!f32(d, "mtp.0.mtp_fusion.enorm.weight", dsp2_w.mtp_enorm, err, acct, (size_t) D) ||
+            !f32(d, "mtp.0.mtp_fusion.hnorm.weight", dsp2_w.mtp_hnorm, err, acct, (size_t) D) ||
+            !f32(d, "mtp.0.mtp_fusion.gate", dsp2_w.mtp_gate, err, acct, (size_t) D) ||
+            !dsp2_load_fp8_mat(d, "mtp.0.mtp_fusion.eh_proj", D, 2 * D, dsp2_w.mtp_eh_fp8, dsp2_w.mtp_eh_sc, err, acct) ||
+            !bf16_raw("mtp.0.slot_conv.slot_embed", dsp2_w.slot_embed, (size_t) D * (size_t) (B - 1)) ||
+            !f32(d, "mtp.0.ctx_slot_init.enorm.weight", dsp2_w.ctx_enorm, err, acct, (size_t) D) ||
+            !f32(d, "mtp.0.ctx_slot_init.hnorm.weight", dsp2_w.ctx_hnorm, err, acct, (size_t) D) ||
+            !dsp2_load_fp8_mat(d, "mtp.0.ctx_slot_init.down", (B - 1) * cfg.ctx_rank, 2 * D,
+                               dsp2_w.ctx_down_fp8, dsp2_w.ctx_down_sc, err, acct))
+            return false;
+        for (int s = 0; s < B - 1; ++s)
+            if (!mat(d, "mtp.0.ctx_slot_init.up." + std::to_string(s), dsp2_w.ctx_up[s], err, acct)) return false;
+        // 4. Bridge Spine + Tail
+        const std::string BR = "selected_prefix_bridge.";
+        const Tensor* tcore = pk.get(BR + "core_ids");
+        if (tcore == nullptr || (tcore->dtype != "I32" && tcore->dtype != "I64")) {
+            err = BR + "core_ids: missing or unexpected dtype";
+            return false;
+        }
+        std::vector<int32_t> h_core((size_t) cfg.core_k);
+        if (tcore->dtype == "I32") {
+            if (tcore->bytes != (size_t) cfg.core_k * 4u || !pk.read(*tcore, h_core.data())) {
+                err = BR + "core_ids: read failed";
+                return false;
+            }
+        } else {
+            std::vector<int64_t> tmp((size_t) cfg.core_k);
+            if (tcore->bytes != (size_t) cfg.core_k * 8u || !pk.read(*tcore, tmp.data())) {
+                err = BR + "core_ids: I64 read failed";
+                return false;
+            }
+            for (int i = 0; i < cfg.core_k; ++i) h_core[(size_t) i] = (int32_t) tmp[(size_t) i];
+        }
+        if (!dalloc(d, dsp2_w.core_ids, (size_t) cfg.core_k, err, acct)) return false;
+        CK(cudaMemcpy(dsp2_w.core_ids, h_core.data(), h_core.size() * 4u, cudaMemcpyHostToDevice));
+        std::vector<float> tmpf;
+        if (!f32_raw_host(BR + "fp32_controls.read_res_scales", tmpf) || tmpf.size() < (size_t) cfg.num_hops) return false;
+        for (int h = 0; h < cfg.num_hops; ++h) dsp2_w.read_res_scales[h] = tmpf[(size_t) h];
+        if (!f32_raw_host(BR + "fp32_controls.raw_inv_temp", tmpf) || tmpf.size() < (size_t) cfg.num_hops) return false;
+        for (int h = 0; h < cfg.num_hops; ++h) dsp2_w.raw_inv_temp[h] = tmpf[(size_t) h];
+        if (!f32_raw_host(BR + "fp32_controls.write_scales", tmpf) || tmpf.size() < (size_t) cfg.num_hops) return false;
+        for (int h = 0; h < cfg.num_hops; ++h) dsp2_w.write_scales[h] = tmpf[(size_t) h];
+        if (!f32_raw_host(BR + "fp32_controls.tail_scales", tmpf) || tmpf.size() < 3u) return false;
+        for (int i = 0; i < 3; ++i) dsp2_w.tail_scales[i] = tmpf[(size_t) i];
+        if (!f32_raw_host(BR + "fp32_controls.rec_gate_biases", tmpf) || tmpf.size() < (size_t) cfg.spine_dim) return false;
+        if (!dalloc(d, dsp2_w.rec_gate_biases, (size_t) cfg.spine_dim, err, acct)) return false;
+        CK(cudaMemcpy(dsp2_w.rec_gate_biases, tmpf.data(), (size_t) cfg.spine_dim * 4u, cudaMemcpyHostToDevice));
+        std::vector<float> slopes = {0.0f, 0.0f, 0.25f, 0.5f, 1.0f, 1.5f, 2.5f, 4.0f};
+        if (cfg.spine_heads != 8) {
+            slopes.resize((size_t) cfg.spine_heads);
+            for (int i = 0; i < cfg.spine_heads; ++i)
+                slopes[(size_t) i] = cfg.spine_heads <= 1 ? 0.5f : 4.0f * (float) i / (float) (cfg.spine_heads - 1);
+        }
+        if (!dalloc(d, dsp2_w.alibi_slopes, slopes.size(), err, acct)) return false;
+        CK(cudaMemcpy(dsp2_w.alibi_slopes, slopes.data(), slopes.size() * 4u, cudaMemcpyHostToDevice));
+        for (int h = 0; h < cfg.num_hops; ++h) {
+            const std::string hs = std::to_string(h);
+            if (!f32(d, BR + "read_norms." + hs + ".weight", dsp2_w.read_norms[h], err, acct, (size_t) D) ||
+                !mat(d, BR + "read_down." + hs, dsp2_w.read_down[h], err, acct) ||
+                !mat(d, BR + "read_gate." + hs, dsp2_w.read_gate[h], err, acct) ||
+                !mat(d, BR + "read_up." + hs, dsp2_w.read_up[h], err, acct) ||
+                !f32(d, BR + "emb_norms." + hs + ".weight", dsp2_w.emb_norms[h], err, acct, (size_t) D) ||
+                !f32(d, BR + "state_norms." + hs + ".weight", dsp2_w.state_norms[h], err, acct, (size_t) D) ||
+                !mat(d, BR + "write_projs." + hs, dsp2_w.write_projs[h], err, acct))
+                return false;
+        }
+        if (!mat(d, BR + "spine_pfx_q", dsp2_w.spine_pfx_q, err, acct) ||
+            !mat(d, BR + "spine_pfx_k", dsp2_w.spine_pfx_k, err, acct) ||
+            !mat(d, BR + "spine_pfx_v", dsp2_w.spine_pfx_v, err, acct) ||
+            !f32(d, BR + "tail_h_norm.weight", dsp2_w.tail_h_norm, err, acct, (size_t) D) ||
+            !f32(d, BR + "tail_embed_norm.weight", dsp2_w.tail_embed_norm, err, acct, (size_t) D) ||
+            !dsp2_load_tail_split(d, BR + "tail_gate_proj", cfg.tail_inter, D, dsp2_w.tail_gate_h,
+                                 dsp2_w.tail_ge_fp8, dsp2_w.tail_ge_sc, err, acct) ||
+            !dsp2_load_tail_split(d, BR + "tail_up_proj", cfg.tail_inter, D, dsp2_w.tail_up_h,
+                                 dsp2_w.tail_ue_fp8, dsp2_w.tail_ue_sc, err, acct) ||
+            !dsp2_load_fp8_mat(d, BR + "tail_down_proj", D, cfg.tail_inter,
+                               dsp2_w.tail_down_fp8, dsp2_w.tail_down_sc, err, acct))
+            return false;
+        // 5. Build emb_core and bind embed_pinned once embed_pinned is populated (dsp2_bind_embed).
+        // 6. Build lm_head_fp8 [V, D] + lm_head_scale [V] (GGUF BF16/Q8_0/K-quant OR EXL3 chunked reconstruct)
+        if (!dalloc(d, dsp2_w.lm_head_fp8, (size_t) V * D, err, acct) ||
+            !dalloc(d, dsp2_w.lm_head_scale, (size_t) V, err, acct) ||
+            !dalloc(d, dsp2_w.lm_core_fp8, (size_t) cfg.core_k * D, err, acct) ||
+            !dalloc(d, dsp2_w.lm_core_scale, (size_t) cfg.core_k, err, acct))
+            return false;
+        {
+            const Tensor* th = pk.get("head.weight");
+            if (th != nullptr && (th->dtype == "BF16" || th->dtype == "Q8_0" || th->dtype == "Q6_K")) {
+                constexpr int kChunkR = 2048;
+                const bool is_bf16 = th->dtype == "BF16";
+                const bool is_q8 = th->dtype == "Q8_0";
+                const size_t rb = is_bf16 ? (size_t) D * 2u
+                                  : is_q8 ? (size_t) (D / 32) * gg::kQ8Bytes
+                                          : (size_t) (D / 256) * kQ6kBytes;
+                std::vector<uint8_t> raw((size_t) kChunkR * rb);
+                std::vector<uint8_t> hq((size_t) kChunkR * D);
+                std::vector<float> hs((size_t) kChunkR);
+                std::vector<float> rf((size_t) D);
+                for (int r0 = 0; r0 < V; r0 += kChunkR) {
+                    const int rn = std::min(kChunkR, V - r0);
+                    if (!pk.read_at(th->file, th->off + (uint64_t) r0 * rb, (size_t) rn * rb, raw.data())) {
+                        err = "DSpine2: head.weight read failed";
+                        return false;
+                    }
+                    for (int r = 0; r < rn; ++r) {
+                        const uint8_t* rp = raw.data() + (size_t) r * rb;
+                        if (is_bf16) {
+                            const uint16_t* bp = reinterpret_cast<const uint16_t*>(rp);
+                            for (int c = 0; c < D; ++c) rf[(size_t) c] = bf16_to_f32(bp[c]);
+                        } else if (is_q8) {
+                            rf = q8_values(rp, (size_t) D);
+                        } else {
+                            for (int bk = 0; bk < D / 256; ++bk)
+                                q6k_values(rp + (size_t) bk * kQ6kBytes, rf.data() + (size_t) bk * 256);
+                        }
+                        dsp2::quantize_rows_fp8_host(rf.data(), 1, D, hq.data() + (size_t) r * D, hs.data() + r);
+                    }
+                    CK(cudaMemcpyAsync(dsp2_w.lm_head_fp8 + (size_t) r0 * D, hq.data(), (size_t) rn * D,
+                                       cudaMemcpyHostToDevice, d.st));
+                    CK(cudaMemcpyAsync(dsp2_w.lm_head_scale + r0, hs.data(), (size_t) rn * 4u,
+                                       cudaMemcpyHostToDevice, d.st));
+                }
+                CK(cudaStreamSynchronize(d.st));
+            } else if (d.head.fmt == 0 && head_nm() == 1) {
+                uint16_t* tmp_bf = nullptr;
+                if (cudaMalloc((void**) &tmp_bf, (size_t) V * D * 2u) != cudaSuccess) {
+                    err = "DSpine2: EXL3 head reconstruct buffer OOM";
+                    return false;
+                }
+                x3::reconstruct_rows(d.head, tmp_bf, true, d.st);
+                dsp2::quantize_rows_bf16_to_fp8_gpu(tmp_bf, V, D, dsp2_w.lm_head_fp8, dsp2_w.lm_head_scale, d.st);
+                CK(cudaStreamSynchronize(d.st));
+                cudaFree(tmp_bf);
+            } else {
+                err = "DSpine2: unsupported head format for lm_head_fp8";
+                return false;
+            }
+        }
+        dsp2::gather_rows_fp8_gpu(dsp2_w.lm_head_fp8, dsp2_w.lm_head_scale, dsp2_w.core_ids, cfg.core_k, D,
+                                  dsp2_w.lm_core_fp8, dsp2_w.lm_core_scale, d.st);
+        CK(cudaStreamSynchronize(d.st));
+        // 7. Mapped device pointer to embed_pinned is bound in dsp2_bind_embed() after embed_pinned loads.
+        // 8. Allocate scratch buffers on head_dev
+        dsp2::Scratch& sc = dsp2_sc;
+        const size_t W = dsp2::kMaxWin, C = dsp2::kChunkTapCap, MB = dsp2::kMaxBlock;
+        const size_t MS = dsp2::kMaxCtxSlots, SK = 8;
+        const bool ok_sc =
+            dalloc(d, sc.h_l40, W * D, err) && dalloc(d, sc.fused_h, W * D, err) &&
+            dalloc(d, sc.l32_topk, W * 512, err) && dalloc(d, sc.l36_topk, W * 512, err) &&
+            dalloc(d, sc.d_taps, W * dsp2::kMaxAux * D, err) &&
+            dalloc(d, sc.c_taps, C * dsp2::kMaxAux * D, err) && dalloc(d, sc.c_hl40, C * D, err) &&
+            dalloc(d, sc.c_fused, C * D, err) && dalloc(d, sc.c_l32, 512, err) && dalloc(d, sc.c_l36, 512, err) &&
+            dalloc(d, sc.aux_cat, C * dsp2::kMaxAux * D, err) && dalloc(d, sc.aux_l40n, C * D, err) &&
+            dalloc(d, sc.aux_lat, C * cfg.aux_rank, err) && dalloc(d, sc.aux_g, C * cfg.aux_rank, err) &&
+            dalloc(d, sc.aux_up, C * D, err) && dalloc(d, sc.swa_in, C * D, err) && dalloc(d, sc.swa_tmp, C * HD, err) &&
+            dalloc(d, sc.anchor_ids_d, MB, err) && dalloc(d, sc.anchor_pos_d, MB, err) &&
+            dalloc(d, sc.slot0_raw, MB * D, err) && dalloc(d, sc.prev_h_batch, MB * D, err) &&
+            dalloc(d, sc.eh_mtp, MB * 2 * D, err) && dalloc(d, sc.eh_ctx, MB * 2 * D, err) &&
+            dalloc(d, sc.mtp_delta, MB * D, err) && dalloc(d, sc.ctx_lat, MB * MS * cfg.ctx_rank, err) &&
+            dalloc(d, sc.ctx_delta, MB * MS * D, err) &&
+            dalloc(d, sc.glob_kv, MB * cfg.sparse_topk * HD, err) &&
+            dalloc(d, sc.sparse_batch, MB * cfg.sparse_topk, err) &&
+            dalloc(d, sc.mqa_part_o, W * g.heads * SK * HD, err) &&
+            dalloc(d, sc.mqa_part_m, W * g.heads * SK, err) && dalloc(d, sc.mqa_part_l, W * g.heads * SK, err) &&
+            dalloc(d, sc.swa_ptrs_d, MB, err) &&
+            dalloc(d, sc.h_pre, W * D, err) && dalloc(d, sc.hn_s, W * D, err) &&
+            dalloc(d, sc.sp_g, W * cfg.trans_rank, err) && dalloc(d, sc.sp_d, W * cfg.trans_rank, err) &&
+            dalloc(d, sc.sp_act, W * cfg.trans_rank, err) && dalloc(d, sc.sp_up, W * D, err) &&
+            dalloc(d, sc.sp_hq, W * D, err) && dalloc(d, sc.core_logits, W * cfg.core_k, err) &&
+            dalloc(d, sc.top_vals, W * dsp2::kMaxTopM, err) && dalloc(d, sc.top_idx, W * dsp2::kMaxTopM, err) &&
+            dalloc(d, sc.e_in, W * D, err) && dalloc(d, sc.en, W * D, err) && dalloc(d, sc.sn, W * D, err) &&
+            dalloc(d, sc.sp_q, W * cfg.spine_dim, err) && dalloc(d, sc.sp_k, W * cfg.spine_dim, err) &&
+            dalloc(d, sc.sp_v, W * cfg.spine_dim, err) &&
+            dalloc(d, sc.u_state, MB * MB * cfg.spine_dim, err) &&
+            dalloc(d, sc.u_tail, W * cfg.spine_dim, err) && dalloc(d, sc.sp_write, W * D, err) &&
+            dalloc(d, sc.h_base_bf16, W * D, err) && dalloc(d, sc.rms_base, MB * MS, err) &&
+            dalloc(d, sc.p1_vals, W * cfg.pass1_topk, err) && dalloc(d, sc.p1_ids, W * cfg.pass1_topk, err) &&
+            dalloc(d, sc.tail_hn, W * D, err) && dalloc(d, sc.tail_gh, W * cfg.tail_inter, err) &&
+            dalloc(d, sc.tail_uh, W * cfg.tail_inter, err) && dalloc(d, sc.tail_en, MB * D, err) &&
+            dalloc(d, sc.tail_ge, MB * cfg.tail_inter, err) && dalloc(d, sc.tail_ue, MB * cfg.tail_inter, err) &&
+            dalloc(d, sc.tail_act, MB * cfg.tail_inter, err) && dalloc(d, sc.tail_down, MB * D, err) &&
+            dalloc(d, sc.tail_hcorr, MB * D, err) && dalloc(d, sc.tail_scores, MB * cfg.pass1_topk, err) &&
+            dalloc(d, sc.y_prev_d, MB, err) && dalloc(d, sc.out_toks_d, W, err) && dalloc(d, sc.out_conf_d, W, err) &&
+            dalloc(d, sc.dice_temp_d, MB, err) && dalloc(d, sc.dice_seed_d, MB, err) && dalloc(d, sc.dice_ctr_d, MB, err) &&
+            halloc(sc.h_toks, W, err) && halloc(sc.h_conf, W, err);
+        if (!ok_sc) return false;
+        for (int st = 0; st < cfg.num_stages; ++st)
+            if (!dalloc(d, dsp2_swa_ptrs_d[st], MB, err)) return false;
+        if (!dalloc(d, dsp2_sparse_ptrs_d, MB, err) || !dalloc(d, dsp2_prevh_ptrs_d, MB, err)) return false;
+        // 9. Per-sequence state
+        const int nseq = std::max(1, o.seqs);
+        dsp2_seqs.assign((size_t) nseq, dsp2::SeqState{});
+        for (int s = 0; s < nseq; ++s) {
+            dsp2::SeqState& ss = dsp2_seqs[(size_t) s];
+            if (!dalloc(d, ss.swa_ring, (size_t) cfg.num_stages * (size_t) g.win * (size_t) HD, err) ||
+                !dalloc(d, ss.last_hidden, (size_t) D, err) ||
+                !dalloc(d, ss.sparse_slots, (size_t) cfg.sparse_topk, err))
+                return false;
+            dsp2_reset_seq(ss);
+        }
+        std::fprintf(stderr, "ds4: DSpine2 loaded on CUDA%d (B=%d, stages=%d, core_k=%d, top_m=%d, sparse_topk=%d, "
+                             "pass1_topk=%d, lm_head_fp8=%.0f MiB, seqs=%d)\n",
+                     d.id, B, cfg.num_stages, cfg.core_k, cfg.top_m, cfg.sparse_topk, cfg.pass1_topk,
+                     (double) ((size_t) V * D + (size_t) V * 4) / (1024.0 * 1024.0), nseq);
+        return true;
+    }
+    bool dsp2_bind_embed(std::string& err) {
+        if (embed_pinned == nullptr) {
+            err = "DSpine2: embed_pinned not loaded before dsp2_bind_embed";
+            return false;
+        }
+        const auto& cfg = g.dsp2;
+        const int D = g.dim, V = g.vocab;
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        std::vector<int32_t> h_core((size_t) cfg.core_k);
+        CK(cudaMemcpy(h_core.data(), dsp2_w.core_ids, h_core.size() * 4u, cudaMemcpyDeviceToHost));
+        std::vector<uint16_t> h_ec((size_t) cfg.core_k * D);
+        for (int i = 0; i < cfg.core_k; ++i) {
+            const int vid = std::max(0, std::min(V - 1, h_core[(size_t) i]));
+            std::memcpy(h_ec.data() + (size_t) i * D, embed_pinned + (size_t) vid * D, (size_t) D * 2u);
+        }
+        if (!dalloc(d, dsp2_w.emb_core, h_ec.size(), err)) return false;
+        CK(cudaMemcpy(dsp2_w.emb_core, h_ec.data(), h_ec.size() * 2u, cudaMemcpyHostToDevice));
+        void* dptr = nullptr;
+        if (cudaHostGetDevicePointer(&dptr, embed_pinned, 0) == cudaSuccess && dptr != nullptr) {
+            dsp2_w.embed_dev = static_cast<const uint16_t*>(dptr);
+            dsp2_w.embed_mapped = true;
+        } else {
+            (void) cudaGetLastError();
+            if (!dalloc(d, dsp2_w.embed_stage, (size_t) dsp2::kMaxWin * D, err)) return false;
+            dsp2_w.embed_dev = dsp2_w.embed_stage;
+            dsp2_w.embed_mapped = false;
+        }
+        std::fprintf(stderr, "ds4: DSpine2 embed bound on CUDA%d (embed_mapped=%d)\n",
+                     d.id, dsp2_w.embed_mapped ? 1 : 0);
+        return true;
+    }
+
+    bool dsp2_commit_rows(int seq_idx, int64_t p0, int row0, int n, bool from_chunk, std::string& err) {
+        if (!g.dsp2.active || n <= 0) return true;
+        if (seq_idx < 0 || seq_idx >= (int) dsp2_seqs.size()) {
+            err = "dspine2 commit: bad seq index";
+            return false;
+        }
+        const auto& cfg = g.dsp2;
+        const int D = g.dim, HD = g.hd, nt = (int) g.d_targets.size();
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        dsp2::Scratch& sc = dsp2_sc;
+        dsp2::SeqState& ss = dsp2_seqs[(size_t) seq_idx];
+        const int cap = from_chunk ? dsp2::kChunkTapCap : dsp2::kMaxWin;
+        const int nr = std::min(n, cap);
+        const int64_t ps = p0 + (n - nr);
+        const int r_off = row0 + (n - nr);
+        const float* h_l40_src = nullptr;
+        const float* taps_src = nullptr;
+        const int32_t* l32_last = nullptr;
+        const int32_t* l36_last = nullptr;
+        if (from_chunk) {
+            // h_taps holds the last nr rows of [nt][D] (copied/synced by run_dev_chunks & protected by ly_saved_taps).
+            CK(cudaMemcpyAsync(sc.c_taps, h_taps + (size_t) (n - nr) * nt * D, (size_t) nr * nt * D * 4u,
+                               cudaMemcpyHostToDevice, d.st));
+            taps_src = sc.c_taps;
+            h_l40_src = sc.c_hl40 + (size_t) (std::max(0, dsp2_c_rows - nr)) * D;
+            l32_last = sc.c_l32;
+            l36_last = sc.c_l36;
+        } else {
+            const bool dev_taps = taps_on_dev && devs.size() == 1 && !part_link() && dump_d == nullptr &&
+                                  d.d_taps != nullptr && r_off >= 0 && r_off + nr <= kWin;
+            if (dev_taps) {
+                taps_src = d.d_taps + (size_t) r_off * nt * D;
+            } else {
+                CK(cudaMemcpyAsync(sc.d_taps, h_taps + (size_t) r_off * nt * D, (size_t) nr * nt * D * 4u,
+                                   cudaMemcpyHostToDevice, d.st));
+                taps_src = sc.d_taps;
+            }
+            h_l40_src = sc.h_l40 + (size_t) r_off * D;
+            l32_last = sc.l32_topk + (size_t) (row0 + n - 1) * 512;
+            l36_last = sc.l36_topk + (size_t) (row0 + n - 1) * 512;
+        }
+        uint16_t* fused_dst = from_chunk ? sc.c_fused : sc.fused_h;
+        // 1. aux_hidden_fusion (eps = 1e-20)
+        dsp2::launch_aux_fusion_prep(h_l40_src, taps_src, dsp2_w.aux_norms_d, dsp2_w.l40_norm, nr, nt, D, g.eps,
+                                     sc.aux_cat, sc.aux_l40n, d.st);
+        for (int a = 0; a < nr; a += kWin) {
+            const int na = std::min(kWin, nr - a);
+            if (!mv(d, {job(dsp2_w.aux_down, sc.aux_cat + (size_t) a * nt * D, sc.aux_lat + (size_t) a * cfg.aux_rank,
+                            na, (size_t) nt * D, cfg.aux_rank),
+                        job(dsp2_w.aux_gate, sc.aux_l40n + (size_t) a * D, sc.aux_g + (size_t) a * cfg.aux_rank,
+                            na, D, cfg.aux_rank)}, err))
+                return false;
+        }
+        dsp2::launch_aux_fusion_act(sc.aux_lat, sc.aux_g, dsp2_w.aux_gate_bias, nr, cfg.aux_rank, sc.aux_lat, d.st);
+        for (int a = 0; a < nr; a += kWin) {
+            const int na = std::min(kWin, nr - a);
+            if (!mv(d, {job(dsp2_w.aux_up, sc.aux_lat + (size_t) a * cfg.aux_rank, sc.aux_up + (size_t) a * D,
+                            na, cfg.aux_rank, D)}, err))
+                return false;
+        }
+        dsp2::launch_aux_fusion_finish(h_l40_src, sc.aux_up, nr, D, fused_dst, d.st);
+        // 2. Hybrid Own-SWA-128 residual commit (3 stages, NO FP8 re-quantization)
+        for (int st = 0; st < cfg.num_stages; ++st) {
+            const int target_il = g.nl - cfg.num_stages + st;
+            const uint8_t* t_win = attn_seq_active_win(target_il, seq_idx);
+            dsp2::launch_swa_prep(fused_dst, dsp2_w.swa_in_norm[st], nr, D, g.eps, sc.swa_in, d.st);
+            for (int a = 0; a < nr; a += kWin) {
+                const int na = std::min(kWin, nr - a);
+                if (!mv(d, {job(dsp2_w.swa_wkv[st], sc.swa_in + (size_t) a * D, sc.swa_tmp + (size_t) a * HD,
+                                na, D, HD)}, err))
+                    return false;
+            }
+            dsp2::launch_swa_commit_stage(sc.swa_tmp, dsp2_w.swa_kv_norm[st], dsp2_w.swa_gate[st], t_win,
+                                          ps, nr, g.win, HD, g.rd, g.eps, d.freqs_comp,
+                                          ss.swa_ring + (size_t) st * (size_t) g.win * (size_t) HD, d.st);
+        }
+        // 3. Store last_hidden and union_l32_l36 sparse_slots
+        CK(cudaMemcpyAsync(ss.last_hidden, fused_dst + (size_t) (nr - 1) * D, (size_t) D * 2u,
+                           cudaMemcpyDeviceToDevice, d.st));
+        dsp2::launch_union_l32_l36(l36_last, l32_last, 1, 512, cfg.sparse_topk, ss.sparse_slots, d.st);
+        ss.valid = true;
+        return true;
+    }
+    const uint8_t* attn_seq_active_win(int il, int seq_idx) const {
+        if (!sqs.empty() && seq_idx >= 0 && seq_idx < (int) sqs.size() && seq_idx != sq_bound) {
+            return sqs[(size_t) seq_idx].win[(size_t) sq_base[(size_t) il]];
+        }
+        return L[(size_t) il].win;
+    }
+    bool dsp2_spine_hop(Layer& l, Dev& d, int hop, int NR, std::string& err) {
+        const auto& cfg = g.dsp2;
+        const int bs = dsp2_bs, B = dsp2_B_run, D = g.dim, H = g.hc;
+        if (B <= 1) return true;   // protect_slot0=true: no sender/proposal slots when B_run == 1
+        const int n_snd = bs * (B - 1);
+        if (bs <= 0 || NR != bs * B) {
+            err = "dspine2 spine: bad shape";
+            return false;
+        }
+        dsp2::Scratch& sc = dsp2_sc;
+        cudaStream_t s = d.st;
+        // 1. Collapse streams using THIS stage's a_pre (no norm)
+        dsp2::launch_hc_collapse(d.h, d.a_pre, NR, H, D, sc.h_pre, s);
+        // 2. Layer-to-lexical SwiGLU translator on sender slots 0..B-2
+        dsp2::launch_select_sender_rows(sc.h_pre, bs, B, D, sc.hn_s, s);
+        dsp2::launch_rmsnorm_f32(sc.hn_s, dsp2_w.read_norms[hop], n_snd, D, cfg.bridge_eps, sc.hn_s, s);
+        if (!mv(d, {job(dsp2_w.read_gate[hop], sc.hn_s, sc.sp_g, n_snd, D, cfg.trans_rank),
+                    job(dsp2_w.read_down[hop], sc.hn_s, sc.sp_d, n_snd, D, cfg.trans_rank)}, err))
+            return false;
+        dsp2::launch_swiglu_bf16(sc.sp_g, sc.sp_d, n_snd * cfg.trans_rank, sc.sp_act, s);
+        if (!mv(d, {job(dsp2_w.read_up[hop], sc.sp_act, sc.sp_up, n_snd, cfg.trans_rank, D)}, err)) return false;
+        dsp2::launch_residual_scale_bf16(sc.hn_s, sc.sp_up, dsp2_w.read_res_scales[hop], n_snd * D, sc.sp_hq, s);
+        // 3. Core-8192 shortlist + Top-16 sharp softmax soft-token expectation
+        dsp2::launch_fp8_gemv_rows(sc.sp_hq, dsp2_w.lm_core_fp8, dsp2_w.lm_core_scale, n_snd, cfg.core_k, D,
+                                   sc.core_logits, s);
+        dsp2::launch_topk_small(sc.core_logits, n_snd, cfg.core_k, cfg.top_m, sc.top_vals, sc.top_idx, s);
+        dsp2::launch_spine_soft_embed(dsp2_w.embed_dev, dsp2_w.embed_mapped ? sc.anchor_ids_d : nullptr,
+                                      sc.top_vals, sc.top_idx, dsp2_w.emb_core,
+                                      dsp2_w.raw_inv_temp[hop], bs, B, D, cfg.top_m, sc.e_in, s);
+        // 4. Shared 8-head causal ALiBi prefix attention + 2-hop recurrence
+        dsp2::launch_rmsnorm_f32(sc.e_in, dsp2_w.emb_norms[hop], NR, D, cfg.bridge_eps, sc.en, s);
+        dsp2::launch_rmsnorm_f32(sc.h_pre, dsp2_w.state_norms[hop], NR, D, cfg.bridge_eps, sc.sn, s);
+        if (!mv(d, {job(dsp2_w.spine_pfx_q, sc.sn, sc.sp_q, NR, D, cfg.spine_dim),
+                    job(dsp2_w.spine_pfx_k, sc.en, sc.sp_k, NR, D, cfg.spine_dim),
+                    job(dsp2_w.spine_pfx_v, sc.en, sc.sp_v, NR, D, cfg.spine_dim)}, err))
+            return false;
+        dsp2::launch_spine_alibi_recur(sc.sp_q, sc.sp_k, sc.sp_v, dsp2_w.alibi_slopes, dsp2_w.rec_gate_biases,
+                                       sc.u_state, sc.u_tail, bs, B, dsp2::kMaxBlock, cfg.spine_dim, cfg.spine_heads,
+                                       hop, s);
+        // 5. Write projection + 4-stream mHC lift (protect_slot0)
+        if (!mv(d, {job(dsp2_w.write_projs[hop], sc.u_tail, sc.sp_write, n_snd, cfg.spine_dim, D)}, err)) return false;
+        dsp2::launch_spine_lift_streams(sc.h_pre, sc.sp_write, d.a_pre, dsp2_w.write_scales[hop], bs, B, D, H,
+                                        cfg.protect_slot0, d.h, s);
+        (void) l;
+        return true;
+    }
+    bool dsp2_run_draft(const int* sv, const int* ys, int bs, int B_run,
+                        std::vector<std::vector<int>>& out, std::vector<std::vector<float>>& conf,
+                        std::string& err, bool sample_single, float temperature, float top_p, int top_k,
+                        float min_p, uint64_t seed, uint64_t counter, const Model::DraftSample* per_seq) {
+        out.assign((size_t) bs, {});
+        conf.assign((size_t) bs, {});
+        const auto& cfg = g.dsp2;
+        const int D = g.dim, H = g.hc, HD = g.hd, V = g.vocab, K = cfg.pass1_topk;
+        const int NR = bs * B_run;
+        if (bs <= 0 || B_run < 1 || NR > kWin) {
+            err = "dspine2 draft: bad batch shape";
+            return false;
+        }
+        for (int b = 0; b < bs; ++b) {
+            const int si = sv[b];
+            if (si < 0 || si >= (int) dsp2_seqs.size() || !dsp2_seqs[(size_t) si].valid) {
+                return true;   // graceful cold-start fallback (0 drafts, lossless)
+            }
+        }
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        cudaStream_t s = d.st;
+        dsp2::Scratch& sc = dsp2_sc;
+        dsp2_bs = bs;
+        dsp2_B_run = B_run;
+        bool any_dice = false;
+        float h_temp[dsp2::kMaxBlock] = {};
+        uint64_t h_seed[dsp2::kMaxBlock] = {};
+        uint64_t h_ctr[dsp2::kMaxBlock] = {};
+        for (int b = 0; b < bs; ++b) {
+            const int si = sv[b];
+            dsp2_anc_ids_h[b] = ys[b];
+            dsp2_anc_pos_h[b] = sqs.empty() ? pos : sqs[(size_t) si].pos;
+            const dsp2::SeqState& ss = dsp2_seqs[(size_t) si];
+            for (int st = 0; st < cfg.num_stages; ++st)
+                dsp2_swa_ptrs_h[st][b] = ss.swa_ring + (size_t) st * (size_t) g.win * (size_t) HD;
+            dsp2_sparse_ptrs_h[b] = ss.sparse_slots;
+            dsp2_prevh_ptrs_h[b] = ss.last_hidden;
+            if (dice_cfg.enabled) {
+                if (per_seq != nullptr) {
+                    h_temp[b] = per_seq[b].temperature;
+                    h_seed[b] = per_seq[b].seed;
+                    h_ctr[b] = per_seq[b].counter;
+                } else {
+                    h_temp[b] = temperature;
+                    h_seed[b] = seed;
+                    h_ctr[b] = counter;
+                }
+                if (h_temp[b] > 0.0f) any_dice = true;
+            }
+        }
+        CK(cudaMemcpyAsync(sc.anchor_ids_d, dsp2_anc_ids_h, (size_t) bs * 4u, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(sc.anchor_pos_d, dsp2_anc_pos_h, (size_t) bs * 8u, cudaMemcpyHostToDevice, s));
+        for (int st = 0; st < cfg.num_stages; ++st)
+            CK(cudaMemcpyAsync(dsp2_swa_ptrs_d[st], dsp2_swa_ptrs_h[st], (size_t) bs * sizeof(uint16_t*),
+                               cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(dsp2_sparse_ptrs_d, dsp2_sparse_ptrs_h, (size_t) bs * sizeof(int32_t*),
+                           cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(dsp2_prevh_ptrs_d, dsp2_prevh_ptrs_h, (size_t) bs * sizeof(uint16_t*),
+                           cudaMemcpyHostToDevice, s));
+        if (any_dice) {
+            CK(cudaMemcpyAsync(sc.dice_temp_d, h_temp, (size_t) bs * 4u, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(sc.dice_seed_d, h_seed, (size_t) bs * 8u, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(sc.dice_ctr_d, h_ctr, (size_t) bs * 8u, cudaMemcpyHostToDevice, s));
+        }
+        // Fallback embed staging when host-mapped embed_pinned isn't available
+        const uint16_t* emb_use = dsp2_w.embed_dev;
+        if (!dsp2_w.embed_mapped) {
+            for (int b = 0; b < bs; ++b)
+                std::memcpy(h_emb + (size_t) b * D, embed_pinned + (size_t) ys[b] * D, (size_t) D * 2u);
+            std::memcpy(h_emb + (size_t) bs * D, embed_pinned + (size_t) g.d_noise * D, (size_t) D * 2u);
+            CK(cudaMemcpyAsync(dsp2_w.embed_stage, h_emb, (size_t) (bs + 1) * D * 2u, cudaMemcpyHostToDevice, s));
+        }
+        static const bool dsp2_prof = ds4_env("DS4_DSP2_PROF") != nullptr && std::atoi(ds4_env("DS4_DSP2_PROF")) != 0;
+        static cudaEvent_t p_ev[10] = {};
+        static double p_sum[9] = {};
+        static int p_rounds = 0;
+        static int p_dev_id = -1;
+        if (dsp2_prof && p_dev_id != d.id) {
+            for (int i = 0; i < 10; ++i) {
+                if (p_ev[i] != nullptr) cudaEventDestroy(p_ev[i]);
+                cudaEventCreate(&p_ev[i]);
+            }
+            for (int i = 0; i < 9; ++i) p_sum[i] = 0.0;
+            p_rounds = 0;
+            p_dev_id = d.id;
+        }
+        auto p_mark = [&](int idx) { if (dsp2_prof) cudaEventRecord(p_ev[idx], s); };
+        auto p_flush = [&]() {
+            if (!dsp2_prof) return;
+            for (int i = 0; i < 9; ++i) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, p_ev[i], p_ev[i + 1]) == cudaSuccess) p_sum[i] += ms;
+            }
+            if (++p_rounds % 50 == 0) {
+                const double inv = 1.0 / (double) p_rounds;
+                std::fprintf(stderr,
+                    "ds4: DSP2_PROF (%d rounds avg ms/r): deq=%.2f slot0=%.2f st0=%.2f st1=%.2f st2=%.2f "
+                    "norm=%.2f p1fp8=%.2f topk=%.2f tail=%.2f | sum=%.2f\n",
+                    p_rounds,
+                    p_sum[0] * inv, p_sum[1] * inv, p_sum[2] * inv, p_sum[3] * inv, p_sum[4] * inv,
+                    p_sum[5] * inv, p_sum[6] * inv, p_sum[7] * inv, p_sum[8] * inv,
+                    (p_sum[0] + p_sum[1] + p_sum[2] + p_sum[3] + p_sum[4] + p_sum[5] + p_sum[6] + p_sum[7] + p_sum[8]) * inv);
+            }
+        };
+        // 1. Copy per-seq sparse slots + prev_hidden, pre-dequant L20 Global-768 ONCE for all 3 stages!
+        p_mark(0);
+        dsp2::launch_copy_sparse_batch(dsp2_sparse_ptrs_d, bs, cfg.sparse_topk, sc.sparse_batch, s);
+        dsp2::launch_copy_prev_h_batch(dsp2_prevh_ptrs_d, bs, D, sc.prev_h_batch, s);
+        const uint8_t* ckv_base = srcs[(size_t) dsp2_src_glob].ckv[(size_t) head_dev];
+        if (bs == 1 && !sqs.empty() && sv[0] != sq_bound)
+            ckv_base = sqs[(size_t) sv[0]].ckv[(size_t) dsp2_src_glob][(size_t) head_dev];
+        // For multi-seq with distinct ckv bases, dequant each seq separately into sc.glob_kv[b].
+        for (int b = 0; b < bs; ++b) {
+            const uint8_t* ckv_b = (!sqs.empty() && sv[b] != sq_bound)
+                                       ? sqs[(size_t) sv[b]].ckv[(size_t) dsp2_src_glob][(size_t) head_dev]
+                                       : srcs[(size_t) dsp2_src_glob].ckv[(size_t) head_dev];
+            dsp2::launch_dequant_global_kv(ckv_b, sc.sparse_batch + (size_t) b * cfg.sparse_topk,
+                                           sc.anchor_pos_d + b, 1, cfg.sparse_topk, HD,
+                                           sc.glob_kv + (size_t) b * cfg.sparse_topk * HD, s);
+        }
+        // 2. Slot-0 entry fusion (mtp_fusion + slot_conv + ctx_slot_init + 4-stream expand)
+        p_mark(1);
+        dsp2::launch_slot0_prep(emb_use, dsp2_w.embed_mapped ? sc.anchor_ids_d : nullptr, sc.anchor_pos_d, nullptr, sc.prev_h_batch, bs, D,
+                                dsp2_w.mtp_enorm, dsp2_w.mtp_hnorm, dsp2_w.ctx_enorm, dsp2_w.ctx_hnorm, g.eps,
+                                sc.slot0_raw, sc.eh_mtp, sc.eh_ctx, s);
+        dsp2::launch_fp8_gemv_rows(sc.eh_mtp, dsp2_w.mtp_eh_fp8, dsp2_w.mtp_eh_sc, bs, D, 2 * D, sc.mtp_delta, s);
+        dsp2::launch_fp8_gemv_rows(sc.eh_ctx, dsp2_w.ctx_down_fp8, dsp2_w.ctx_down_sc, bs,
+                                   (g.d_block - 1) * cfg.ctx_rank, 2 * D, sc.ctx_lat, s);
+        dsp2::launch_silu_f32_bf16(sc.ctx_lat, bs * (g.d_block - 1) * cfg.ctx_rank, s);
+        if (B_run > 1) {
+            x3::MvJob j_up[dsp2::kMaxCtxSlots];
+            for (int sl = 0; sl < B_run - 1; ++sl)
+                j_up[sl] = job(dsp2_w.ctx_up[sl],
+                               sc.ctx_lat + (size_t) sl * cfg.ctx_rank,
+                               sc.ctx_delta + (size_t) sl * D,
+                               bs,
+                               (size_t) (g.d_block - 1) * cfg.ctx_rank,
+                               (size_t) (g.d_block - 1) * D);
+            if (!mv_n(d, j_up, B_run - 1, err)) return false;
+        }
+        const uint16_t* mask_ptr = dsp2_w.embed_mapped ? (dsp2_w.embed_dev + (size_t) g.d_noise * D)
+                                                       : (dsp2_w.embed_stage + (size_t) bs * D);
+        dsp2::launch_slot0_assemble_expand(sc.slot0_raw, mask_ptr, sc.mtp_delta, dsp2_w.mtp_gate, dsp2_w.slot_embed,
+                                           sc.ctx_delta, sc.anchor_pos_d, bs, B_run, g.d_block - 1, D, H, d.h, d.pre, s);
+        // 3. Run 3 mtp stages (with freqs_comp, shared-KV Flash-MQA, and Pre-MoE Spine hops on stages 1 & 2)
+        WinPlan dp{};
+        dp.nrow = bs > 1 ? NR : 0;
+        for (int b = 0; b < bs; ++b)
+            for (int t = 0; t < B_run; ++t) {
+                const int r = b * B_run + t;
+                dp.rseq[r] = sv[b];
+                dp.rpos[r] = dsp2_anc_pos_h[b] + t;
+            }
+        dp.async = !sync_decode && NR <= async_max_t;
+        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+            const int il = g.nl + i;
+            dp.seq[il] = 0;
+            if (host_free(L[(size_t) il])) continue;
+            seq_room();
+            dp.seq[il] = ++seq_issued;
+            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+        }
+        dsp2_in_draft = true;
+        bool ok_l = true;
+        for (int i = 0; i < g.n_mtp && ok_l; ++i) {
+            p_mark(2 + i);
+            Layer& ml = L[(size_t) (g.nl + i)];
+            ok_l = layer(ml, 0, bs == 1 ? dsp2_anc_pos_h[0] : 0, NR, dp, err);
+        }
+        dsp2_in_draft = false;
+        if (!ok_l) return false;
+        // 4. Final norm (mtp.2.norm, eps = 1e-20) -> BF16 h_base
+        p_mark(5);
+        hc_pre_norm(d.h, d.pre, d.d_norm, D, H, NR, g.eps, d.ao, s);
+        dsp2::launch_f32_to_bf16(d.ao, sc.h_base_bf16, NR * D, s);
+        // 5. Pass-1 Rowwise-FP8 lm_head -> Top-1024
+        p_mark(6);
+        dsp2::launch_fp8_gemv_bf16_rows(sc.h_base_bf16, dsp2_w.lm_head_fp8, dsp2_w.lm_head_scale, NR, V, D,
+                                        d.logits, s);
+        p_mark(7);
+        dsp2::launch_topk_radix(d.logits, NR, V, K, sc.topk_hist, sc.topk_tmp, sc.p1_vals, sc.p1_ids, s);
+        p_mark(8);
+        // 6. Slot 0 selection (tail_protect_slot0 = true)
+        const bool use_dice_conf = any_dice && (bs == 1 ? dice_cfg.solo_dice_conf() : dice_cfg.multi_dice_conf());
+        if (sample_single && bs == 1 && drafts_q) {
+            // Exact sparse rejection sampling (DS4_DSPARK_SAMPLE=1): filter Pass-1 / Tail Top-1024 on host into SpecList.
+            std::vector<float> hv(K);
+            std::vector<int32_t> hi(K);
+            auto sample_spec = [&](int step_j, const float* d_sc, const int32_t* d_id, int32_t& pick_out) -> float {
+                CK(cudaMemcpyAsync(hv.data(), d_sc, (size_t) K * 4u, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(hi.data(), d_id, (size_t) K * 4u, cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+                const float qt = std::max(1e-6f, temperature * q_temp_scale);
+                std::vector<int> ord(K);
+                for (int i = 0; i < K; ++i) ord[(size_t) i] = i;
+                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                    return hv[(size_t) a] > hv[(size_t) b] || (hv[(size_t) a] == hv[(size_t) b] && hi[(size_t) a] < hi[(size_t) b]);
+                });
+                const int nk = std::min(64, top_k > 0 ? std::min(top_k, K) : K);
+                const float mx = hv[(size_t) ord[0]];
+                double sum = 0.0;
+                int keep = 0;
+                maya::kernels::SpecList sl{};
+                for (int i = 0; i < nk; ++i) {
+                    const float v = hv[(size_t) ord[(size_t) i]];
+                    const double p = std::exp((double) (v - mx) / (double) qt);
+                    sl.ids[keep] = hi[(size_t) ord[(size_t) i]];
+                    sl.p[keep] = p;
+                    sum += p;
+                    ++keep;
+                }
+                for (int i = 0; i < keep; ++i) sl.p[i] /= sum;
+                if (min_p > 0.0f) {
+                    const double cut = (double) min_p * sl.p[0];
+                    int k2 = 0;
+                    double s2 = 0.0;
+                    for (int i = 0; i < keep && sl.p[i] >= cut; ++i) { s2 += sl.p[i]; ++k2; }
+                    keep = std::max(1, k2);
+                    for (int i = 0; i < keep; ++i) sl.p[i] /= s2;
+                }
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    double cum = 0.0;
+                    int k2 = 0;
+                    for (int i = 0; i < keep; ++i) {
+                        cum += sl.p[i];
+                        ++k2;
+                        if (cum >= (double) top_p) break;
+                    }
+                    keep = std::max(1, k2);
+                    for (int i = 0; i < keep; ++i) sl.p[i] /= cum;
+                }
+                sl.n = keep;
+                h_specq[(size_t) step_j] = sl;
+                const double u = maya::spec::dice_uniform(seed, counter + (uint64_t) step_j, 0u,
+                                                          maya::spec::kDiceDraftStream);
+                double cum = 0.0;
+                int chosen = keep - 1;
+                for (int i = 0; i < keep; ++i) {
+                    cum += sl.p[i];
+                    if (u <= cum) { chosen = i; break; }
+                }
+                pick_out = sl.ids[chosen];
+                return (float) sl.p[chosen];
+            };
+            int32_t y_pick = 0;
+            float c0 = sample_spec(0, sc.p1_vals, sc.p1_ids, y_pick);
+            sc.h_toks[0] = y_pick;
+            sc.h_conf[0] = c0;
+            CK(cudaMemcpyAsync(sc.y_prev_d, &y_pick, 4u, cudaMemcpyHostToDevice, s));
+            if (B_run > 1) {
+                dsp2::launch_tail_rms_and_norm(sc.h_base_bf16, dsp2_w.tail_h_norm, 1, B_run, D, cfg.bridge_eps,
+                                               sc.rms_base, sc.tail_hn, s);
+                if (!mv(d, {job(dsp2_w.tail_gate_h, sc.tail_hn, sc.tail_gh, B_run - 1, D, cfg.tail_inter),
+                            job(dsp2_w.tail_up_h, sc.tail_hn, sc.tail_uh, B_run - 1, D, cfg.tail_inter)}, err))
+                    return false;
+                for (int j = 1; j < B_run; ++j) {
+                    if (!dsp2_w.embed_mapped) {
+                        CK(cudaMemcpyAsync(dsp2_w.embed_stage, embed_pinned + (size_t) y_pick * D,
+                                           (size_t) D * 2u, cudaMemcpyHostToDevice, s));
+                        dsp2::launch_tail_gather_embed_norm(dsp2_w.embed_stage, sc.y_prev_d, dsp2_w.tail_embed_norm,
+                                                            1, D, cfg.bridge_eps, sc.tail_en, s);
+                    } else {
+                        dsp2::launch_tail_gather_embed_norm(dsp2_w.embed_dev, sc.y_prev_d, dsp2_w.tail_embed_norm,
+                                                            1, D, cfg.bridge_eps, sc.tail_en, s);
+                    }
+                    dsp2::launch_tail_gate_up_swiglu_fp8(sc.tail_en, sc.tail_gh, sc.tail_uh,
+                                                        dsp2_w.tail_ge_fp8, dsp2_w.tail_ge_sc,
+                                                        dsp2_w.tail_ue_fp8, dsp2_w.tail_ue_sc,
+                                                        1, B_run - 1, j - 1, cfg.tail_inter, D, sc.tail_act, s);
+                    dsp2::launch_fp8_gemv_rows(sc.tail_act, dsp2_w.tail_down_fp8, dsp2_w.tail_down_sc,
+                                               1, D, cfg.tail_inter, sc.tail_down, s);
+                    dsp2::launch_tail_rms_align(sc.h_base_bf16, sc.tail_down, sc.rms_base, dsp2_w.tail_scales[1],
+                                                1, B_run, j, D, sc.tail_hcorr, s);
+                    dsp2::launch_tail_sparse_dot_fp8(sc.tail_hcorr, dsp2_w.lm_head_fp8, dsp2_w.lm_head_scale,
+                                                     sc.p1_ids, 1, B_run, j, K, D, sc.tail_scores, s);
+                    float cj = sample_spec(j, sc.tail_scores, sc.p1_ids + (size_t) j * K, y_pick);
+                    sc.h_toks[j] = y_pick;
+                    sc.h_conf[j] = cj;
+                    CK(cudaMemcpyAsync(sc.y_prev_d, &y_pick, 4u, cudaMemcpyHostToDevice, s));
+                }
+            }
+            if (d_specq != nullptr)
+                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) B_run * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyHostToDevice, s));
+            CK(cudaStreamSynchronize(s));
+            out[0].assign(sc.h_toks, sc.h_toks + B_run);
+            conf[0].assign(sc.h_conf, sc.h_conf + B_run);
+            return true;
+        }
+        // Fast all-GPU greedy or DICE path (both single-seq and multi-seq!)
+        dsp2::launch_tail_select_token(sc.p1_vals, B_run * K, sc.p1_ids, bs, B_run, 0, K,
+                                       any_dice, dice_cfg.alpha, dice_cfg.sigma, use_dice_conf,
+                                       sc.dice_temp_d, sc.dice_seed_d, sc.dice_ctr_d,
+                                       sc.y_prev_d, sc.out_toks_d, sc.out_conf_d, s);
+        if (B_run > 1) {
+            dsp2::launch_tail_rms_and_norm(sc.h_base_bf16, dsp2_w.tail_h_norm, bs, B_run, D, cfg.bridge_eps,
+                                           sc.rms_base, sc.tail_hn, s);
+            if (!mv(d, {job(dsp2_w.tail_gate_h, sc.tail_hn, sc.tail_gh, bs * (B_run - 1), D, cfg.tail_inter),
+                        job(dsp2_w.tail_up_h, sc.tail_hn, sc.tail_uh, bs * (B_run - 1), D, cfg.tail_inter)}, err))
+                return false;
+            for (int j = 1; j < B_run; ++j) {
+                if (!dsp2_w.embed_mapped) {
+                    std::vector<int32_t> hy((size_t) bs);
+                    CK(cudaMemcpyAsync(hy.data(), sc.y_prev_d, (size_t) bs * 4u, cudaMemcpyDeviceToHost, s));
+                    CK(cudaStreamSynchronize(s));
+                    for (int b = 0; b < bs; ++b)
+                        std::memcpy(h_emb + (size_t) b * D, embed_pinned + (size_t) hy[(size_t) b] * D, (size_t) D * 2u);
+                    CK(cudaMemcpyAsync(dsp2_w.embed_stage, h_emb, (size_t) bs * D * 2u, cudaMemcpyHostToDevice, s));
+                    dsp2::launch_tail_gather_embed_norm(dsp2_w.embed_stage, sc.y_prev_d, dsp2_w.tail_embed_norm,
+                                                        bs, D, cfg.bridge_eps, sc.tail_en, s);
+                } else {
+                    dsp2::launch_tail_gather_embed_norm(dsp2_w.embed_dev, sc.y_prev_d, dsp2_w.tail_embed_norm,
+                                                        bs, D, cfg.bridge_eps, sc.tail_en, s);
+                }
+                dsp2::launch_tail_gate_up_swiglu_fp8(sc.tail_en, sc.tail_gh, sc.tail_uh,
+                                                    dsp2_w.tail_ge_fp8, dsp2_w.tail_ge_sc,
+                                                    dsp2_w.tail_ue_fp8, dsp2_w.tail_ue_sc,
+                                                    bs, B_run - 1, j - 1, cfg.tail_inter, D, sc.tail_act, s);
+                dsp2::launch_fp8_gemv_rows(sc.tail_act, dsp2_w.tail_down_fp8, dsp2_w.tail_down_sc,
+                                           bs, D, cfg.tail_inter, sc.tail_down, s);
+                dsp2::launch_tail_rms_align(sc.h_base_bf16, sc.tail_down, sc.rms_base, dsp2_w.tail_scales[1],
+                                            bs, B_run, j, D, sc.tail_hcorr, s);
+                dsp2::launch_tail_sparse_dot_fp8(sc.tail_hcorr, dsp2_w.lm_head_fp8, dsp2_w.lm_head_scale,
+                                                 sc.p1_ids, bs, B_run, j, K, D, sc.tail_scores, s);
+                dsp2::launch_tail_select_token(sc.tail_scores, K, sc.p1_ids, bs, B_run, j, K,
+                                               any_dice, dice_cfg.alpha, dice_cfg.sigma, use_dice_conf,
+                                               sc.dice_temp_d, sc.dice_seed_d, sc.dice_ctr_d,
+                                               sc.y_prev_d, sc.out_toks_d, sc.out_conf_d, s);
+            }
+        }
+        p_mark(9);
+        CK(cudaMemcpyAsync(sc.h_toks, sc.out_toks_d, (size_t) NR * 4u, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(sc.h_conf, sc.out_conf_d, (size_t) NR * 4u, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        p_flush();
+        for (int b = 0; b < bs; ++b) {
+            out[(size_t) b].assign(sc.h_toks + b * B_run, sc.h_toks + (b + 1) * B_run);
+            conf[(size_t) b].assign(sc.h_conf + b * B_run, sc.h_conf + (b + 1) * B_run);
+        }
+        return true;
+    }
+
     // ---- the DSpark drafter (DeepSeek's DSparkBlock / forward_spec).  Its blocks' rings hold the trunk's main KV:
     // seed() turns a window's taps (the streams' mean entering layers 37..39) into it, through main_proj / main_norm
     // and each block's wkv / kv_norm / rope / FP8, for the positions the trunk kept.  draft() runs the block [y, noise x
     // (block - 1)] at positions pos .. through the blocks (each query attending to the ring and to the whole block),
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
+        if (g.dsp2.active) {
+            const int si = sqs.empty() ? 0 : sq_bound;
+            return dsp2_commit_rows(si, p0, row0, n, false, err);
+        }
         if (g.n_mtp == 0 || n <= 0) return true;
         if (n > kWin * kPicks) {
             err = "seeding the drafter with " + std::to_string(n) + " rows";
@@ -27622,6 +28742,18 @@ struct Model::Impl {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        if (g.dsp2.active) {
+            const int si = sqs.empty() ? 0 : sq_bound;
+            const int B_run = max_n > 0 ? std::min(T, max_n) : T;
+            std::vector<std::vector<int>> oo;
+            std::vector<std::vector<float>> cc;
+            const bool ok = dsp2_run_draft(&si, &y, 1, B_run, oo, cc, err, true, dq_temp, dq_top_p, dq_top_k,
+                                           dq_min_p, dq_seed, dq_counter, nullptr);
+            if (!ok) return false;
+            out = std::move(oo[0]);
+            conf = std::move(cc[0]);
+            return true;
+        }
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -28836,6 +29968,17 @@ struct Model::Impl {
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
+        if (g.dsp2.active) {
+            const int B_run = n > 0 ? std::min(g.d_block, kWin / n) : 0;
+            if (sqs.empty() || n < 2 || n > dsp2::kMaxBlock || B_run < 1 || dump_d != nullptr || lend_broken)
+                return false;
+            for (int c = 0; c < n; ++c) {
+                if (sv[c] < 0 || sv[c] >= (int) sqs.size() || seq_pos(sv[c]) + B_run > o.max_context) return false;
+                for (int u = 0; u < c; ++u)
+                    if (sv[u] == sv[c]) return false;
+            }
+            return true;
+        }
         const int T = g.d_block;
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > 2 * kWin ||
             dump_d != nullptr || lend_broken)
@@ -28861,7 +30004,10 @@ struct Model::Impl {
         seq_park();   // (every conversation's position in sqs)
         if (phase_timer.on) phase_timer.stamp_extra(kExDraft, false, devs[(size_t) d_dev].st);
         const unsigned sq0 = seq_issued;   // (as draft_'s caller: the window's own seqs, recovered on failure)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err, sample);
+        const bool ok = g.dsp2.active
+                            ? dsp2_run_draft(sv, ys, n, std::min(g.d_block, kWin / n), out, conf, err,
+                                             false, 0.0f, 1.0f, 0, 0.0f, 0, 0, sample)
+                            : draft_multi_(sv, ys, n, out, conf, err, sample);
         if (!ok) lane_recover_after(sq0);
         if (phase_timer.on) phase_timer.stamp_extra(kExDraft, true, devs[(size_t) d_dev].st);
         seq_unpark();
@@ -31841,6 +32987,12 @@ struct Model::Impl {
                         }
                         set_flag_dma(ix_grp.ix_ack[isl] + (size_t) mi * 32, iseq, s);
                     }
+                    if (g.dsp2.active && mi == 0 && l.dev == head_dev &&
+                        (l.il == g.dsp2.aux_index_layer || l.il == g.dsp2.index_layer)) {
+                        const int nv = std::min(512, (int) ((p0 + T) / R));
+                        int32_t* dst = (l.il == g.dsp2.aux_index_layer) ? dsp2_sc.c_l32 : dsp2_sc.c_l36;
+                        dsp2::launch_capture_topk_pad_one(c.topk + (size_t) (T - 1) * topk_stride(), nv, 512, dst, s);
+                    }
                 }
             }
             if (l.kv_src) {
@@ -33319,6 +34471,12 @@ struct Model::Impl {
                 }
                 const bool kvo = run.kv_only(k, il);
                 if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, il)) return false;
+                if (last_k && g.dsp2.active && il == g.nl - 1 && !kvo) {
+                    const int nr = std::min(T, dsp2::kChunkTapCap);
+                    dsp2_c_rows = nr;
+                    hc_pre_norm(c.h + (size_t) (T - nr) * H * D, c.pre + (size_t) (T - nr) * 8, d.norm_w, D, H, nr,
+                                g.eps, dsp2_sc.c_hl40, s);
+                }
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
                 if (!last_l) {   // the chunk's state kept for the next layer
@@ -34229,6 +35387,12 @@ struct Model::Impl {
                     const int t0 = T - n_logits;
                     hc_pre_norm(c.h + (size_t) t0 * H * D, c.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, s);
                     if (!head_share(d, d.mi, d.x, n_logits, err)) return false;
+                }
+                if (last_k && g.dsp2.active && di == head_dev && d.mi == 0) {
+                    const int nr = std::min(T, dsp2::kChunkTapCap);
+                    dsp2_c_rows = nr;
+                    hc_pre_norm(c.h + (size_t) (T - nr) * H * D, c.pre + (size_t) (T - nr) * 8, d.norm_w, D, H, nr,
+                                g.eps, dsp2_sc.c_hl40, s);
                 }
             }
         }
@@ -37462,7 +38626,10 @@ struct Model::Impl {
         const bool kv_only = fp.skip >= 0 && cut_kl >= k1;
         const int nr = std::min(T_last, tap_cap);
         const double trc_warm = now_ms();
-        if (run_end && took == n && !kv_only && !part_run && !seed_drafter(next_pos - nr, nr, 0, err)) return false;
+        if (run_end && took == n && !kv_only && !part_run &&
+            !(g.dsp2.active ? dsp2_commit_rows(sqs.empty() ? 0 : sq_bound, next_pos - nr, 0, nr, true, err)
+                            : seed_drafter(next_pos - nr, nr, 0, err)))
+            return false;
         const double trc_seed = now_ms();
         // Stage feed_marks' restore points and feed_mark's checkpoint into local temporaries before publishing
         // position, token history, or checkpoints, so any late failure rolls back without exposing partial state.
@@ -38673,6 +39840,10 @@ struct Model::Impl {
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
             if (!layer(l, 0, p0, T, wplan, err)) return false;
+            if (g.dsp2.active && il == g.nl - 1 && l.dev == head_dev) {
+                Dev& hd = devs[(size_t) head_dev];
+                hc_pre_norm(hd.h, hd.pre, hd.norm_w, D, H, T, g.eps, dsp2_sc.h_l40, hd.st);
+            }
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
                 Dev& dd = devs[(size_t) l.dev];
                 std::vector<float> hv((size_t) T * H * D);
@@ -40002,6 +41173,9 @@ struct Model::Impl {
                 if (dbg) std::fprintf(stderr, "ds4: dev%d run_dev layer %d FAILED win=%u\n", di, il, wp.win);
                 return false;
             }
+            if (g.dsp2.active && il == g.nl - 1 && di == head_dev && mi == 0) {
+                hc_pre_norm(d.h, d.pre, d.norm_w, g.dim, g.hc, T, g.eps, dsp2_sc.h_l40, s);
+            }
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
@@ -40285,23 +41459,12 @@ struct Model::Impl {
                                         (int) cand_stride(), s);
                         }
                         topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
-                        if (topk_check) {   // (into cand_r's rows past the window's: scratch here)
-                            const size_t nw = (size_t) T * topk_stride();
-                            std::vector<int> tkc_a(nw), tkc_b(nw);
-                            CK(cudaMemcpyAsync(tkc_a.data(), topk_r, nw * 4, cudaMemcpyDeviceToHost, s));
-                            topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s);
-                            CK(cudaMemcpyAsync(tkc_b.data(), topk_r, nw * 4, cudaMemcpyDeviceToHost, s));
-                            CK(cudaStreamSynchronize(s));
-                            bool bad = false;
-                            for (int t = 0; t < T; ++t)
-                                bad = bad || std::memcmp(tkc_a.data() + (size_t) t * topk_stride(),
-                                                         tkc_b.data() + (size_t) t * topk_stride(), (size_t) lim.k[t] * 4) != 0;
-                            if (bad) ++tkc_bad;
-                            const long long nc = ++tkc_calls;
-                            if (nc % 256 == 0 || bad)
-                                std::fprintf(stderr, "topk check: %lld calls, %lld differed (layer %d, n %d)\n", nc,
-                                             tkc_bad.load(), l.il, lim.n[0]);
-                        }
+                    }
+                    if (g.dsp2.active && mi == 0 && (l.il == g.dsp2.aux_index_layer || l.il == g.dsp2.index_layer)) {
+                        int32_t* dst = (l.il == g.dsp2.aux_index_layer ? dsp2_sc.l32_topk : dsp2_sc.l36_topk) + (size_t) r0 * 512;
+                        for (int t = 0; t < T; ++t)
+                            dsp2::launch_capture_topk_pad_one(topk_r + (size_t) t * topk_stride(),
+                                                              std::min(512, lim.k[t]), 512, dst + (size_t) t * 512, s);
                     }
                 }
             }
@@ -40390,7 +41553,7 @@ struct Model::Impl {
                   const void* ckv, int ckv_fmt, std::string& err) {
         cudaStream_t s = d.st;
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
-        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        const float* freqs = (l.ratio || (l.mtp && g.dsp2.active)) ? d.freqs_comp : d.freqs_win;
         float* q = d.q;
         int* topk_r = d.topk;
         float* o_r = d.o;
@@ -40429,7 +41592,7 @@ struct Model::Impl {
                    std::string& err, int snap = 0) {
         cudaStream_t s = d.st;
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
-        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        const float* freqs = (l.ratio || (l.mtp && g.dsp2.active)) ? d.freqs_comp : d.freqs_win;
         float* q = d.q + (size_t) r0 * HQ;
         float* kvr = d.kvr + (size_t) r0 * HD;
         int* topk_r = d.topk + (size_t) r0 * topk_stride();
@@ -40531,9 +41694,21 @@ struct Model::Impl {
                                  (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                       : T >= (attn_wmma_dec >= 2 ? 1 : 2));
             const int sp_mode = wmma_ok ? kAttnWmma : 0;
-            sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
-                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr,
-                        (!ttree && fin_fold) ? &fo : nullptr, &fd);
+            if (l.mtp && g.dsp2.active && dsp2_in_draft) {
+                const int st_idx = l.il - g.nl;
+                dsp2::launch_shared_kv_mqa(q, dsp2_swa_ptrs_d[st_idx] + snap,
+                                           dsp2_sc.glob_kv + (size_t) snap * g.dsp2.sparse_topk * HD,
+                                           dsp2_sc.sparse_batch + (size_t) snap * g.dsp2.sparse_topk,
+                                           d.ext + (size_t) g.win * HD, T, l.sink, dsp2_sc.anchor_pos_d + snap,
+                                           1, T, g.win, g.dsp2.sparse_topk, NHL, HD,
+                                           1.0f / std::sqrt((float) HD),
+                                           dsp2_sc.mqa_part_o, dsp2_sc.mqa_part_m, dsp2_sc.mqa_part_l, 8,
+                                           o_r, s);
+            } else {
+                sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
+                            1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr,
+                            (!ttree && fin_fold) ? &fo : nullptr, &fd);
+            }
             if (ttree) {
                 FinishRows fp{};
                 for (int t = 0; t < T; ++t) fp.pos[t] = (int) (p0 + tspec.depth[t]);
@@ -40624,6 +41799,12 @@ struct Model::Impl {
             }
             topk(d.scores, ss, T, lim, nullptr, 0, 1, d.topk, (int) topk_stride(), s, &d.tks);
         }
+        if (g.dsp2.active && mi == 0 && (l.il == g.dsp2.aux_index_layer || l.il == g.dsp2.index_layer)) {
+            int32_t* dst = (l.il == g.dsp2.aux_index_layer) ? dsp2_sc.l32_topk : dsp2_sc.l36_topk;
+            for (int t = 0; t < T; ++t)
+                dsp2::launch_capture_topk_pad_one(d.topk + (size_t) t * topk_stride(),
+                                                  std::min(512, lim.k[t]), 512, dst + (size_t) t * 512, s);
+        }
         return true;
     }
     bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err) {
@@ -40631,7 +41812,7 @@ struct Model::Impl {
         Dev& d = devs[(size_t) l.dev];
         cudaStream_t s = d.st;
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD, T = mp.T, ts = (int) topk_stride();
-        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        const float* freqs = (l.ratio || (l.mtp && g.dsp2.active)) ? d.freqs_comp : d.freqs_win;
         RingRuns rr;
         rr.runs = mp.nrun;
         for (int k = 0; k < mp.nrun; ++k) {
@@ -40706,8 +41887,24 @@ struct Model::Impl {
                 io.base[t] = u.e0 + g.win;
                 io.n[t] = u.n;
             }
-            iota_rows_at(d.topk, T, io, ts, s);
-            sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
+            if (l.mtp && g.dsp2.active && dsp2_in_draft) {
+                const int st_idx = l.il - g.nl;
+                for (int k = 0; k < mp.nrun; ++k) {
+                    const MaRun& u = mp.run[k];
+                    dsp2::launch_shared_kv_mqa(d.q + (size_t) u.r0 * HQ,
+                                               dsp2_swa_ptrs_d[st_idx] + k,
+                                               dsp2_sc.glob_kv + (size_t) k * g.dsp2.sparse_topk * HD,
+                                               dsp2_sc.sparse_batch + (size_t) k * g.dsp2.sparse_topk,
+                                               d.mext + (size_t) (u.e0 + g.win) * HD, u.n,
+                                               l.sink, dsp2_sc.anchor_pos_d + k,
+                                               1, u.n, g.win, g.dsp2.sparse_topk, NHL, HD, scale,
+                                               dsp2_sc.mqa_part_o, dsp2_sc.mqa_part_m, dsp2_sc.mqa_part_l, 8,
+                                               d.o + (size_t) u.r0 * HQ, s);
+                }
+            } else {
+                iota_rows_at(d.topk, T, io, ts, s);
+                sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
+            }
         } else {
             // a run's class: the kernels sparse_attn takes for it - the few-queries path for one query (1) or a few
             // (2), else (0) the packed kernel, which keeps its own launch
@@ -40851,7 +42048,7 @@ struct Model::Impl {
         unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
-        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        const float* freqs = (l.ratio || (l.mtp && g.dsp2.active)) ? d.freqs_comp : d.freqs_win;
         // (DS4_MULTI_ATTN: a multi step's rows' attention in one launch a step - attn_multi - where each conversation's
         //  rows are one run)
         const bool ma =
@@ -41058,6 +42255,12 @@ struct Model::Impl {
         ablate(d, d.ao, T, wp, s, mi);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        if (l.mtp && g.dsp2.active && dsp2_in_draft) {
+            const int st_idx = l.il - g.nl;
+            if (st_idx == 1 || st_idx == 2) {
+                if (!dsp2_spine_hop(l, d, st_idx - 1, T, err)) return false;
+            }
+        }
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);
         if (pt_layer) phase_timer.stamp_layer(l.il, kPhAttnEnd, s);
@@ -43308,6 +44511,7 @@ int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
 bool Model::has_drafter() const { return p_->g.n_mtp > 0; }
+bool Model::is_dspine2() const { return p_->g.dsp2.active; }
 const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
 int Model::seq_count() const { return p_->seq_count(); }
 void Model::seq_bind(int s) { p_->seq_bind(s); }

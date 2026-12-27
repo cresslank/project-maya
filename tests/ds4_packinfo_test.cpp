@@ -258,6 +258,31 @@ int main() {
         expect(rc == 2 && has(out, "geometry the engine does not cover") && has(out, "engram.bin is not in the pack"),
                "head_dim 256, no engram.bin: cannot load\n" + out);
     }
+    {   // DSpine2 drafter: clean pass with markov_rank 0 and no markov_head, and fails when a required bridge tensor is missing
+        Pack p(base / "i");
+        p.kv["drafter_arch"] = "dspine2";
+        p.kv["dspark_block_size"] = "8";
+        p.kv["dspark_markov_rank"] = "0";
+        p.standard();
+        const char* req[] = {
+            "aux_hidden_fusion.down.weight", "aux_hidden_fusion.gate.weight", "aux_hidden_fusion.up.weight",
+            "mtp.0.mtp_fusion.eh_proj.weight", "mtp.0.slot_conv.slot_embed", "mtp.0.ctx_slot_init.down.weight",
+            "selected_prefix_bridge.spine_pfx_q.weight", "selected_prefix_bridge.tail_gate_proj.weight",
+            "selected_prefix_bridge.tail_up_proj.weight", "selected_prefix_bridge.tail_down_proj.weight",
+        };
+        for (const char* rn : req) p.t.push_back({rn, "Q8_0", 256 * 256 / 32 * 34, {256, 256}});
+        p.t.push_back({"selected_prefix_bridge.core_ids", "I32", 64 * 4, {64}});
+        p.t.push_back({"selected_prefix_bridge.fp32_controls.tail_scales", "F32", 3 * 4, {3}});
+        p.write();
+        int rc = run(p, out);
+        expect(rc == 0 && has(out, "the DSpine2 drafter: 1 blocks") && !has(out, "WARNING"),
+               "DSpine2 healthy pack: 0 and no warnings\n" + out);
+        p.t.pop_back();
+        p.write();
+        rc = run(p, out);
+        expect(rc == 2 && has(out, "DSpine2 missing required tensor: selected_prefix_bridge.fp32_controls.tail_scales"),
+               "DSpine2 missing bridge tensor: 2\n" + out);
+    }
     std::error_code ec;
     fs::remove_all(base, ec);
     if (fails == 0) std::printf("ds4_packinfo_test: all passed\n");

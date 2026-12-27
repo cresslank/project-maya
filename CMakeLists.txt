@@ -593,7 +593,7 @@ if(MAYA_ENABLE_SYCL)
     endforeach()
   endif()
   # (the kernel files the engine and its tests share)
-  maya_glm_sycl_sources(_ds4_sycl_k ds4/ds4_kernels.cu ds4/ds4_gguf.cu ds4/ds4_iq.cu ds4/ds4_lt.cu
+  maya_glm_sycl_sources(_ds4_sycl_k ds4/ds4_kernels.cu ds4/ds4_dspine2.cu ds4/ds4_gguf.cu ds4/ds4_iq.cu ds4/ds4_lt.cu
                         kernels/cuda/exl3.cu kernels/cuda/exl3_legacy.cu)
   add_library(ds4_sycl_kern OBJECT EXCLUDE_FROM_ALL ${_ds4_sycl_k})
   target_link_libraries(ds4_sycl_kern PRIVATE ds4_sycl_base)
@@ -1538,7 +1538,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # libraries (src/ds4)
   # (CUDA, or HIP through include/maya/hip_compat as the GLM engine; Linux and Windows)
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-    add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
+    add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_dspine2.cu
+                              src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_fitq_cpu.cpp src/ds4/ds4_lane_parity.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
@@ -1792,6 +1793,18 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(ds4_dice_gpu_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
     add_test(NAME ds4_dice_gpu_test COMMAND ds4_dice_gpu_test)
     set_tests_properties(ds4_dice_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # DS4 DSpine2 kernel parity test (model-free synthetic GPU test against host reference)
+    add_executable(ds4_dspine2_test tests/ds4_dspine2_test.cu src/ds4/ds4_dspine2.cu src/ds4/ds4_kernels.cu
+                                    src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
+                                    src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_host_ar.cpp)
+    target_include_directories(ds4_dspine2_test PRIVATE ${_maya_gpu_include_directories} include src/ds4 third_party/ggml)
+    target_link_libraries(ds4_dspine2_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+    if(TARGET maya_ds4_sm120a)
+      target_link_libraries(ds4_dspine2_test PRIVATE maya_ds4_sm120a)
+      target_compile_definitions(ds4_dspine2_test PRIVATE MAYA_DS4_HAS_SM120A=1)
+    endif()
+    add_test(NAME ds4_dspine2_test COMMAND ds4_dspine2_test)
+    set_tests_properties(ds4_dspine2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     if(NOT MAYA_USE_HIP)
         add_executable(ds4_kv_vmm_test src/ds4/ds4_kv_vmm_test.cpp)
         target_include_directories(ds4_kv_vmm_test PRIVATE ${_maya_gpu_include_directories} include src/ds4)
