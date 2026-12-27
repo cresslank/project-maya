@@ -387,6 +387,58 @@ int main() {
         }
     }
 
+    // RDMA bulk wire serialization & validation
+    {
+        RdmaBulkSetupWire sw{1, 2ull << 20, 512u << 10, 2};
+        Writer w;
+        CHECK(write_rdma_bulk_setup(w, sw));
+        Reader r(w.b);
+        RdmaBulkSetupWire sg{};
+        CHECK(read_rdma_bulk_setup(r, sg) && !r.bad && r.at == r.n);
+        CHECK(sg.version == 1 && sg.slot_bytes == (2ull << 20) && sg.seg_bytes == (512u << 10) && sg.n_slots == 2);
+
+        RdmaBulkSetupWire bad_sw = sw;
+        bad_sw.n_slots = 3;
+        Writer bw;
+        CHECK(!write_rdma_bulk_setup(bw, bad_sw));
+        bad_sw = sw;
+        bad_sw.seg_bytes = 512u << 20;
+        CHECK(!write_rdma_bulk_setup(bw, bad_sw));
+
+        RdmaBulkReplyWire rw{};
+        rw.version = 1;
+        rw.slot_bytes = 1ull << 20;
+        rw.seg_bytes = 512u << 10;
+        rw.n_segs = 2;
+        rw.addr[0] = 0x7f1000000000ull;
+        rw.addr[1] = 0x7f1000200000ull;
+        rw.rkeys[0] = {0x1111u, 0x2222u};
+        rw.rkeys[1] = {0x3333u, 0x4444u};
+        Writer wr;
+        CHECK(write_rdma_bulk_reply(wr, rw));
+        Reader rr(wr.b);
+        RdmaBulkReplyWire rg{};
+        CHECK(read_rdma_bulk_reply(rr, rg) && !rr.bad && rr.at == rr.n);
+        CHECK(rg.n_segs == 2 && rg.addr[0] == rw.addr[0] && rg.addr[1] == rw.addr[1]);
+        CHECK(rg.rkeys[0] == rw.rkeys[0] && rg.rkeys[1] == rw.rkeys[1]);
+
+        RdmaBulkReplyWire bad_rw = rw;
+        bad_rw.rkeys[1][0] = 0;
+        Writer brw;
+        CHECK(!write_rdma_bulk_reply(brw, bad_rw));
+
+        RdmaBulkChunkMeta cm{1, 7654321ull, 42ull};
+        Writer wc;
+        CHECK(write_rdma_bulk_chunk_meta(wc, cm));
+        Reader rc(wc.b);
+        RdmaBulkChunkMeta cg{};
+        CHECK(read_rdma_bulk_chunk_meta(rc, cg) && !rc.bad && rc.at == rc.n);
+        CHECK(cg.slot == 1 && cg.raw_bytes == 7654321ull && cg.gen == 42ull);
+        RdmaBulkChunkMeta bad_cm{2, 100ull, 0ull};
+        Writer bwc;
+        CHECK(!write_rdma_bulk_chunk_meta(bwc, bad_cm));
+    }
+
     // TCP loopback kRdmaInit graceful fallback (kAuto) and hard failure (kRequire).
     {
         unsetenv("MAYA_POOL_BIND");
@@ -482,7 +534,87 @@ int main() {
             std::vector<uint8_t> rx;
             bool rok = part.recv_frame(op, rx) && op == kWin && rx.size() == (1u << 20) && rx[0] == 0xa5;
             s2.join();
-            srv_ok = rok;
+            if (!rok) {
+                serr = "full-duplex mismatch";
+                return;
+            }
+            // Zero-copy bulk kChunk loopback (2 x 1 MiB slots, 512 KiB segments)
+            std::vector<uint8_t> sreq;
+            if (!part.recv_frame(op, sreq) || op != kRdmaBulkSetup) {
+                serr = "expected kRdmaBulkSetup";
+                return;
+            }
+            Reader sr(sreq);
+            RdmaBulkSetupWire sw{};
+            if (!read_rdma_bulk_setup(sr, sw) || sr.at != sr.n) {
+                serr = "bad kRdmaBulkSetup";
+                return;
+            }
+            void *rs0 = nullptr, *rs1 = nullptr;
+            if (::posix_memalign(&rs0, 4096, (size_t) sw.slot_bytes) != 0 ||
+                ::posix_memalign(&rs1, 4096, (size_t) sw.slot_bytes) != 0) {
+                std::free(rs0); std::free(rs1);
+                serr = "bulk rx alloc failed";
+                return;
+            }
+            std::memset(rs0, 0, (size_t) sw.slot_bytes);
+            std::memset(rs1, 0, (size_t) sw.slot_bytes);
+            RdmaBulkReplyWire rw{};
+            if (!part.register_rdma_bulk_slots(rs0, rs1, (size_t) sw.slot_bytes, (size_t) sw.seg_bytes, true, &rw, serr)) {
+                std::free(rs0); std::free(rs1);
+                return;
+            }
+            Writer repw;
+            if (!write_rdma_bulk_reply(repw, rw) || !part.send_frame(kReply, repw.b.data(), repw.b.size())) {
+                part.clear_rdma_bulk_slots();
+                std::free(rs0); std::free(rs1);
+                serr = "bulk reply failed";
+                return;
+            }
+            uint8_t* rslots[2] = {(uint8_t*) rs0, (uint8_t*) rs1};
+            bool bulk_ok = true;
+            for (int iter = 0; iter < 4; ++iter) {
+                std::vector<uint8_t> bmsg;
+                if (!part.recv_frame(op, bmsg) || op != kChunkBulk) {
+                    serr = "expected kChunkBulk";
+                    bulk_ok = false;
+                    break;
+                }
+                Reader br(bmsg);
+                RdmaBulkChunkMeta meta{};
+                if (!read_rdma_bulk_chunk_meta(br, meta)) {
+                    serr = "bad kChunkBulk meta";
+                    bulk_ok = false;
+                    break;
+                }
+                const uint32_t tag = br.get<uint32_t>();
+                if (br.bad || br.at != br.n || tag != (uint32_t) (0xB000 + iter)) {
+                    serr = "kChunkBulk hdr mismatch";
+                    bulk_ok = false;
+                    break;
+                }
+                const uint8_t* p = rslots[meta.slot];
+                const uint8_t expect0 = (uint8_t) (0x30 + iter);
+                const uint8_t expect_mid = (uint8_t) (0x70 + iter);
+                const uint8_t expect_end = (uint8_t) (0xA0 + iter);
+                if (meta.raw_bytes != (size_t) sw.slot_bytes || p[0] != expect0 ||
+                    p[(size_t) sw.seg_bytes] != expect_mid || p[(size_t) sw.slot_bytes - 1] != expect_end) {
+                    serr = "kChunkBulk payload mismatch";
+                    bulk_ok = false;
+                    break;
+                }
+                if (!part.release_rdma_bulk_slot(meta.slot, meta.gen + 1, serr)) {
+                    bulk_ok = false;
+                    break;
+                }
+            }
+            // Interleaved normal frame after bulk chunks
+            std::vector<uint8_t> tail;
+            const bool tail_ok = part.recv_frame(op, tail) && op == kHello && tail.size() == 4 && tail[0] == 0x42;
+            part.clear_rdma_bulk_slots();
+            std::free(rs0);
+            std::free(rs1);
+            srv_ok = bulk_ok && tail_ok;
         });
         CHECK(front.connect("127.0.0.1", port, 2000, err));
         double rtt_ms = 0;
@@ -509,6 +641,39 @@ int main() {
         CHECK(front.recv_frame(op, rx) && op == kReply && rx.size() == (1u << 20) && rx[0] == 0x5a);
         f2.join();
         CHECK(f2_ok);
+        // Front side of zero-copy bulk kChunk loopback test
+        {
+            const size_t slot_b = 1ull << 20;
+            const size_t seg_b = 512ull << 10;
+            void *fs0 = nullptr, *fs1 = nullptr;
+            CHECK(::posix_memalign(&fs0, 4096, slot_b) == 0);
+            CHECK(::posix_memalign(&fs1, 4096, slot_b) == 0);
+            CHECK(front.register_rdma_bulk_slots(fs0, fs1, slot_b, seg_b, false, nullptr, err));
+            Writer sw;
+            CHECK(write_rdma_bulk_setup(sw, RdmaBulkSetupWire{1, (uint64_t) slot_b, (uint32_t) seg_b, 2}));
+            CHECK(front.send_frame(kRdmaBulkSetup, sw.b.data(), sw.b.size()));
+            std::vector<uint8_t> rrep;
+            CHECK(front.recv_frame(op, rrep) && op == kReply);
+            Reader rr(rrep);
+            RdmaBulkReplyWire rw{};
+            CHECK(read_rdma_bulk_reply(rr, rw) && rr.at == rr.n);
+            CHECK(front.connect_rdma_bulk_remote(rw, err));
+            uint8_t* fslots[2] = {(uint8_t*) fs0, (uint8_t*) fs1};
+            uint64_t gen[2] = {0, 0};
+            for (int iter = 0; iter < 4; ++iter) {
+                const int sl = iter & 1;
+                fslots[sl][0] = (uint8_t) (0x30 + iter);
+                fslots[sl][seg_b] = (uint8_t) (0x70 + iter);
+                fslots[sl][slot_b - 1] = (uint8_t) (0xA0 + iter);
+                const uint32_t tag = (uint32_t) (0xB000 + iter);
+                CHECK(front.send_bulk_chunk(kChunkBulk, sl, slot_b, gen[sl]++, &tag, sizeof(tag)));
+            }
+            const std::vector<uint8_t> tail{0x42, 0x43, 0x44, 0x45};
+            CHECK(front.send_frame(kHello, tail.data(), tail.size()));
+            front.clear_rdma_bulk_slots();
+            std::free(fs0);
+            std::free(fs1);
+        }
         srv.join();
         CHECK(srv_ok);
         // Verify close() wakes blocked recv_frame promptly.

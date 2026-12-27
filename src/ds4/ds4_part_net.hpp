@@ -49,8 +49,10 @@ enum Op : uint32_t {
     kCopyPrefix = 28,
     kFeedRagged = 29,
     kStepBatch = 30, // 2-micro-batch compound RPC: step_runs + verify/sample + optional next-round predrafts
-    kRdmaInit = 31,  // bootstrap RoCEv2 RC QPs over the existing TCP/SSH control connection
-    kRdmaReady = 32, // RDMA ping sent over the newly connected QPs before switching traffic
+    kRdmaInit = 31,      // bootstrap RoCEv2 RC QPs over the existing TCP/SSH control connection
+    kRdmaReady = 32,     // RDMA ping sent over the newly connected QPs before switching traffic
+    kRdmaBulkSetup = 33, // negotiate segmented zero-copy bulk RDMA_WRITE slots for kChunk
+    kChunkBulk = 34,     // kChunk control header ordered strictly after bulk RDMA_WRITEs on tx_qp
     kReply = 100,
 };
 
@@ -73,6 +75,14 @@ public:
     void set_timeout(int ms);
     bool upgrade_rdma_front(std::string& err, bool required, double* rtt_ms = nullptr);
     bool handle_rdma_init_part(const std::vector<uint8_t>& payload, std::string& info_or_err, bool& upgraded);
+    uint64_t rdma_avail_memlock_bytes() const;
+    bool register_rdma_bulk_slots(void* s0, void* s1, size_t slot_bytes, size_t seg_bytes,
+                                  bool remote_write, RdmaBulkReplyWire* out_wire, std::string& err);
+    bool connect_rdma_bulk_remote(const RdmaBulkReplyWire& remote, std::string& err);
+    void clear_rdma_bulk_slots();
+    bool send_bulk_chunk(uint32_t op, int slot, size_t raw_bytes, uint64_t gen,
+                         const void* hdr, size_t hdr_len);
+    bool release_rdma_bulk_slot(int slot, uint64_t next_gen, std::string& err);
     bool send_frame(uint32_t op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0,
                     const void* c = nullptr, size_t nc = 0);
     // a frame's header, then its payload into `out` (resized)
@@ -150,6 +160,7 @@ struct Reader {
     size_t n = 0, at = 0;
     bool bad = false;
     Reader(const std::vector<uint8_t>& v) : p(v.data()), n(v.size()) {}
+    Reader(const uint8_t* ptr, size_t len) : p(ptr), n(len) {}
     template <class T> T get() {
         T v{};
         if (at + sizeof(T) > n) {
