@@ -1,14 +1,15 @@
-// src/ds4/ds4_part_impl.inc - inside Model::Impl: the pool.  Two PCs run one model: the front (the PC the server
-// talks to) runs the trunk's layers [0, K), the part server the layers [K, nl), the head, the sampling and the DSpark
-// drafter.  Every window's and chunk's rows leaving layer K - 1 (the hand-off a layer split passes between GPUs: the
-// streams, pre, the index picks and the candidates, F32 as computed - bit for bit what the next layer would read on
-// one PC) go to the part with the new rows of the KV sources its layers read; the part sends back what the front needs
-// (a sampled token, a verify's verdict and the next round's drafts).  Each side keeps its own layers' state; every
-// call that changes the state (windows, runs of chunks, a verify's undo, checkpoints, restore points, reset) is made on
-// both, in order, so the two halves always hold the same positions.  A link that fails or times out: the front drops
-// it, reads the conversation again through all its layers (it keeps the whole model) and finishes the request alone.
+// src/ds4/ds4_part_impl.inc - inside Model::Impl: the pool (protocol v3).  Two PCs run one model: the front (the PC the
+// server talks to) runs the trunk's layers [0, K), the part server the layers [K, nl), the head, the sampling and the
+// DSpark drafter.  Every window's, multi-seq step's, and chunk's rows leaving layer K - 1 (the hand-off a layer split
+// passes between GPUs: the streams, pre, the index picks and the candidates, F32 as computed - bit for bit what the next
+// layer would read on one PC) go to the part with the new rows of the KV sources its layers read; the part sends back
+// what the front needs (sampled tokens, verify verdicts, logprobs, and next-round predrafts).  Each side keeps its own
+// layers' state; every call that changes the state is made on both, in order, so the two halves always hold the same
+// positions.  A link that fails or times out: the front drops it, reads the conversation again through all its layers
+// (it keeps the whole model) and finishes the request alone.
 //
-// One conversation (--parallel 1); no pictures, no slots and no log-probabilities through the link (each falls back).
+// Protocol v3 supports --parallel 1..8, vision (vl_mask/vl_words), logprobs, slots (DS4SLOT2-compatible), prefix clone,
+// ragged prefill, and 2-micro-batch cross-host speculative pipelining (MAYA_POOL_PIPE=1, kStepBatch).
 
 // ---- state
 int part_lo = 0, part_hi = 1 << 30;   // the trunk layers this process runs now (a front with a live link: [0, K))
@@ -20,7 +21,7 @@ int part_port = 0, part_k = 0;
 bool part_failed = false;   // a front: the link failed under the last call
 bool part_pending = false;  // a front: the link failed between calls - the conversation must be read again here
 bool front_dead = false;    // a MAYA_MIXED_FRONT front whose link failed: it cannot go on (broken(): the engine ends)
-bool part_defer = false;    // a front: forward() keeps its window's frame in part_w (verify sends it)
+bool part_defer = false;    // a front: forward()/step_runs() keeps its frame in part_w (verify / kStepBatch sends it)
 int part_timeout_ms = 20000;
 part::Writer part_w;
 double part_net_ms = 0, part_wait_ms = 0, part_local_ms = 0;   // a front: time sending; waiting for replies; own layers
@@ -29,6 +30,9 @@ double part_busy_ms = 0;     // a part: its time on the calls since its last ans
 double part_busy_total = 0;
 int64_t part_waits = 0, part_pre_hits = 0;
 int64_t part_rounds = 0, part_tx_bytes = 0;
+int64_t part_pipe_batches = 0, part_pipe_items = 0;
+int64_t part_cur_chunk_p0 = 0;
+uint32_t part_cur_vl_win = 0;
 // DS4_POOL_PROF (a part server): every step of a call waits for the GPU and adds its time to a slot; the session's end
 // prints them (the waits cost a little - for measuring only)
 bool pp_on = false;
@@ -85,11 +89,12 @@ static bool part_trace() {   // MAYA_MIXED_TRACE=1: a line a prompt run on each 
     static const bool on = std::getenv("MAYA_MIXED_TRACE") != nullptr && std::atoi(std::getenv("MAYA_MIXED_TRACE")) != 0;
     return on;
 }
-// a part server's input: the frame being read, its sources' rows and its hand-off rows
+// a part server's input: the frame being read, its sources' rows, hand-off rows, front taps, and vision mask words
 struct PartRows {
     std::vector<uint8_t> buf;
     struct S {
         int sidx;
+        int seq;            // -1: bound single-seq (sr.ckv/sr.ik); >= 0: sqs[seq].ckv/ik
         int64_t g_first;
         int ng;
         const uint8_t *ckv, *ik;
@@ -100,6 +105,7 @@ struct PartRows {
     };
     std::vector<S> src;
     std::vector<Tap> taps;
+    std::vector<uint32_t> vl_words;
     int tap_nr = 0;
     const uint8_t* hand = nullptr;
     int T = 0, r0 = 0;   // the hand-off's rows: [r0, T) of the window / chunk
@@ -140,9 +146,25 @@ struct PreDraft {
     std::vector<int> d;
     std::vector<float> c;
 } part_pre;
+// 2-micro-batch cross-host speculative pipeline state (front side)
+struct PoolPipeState {
+    int inflight_slot = -1;   // -1: none; 0 or 1: frame sent, awaiting reply
+    bool pending[2] = {false, false};
+    part::Writer pending_w[2];
+    bool spec[2] = {false, false};
+    std::vector<Model::PoolBatchItem> items[2];
+    double submit_ms[2] = {0, 0};
+} ppipe;
 
 // ---- common
 bool away(int il) const { return il < g.nl && (il < part_lo || il >= part_hi); }
+bool part_layer_on_part(const Layer& l) const {
+    if (part_srv) return !away(l.il) || (l.il >= g.nl && l.mtp);
+    return l.il >= part_hi || (l.il >= g.nl && l.mtp);
+}
+bool part_layer_on_front(const Layer& l) const {
+    return l.il < part_hi && !(l.il >= g.nl && l.mtp);
+}
 // a part server leaves the front's layers' dense weights on disk (~5 GB of VRAM for experts; MAYA_POOL_SKIP_DENSE=0:
 // loads them)
 static bool part_skip_dense() {
@@ -172,8 +194,10 @@ void part_src_rows(int s, int64_t p0, int T, int64_t& g_first, int& ng) const {
     g_first = p0 / sr.ratio;
     ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
 }
-// the header of a rows block (sources, then the hand-off of T rows or none, then front taps) and its raw bytes
-size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0, int tap_nr = 0) const {
+// the header of a rows block (sources, then the hand-off of T rows or none, then front taps, then vl_words) and its
+// raw bytes
+size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0, int tap_nr = 0,
+                     const std::vector<uint32_t>* vl_words = nullptr) const {
     size_t raw = 0;
     w.put<uint32_t>((uint32_t) part_srcs.size());
     for (const PartSrc& ps : part_srcs) {
@@ -183,6 +207,7 @@ size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int
         part_src_rows(ps.sidx, p0, T, gf, ng);
         const bool hc = sr.ckv[(size_t) dev] != nullptr, hi = sr.ik[(size_t) dev] != nullptr;
         w.put<int32_t>(ps.sidx);
+        w.put<int32_t>(-1);   // single-seq
         w.put<int64_t>(gf);
         w.put<int32_t>(ng);
         w.put<uint8_t>(hc ? 1 : 0);
@@ -191,21 +216,25 @@ size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int
     }
     w.put<int32_t>(hand ? T : 0);
     w.put<int32_t>(hand ? r0 : 0);
-    if (hand) raw += (size_t) (T - r0) * part_hand_row();
     const uint32_t nt_send = tap_nr > 0 ? (uint32_t) part_front_taps.size() : 0u;
     w.put<uint32_t>(nt_send);
     w.put<int32_t>(nt_send > 0 ? tap_nr : 0);
     for (uint32_t i = 0; i < nt_send; ++i) w.put<int32_t>(part_front_taps[i]);
+    const uint32_t nvl = vl_words != nullptr ? (uint32_t) vl_words->size() : 0u;
+    w.put<uint32_t>(nvl);
+    for (uint32_t i = 0; i < nvl; ++i) w.put<uint32_t>((*vl_words)[i]);
+    if (hand) raw += (size_t) (T - r0) * part_hand_row();
     if (nt_send > 0) raw += (size_t) nt_send * (size_t) tap_nr * (size_t) g.dim * sizeof(float);
     return raw;
 }
-void part_taps_pack(uint8_t* dst, int tap_nr) const {
-    if (tap_nr <= 0 || part_front_taps.empty() || h_taps == nullptr) return;
+void part_taps_pack(uint8_t* dst, int tap_nr, const float* src_taps = nullptr) const {
+    const float* base = src_taps != nullptr ? src_taps : h_taps;
+    if (tap_nr <= 0 || part_front_taps.empty() || base == nullptr) return;
     const size_t nt = g.d_targets.size(), D = (size_t) g.dim, row_b = D * sizeof(float);
     float* out = reinterpret_cast<float*>(dst);
     for (int j : part_front_taps) {
         for (int r = 0; r < tap_nr; ++r) {
-            std::memcpy(out + (size_t) r * D, h_taps + ((size_t) r * nt + (size_t) j) * D, row_b);
+            std::memcpy(out + (size_t) r * D, base + ((size_t) r * nt + (size_t) j) * D, row_b);
         }
         out += (size_t) tap_nr * D;
     }
@@ -243,15 +272,17 @@ bool part_rows_d2h(uint8_t* dst, int64_t p0, int T, const Xfer* hand, int dev, c
 bool part_rows_parse(part::Reader& r, PartRows& pr) {
     const uint32_t ns = r.get<uint32_t>();
     struct M {
-        int sidx;
+        int sidx, seq;
         int64_t gf;
         int ng;
         bool hc, hi;
     };
     std::vector<M> ms;
+    ms.reserve(ns);
     for (uint32_t i = 0; i < ns && !r.bad; ++i) {
         M m;
         m.sidx = r.get<int32_t>();
+        m.seq = r.get<int32_t>();
         m.gf = r.get<int64_t>();
         m.ng = r.get<int32_t>();
         m.hc = r.get<uint8_t>() != 0;
@@ -265,13 +296,19 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     std::vector<int> tap_js;
     tap_js.reserve(nt_send);
     for (uint32_t i = 0; i < nt_send && !r.bad; ++i) tap_js.push_back(r.get<int32_t>());
+    const uint32_t nvl = r.get<uint32_t>();
+    if (r.bad || nvl > 4096u) return false;
+    pr.vl_words.resize(nvl);
+    for (uint32_t i = 0; i < nvl && !r.bad; ++i) pr.vl_words[i] = r.get<uint32_t>();
     if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T) || pr.tap_nr < 0 ||
-        (nt_send > 0 && (pr.tap_nr <= 0 || pr.tap_nr > tap_cap)))
+        (nt_send > 0 && (pr.tap_nr <= 0 || pr.tap_nr > std::max(tap_cap, chunk))))
         return false;
     pr.src.clear();
     for (const M& m : ms) {
         if (m.sidx < 0 || m.sidx >= (int) srcs.size()) return false;
-        PartRows::S s{m.sidx, m.gf, m.ng, nullptr, nullptr};
+        if (m.seq >= 0 && (sqs.empty() || m.seq >= (int) sqs.size())) return false;
+        if (m.ng < 0) return false;
+        PartRows::S s{m.sidx, m.seq, m.gf, m.ng, nullptr, nullptr};
         if (m.hc) s.ckv = r.bytes((size_t) m.ng * ckv_rb());
         if (m.hi) s.ik = r.bytes((size_t) m.ng * ik_rb());
         pr.src.push_back(s);
@@ -290,13 +327,23 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
 // a part server: the sources' rows of pr into this device's copies (before the first layer reads them)
 bool part_src_h2d(const PartRows& pr, int di, cudaStream_t s, std::string& err) {
     for (const PartRows::S& x : pr.src) {
-        Src& sr = srcs[(size_t) x.sidx];
         if (x.ng <= 0) continue;
-        if (x.ckv != nullptr && sr.ckv[(size_t) di] != nullptr)
-            CK(cudaMemcpyAsync(sr.ckv[(size_t) di] + (size_t) x.g_first * ckv_rb(), x.ckv, (size_t) x.ng * ckv_rb(),
+        uint8_t* ckv_dst = nullptr;
+        uint8_t* ik_dst = nullptr;
+        if (x.seq >= 0 && !sqs.empty()) {
+            const SeqState& q = sqs[(size_t) x.seq];
+            if ((size_t) x.sidx < q.ckv.size()) ckv_dst = q.ckv[(size_t) x.sidx][(size_t) di];
+            if ((size_t) x.sidx < q.ik.size()) ik_dst = q.ik[(size_t) x.sidx][(size_t) di];
+        } else {
+            Src& sr = srcs[(size_t) x.sidx];
+            ckv_dst = sr.ckv[(size_t) di];
+            ik_dst = sr.ik[(size_t) di];
+        }
+        if (x.ckv != nullptr && ckv_dst != nullptr)
+            CK(cudaMemcpyAsync(ckv_dst + (size_t) x.g_first * ckv_rb(), x.ckv, (size_t) x.ng * ckv_rb(),
                                cudaMemcpyHostToDevice, s));
-        if (x.ik != nullptr && sr.ik[(size_t) di] != nullptr)
-            CK(cudaMemcpyAsync(sr.ik[(size_t) di] + (size_t) x.g_first * ik_rb(), x.ik, (size_t) x.ng * ik_rb(),
+        if (x.ik != nullptr && ik_dst != nullptr)
+            CK(cudaMemcpyAsync(ik_dst + (size_t) x.g_first * ik_rb(), x.ik, (size_t) x.ng * ik_rb(),
                                cudaMemcpyHostToDevice, s));
     }
     return true;
@@ -318,6 +365,17 @@ bool part_taps_apply(const PartRows& pr, int di, cudaStream_t s, bool from_chunk
     if (pr.taps.empty() || pr.tap_nr <= 0 || g.n_mtp == 0) return true;
     const size_t nt = g.d_targets.size(), D = (size_t) g.dim, row_b = D * sizeof(float);
     Dev& d = devs[(size_t) di];
+    if (ragged.active && h_taps_rag != nullptr) {
+        if ((size_t) pr.tap_nr * nt * D > h_taps_rag_cap) {
+            err = "pool: ragged front taps exceed h_taps_rag capacity";
+            return false;
+        }
+        if (!wait_seed(s, err)) return false;
+        for (const PartRows::Tap& tp : pr.taps)
+            for (int row = 0; row < pr.tap_nr; ++row)
+                std::memcpy(h_taps_rag + ((size_t) row * nt + (size_t) tp.j) * D, tp.data + (size_t) row * D, row_b);
+        return true;
+    }
     const bool to_dev = !from_chunk && devs.size() == 1 && !part_link() && dump_d == nullptr &&
                         d.d_taps != nullptr && pr.tap_nr <= kWin;
     if (!from_chunk && h_taps != nullptr) {
@@ -374,7 +432,7 @@ bool part_preload_window(int T, std::string& err) {
     staged.tap_nr = pr.tap_nr;
     uint8_t* p = part_in_pin;
     for (const PartRows::S& x : pr.src) {
-        PartRows::S sx{x.sidx, x.g_first, x.ng, nullptr, nullptr};
+        PartRows::S sx{x.sidx, x.seq, x.g_first, x.ng, nullptr, nullptr};
         if (x.ng > 0 && x.ckv != nullptr) {
             const size_t nb = (size_t) x.ng * ckv_rb();
             std::memcpy(p, x.ckv, nb);
@@ -457,19 +515,22 @@ void part_lost(const std::string& why) {
     part_failed = true;
     part_pending = true;
     part_pre.have = false;
+    ppipe.inflight_slot = -1;
+    ppipe.pending[0] = ppipe.pending[1] = false;
 }
 bool part_connect(std::string& err) {
     pc = std::make_unique<part::Conn>();
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
     part::Writer w;
-    w.put<uint32_t>(2);
+    w.put<uint32_t>(part::kProtocolVersion);
     w.put<int32_t>(g.nl);
     w.put<int32_t>(g.dim);
     w.put<int32_t>(g.vocab);
     w.put<int64_t>(o.max_context);
     w.put<int32_t>(chunk);
     w.put<int32_t>(g.n_mtp);
+    w.put<int32_t>(std::max(1, o.seqs));
     if (!pc->send_frame(part::kHello, w.b.data(), w.b.size())) {
         err = "pool: " + pc->last_error();
         return false;
@@ -505,17 +566,21 @@ bool part_connect(std::string& err) {
                  K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
     return true;
 }
-// forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
+// forward()'s end on a front: the window's frame (its tokens, vl_win mask, sources' new rows, hand-off) built - sent as
 // kWin, or kept for verify (part_defer)
 bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed_rows, std::string& err) {
     const int dl = L[(size_t) part_hi - 1].dev;
     Dev& d = devs[(size_t) dl];
     cudaSetDevice(d.id);
+    uint32_t vl_win = 0;
+    for (int t = 0; t < T && !imgs.empty() && t < 32; ++t)
+        if (in_image(p0 + t)) vl_win |= 1u << t;
     part::Writer w;
     w.put<int64_t>(p0);
     w.put<int32_t>(T);
     w.put<int32_t>(logits_rows);
     w.put<int32_t>(seed_rows);
+    w.put<uint32_t>(vl_win);
     w.put_bytes(tk, (size_t) T * 4);
     const size_t tap_nr = part_front_taps.empty() ? 0u : (size_t) T;
     const size_t tap_bytes = tap_nr * part_front_taps.size() * (size_t) g.dim * sizeof(float);
@@ -585,11 +650,18 @@ bool part_verify(int y, const std::vector<int>& drafts, float temperature, float
     const int m = r.get<int32_t>();
     next = r.get<int32_t>();
     part_take_pre(r, next);
+    std::vector<LogprobRow> got_lp;
+    if (!part::read_logprob_rows(r, got_lp)) {
+        err = "pool: a bad verify logprobs payload";
+        part_lost(err);
+        return false;
+    }
     if (r.bad || m < 0 || m > n) {
         err = "pool: a bad verify answer";
         part_lost(err);
         return false;
     }
+    if (lp_k >= 0) lp_rows = std::move(got_lp);
     st.verify_ms += now_ms() - tv;
     drafts_q = false;
     rollback(p0, T, m + 1);
@@ -620,6 +692,7 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
     a.cum_min = cum_min;
     a.min_n = min_n;
     const double t0 = now_ms();
+    const bool use_dice = dice_cfg.enabled && temperature > 0.0f;
     DraftArgs a_cut = a;   // (the pre-draft's: the whole block, cut here)
     a_cut.max_n = part_dargs.max_n;
     a_cut.conf_min = part_dargs.conf_min;
@@ -629,12 +702,12 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
     const bool min_n_ok = !(min_n > 0 && part_pre.d.empty());
     bool pre_hit = false;
     if (part_pre.have && part_pre.y == y && a_cut.same(part_dargs, /*counter_too=*/false) &&
-        (!need_counter || part_pre.counter == a.counter) && min_n_ok) {   // (drafted with the last answer)
+        (!need_counter || (part_pre.counter == a.counter && part_pre.dice == use_dice)) && min_n_ok) {
         pre_hit = true;
         out.clear();
         conf.clear();
         double cum = 1.0;
-        for (size_t i = 0; i < part_pre.d.size(); ++i) {   // (round()'s cut: draft_'s, on the block's rows)
+        for (size_t i = 0; i < part_pre.d.size(); ++i) {
             if (max_n > 0 && (int) i >= max_n) break;
             cum *= part_pre.c[i];
             if ((int) i >= min_n && (part_pre.c[i] < conf_min || cum < cum_min)) break;
@@ -648,16 +721,16 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
         part_pre.have = false;
         part::Writer w;
         w.put<int32_t>(y);
-        w.put<float>(a.t);
-        w.put<float>(a.tp);
-        w.put<int32_t>(a.tk);
-        w.put<float>(a.mp);
-        w.put<uint64_t>(a.seed);
-        w.put<uint64_t>(a.counter);
-        w.put<int32_t>(a.max_n);
-        w.put<float>(a.conf_min);
-        w.put<float>(a.cum_min);
-        w.put<int32_t>(a.min_n);
+        w.put<float>(temperature);
+        w.put<float>(top_p);
+        w.put<int32_t>(top_k);
+        w.put<float>(min_p);
+        w.put<uint64_t>(seed);
+        w.put<uint64_t>(counter);
+        w.put<int32_t>(max_n);
+        w.put<float>(conf_min);
+        w.put<float>(cum_min);
+        w.put<int32_t>(min_n);
         if (!part_send(part::kDraft, w)) {
             err = "pool: the link failed";
             return false;
@@ -672,11 +745,13 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
         conf.assign((size_t) std::max(0, nd), 0.0f);
         for (int i = 0; i < nd; ++i) out[(size_t) i] = r.get<int32_t>();
         for (int i = 0; i < nd; ++i) conf[(size_t) i] = r.get<float>();
-        if (r.bad) {
+        if (r.bad || nd < 0) {
             err = "pool: a bad draft answer";
             part_lost(err);
             return false;
         }
+    }
+    if (drafts_q) {
         dq_temp = temperature;
         dq_top_p = top_p;
         dq_top_k = top_k;
@@ -712,6 +787,9 @@ int part_sample(float temperature, float top_p, int top_k, float min_p, uint64_t
     const int t = r.get<int32_t>();
     if (r.bad) return -2;
     part_take_pre(r, t);
+    std::vector<LogprobRow> got_lp;
+    if (!part::read_logprob_rows(r, got_lp)) return -2;
+    if (lp_k >= 0) lp_rows = std::move(got_lp);
     return t;
 }
 // a simple call made on the part too (no answer: a failure there shows at the next answer)
@@ -736,6 +814,914 @@ bool part_restore_check(int64_t limit, bool here, int64_t here_pos) {
     }
     return true;
 }
+bool part_copy_prefix(int src_seq, int64_t limit, int64_t here_pos, std::string& err) {
+    part::Writer w;
+    w.put<int32_t>(src_seq);
+    w.put<int64_t>(limit);
+    if (!part_send(part::kCopyPrefix, w)) {
+        err = "pool: the link failed";
+        return false;
+    }
+    std::vector<uint8_t> rep;
+    if (!part_reply(rep, err)) return false;
+    part::Reader r(rep);
+    (void) r.get<int32_t>();
+    const int64_t their_pos = r.get<int64_t>();
+    if (r.bad || their_pos != here_pos) {
+        err = "pool: copy_prefix mismatch (part " + std::to_string(their_pos) + " vs front " +
+              std::to_string(here_pos) + ")";
+        part_lost(err);
+        return false;
+    }
+    return true;
+}
+// build a multi-sequence step frame (kStepMulti / kVerifyMulti / kStepBatch payload) from the front's L[part_hi - 1]
+bool part_step_runs_build(const int* sv, const int* tk, const int* lens, int n, int T, bool spec, part::Writer& w,
+                          std::string& err) {
+    const int dl = L[(size_t) part_hi - 1].dev;
+    Dev& d = devs[(size_t) dl];
+    CK(cudaSetDevice(d.id));
+    w = part::Writer{};
+    w.put<int32_t>(n);
+    w.put<uint8_t>(spec ? 1 : 0);
+    w.put<int32_t>(T);
+    for (int i = 0; i < n; ++i) {
+        w.put<int32_t>(sv[i]);
+        w.put<int32_t>(lens[i]);
+        w.put<int64_t>(sqs[(size_t) sv[i]].pos);
+    }
+    w.put_bytes(tk, (size_t) T * 4);
+
+    // Header: per-(seq, part_src) KV rows, T handoff rows, T front taps
+    size_t raw = 0;
+    struct SrcJob {
+        int sidx, seq;
+        int64_t gf;
+        int ng;
+        bool hc, hi;
+    };
+    std::vector<SrcJob> sjobs;
+    sjobs.reserve((size_t) n * part_srcs.size());
+    for (int i = 0; i < n; ++i) {
+        const int sid = sv[i];
+        const int64_t p0 = sqs[(size_t) sid].pos;
+        const SeqState& q = sqs[(size_t) sid];
+        for (const PartSrc& ps : part_srcs) {
+            int64_t gf;
+            int ng;
+            part_src_rows(ps.sidx, p0, lens[i], gf, ng);
+            const bool hc = (size_t) ps.sidx < q.ckv.size() && q.ckv[(size_t) ps.sidx][(size_t) dl] != nullptr;
+            const bool hi = (size_t) ps.sidx < q.ik.size() && q.ik[(size_t) ps.sidx][(size_t) dl] != nullptr;
+            sjobs.push_back({ps.sidx, sid, gf, ng, hc, hi});
+            raw += (size_t) ng * ((hc ? ckv_rb() : 0) + (hi ? ik_rb() : 0));
+        }
+    }
+    w.put<uint32_t>((uint32_t) sjobs.size());
+    for (const SrcJob& sj : sjobs) {
+        w.put<int32_t>(sj.sidx);
+        w.put<int32_t>(sj.seq);
+        w.put<int64_t>(sj.gf);
+        w.put<int32_t>(sj.ng);
+        w.put<uint8_t>(sj.hc ? 1 : 0);
+        w.put<uint8_t>(sj.hi ? 1 : 0);
+    }
+    w.put<int32_t>(T);   // hand rows
+    w.put<int32_t>(0);   // r0
+    const uint32_t nt_send = part_front_taps.empty() ? 0u : (uint32_t) part_front_taps.size();
+    const int tap_nr = nt_send > 0 ? T : 0;
+    w.put<uint32_t>(nt_send);
+    w.put<int32_t>(tap_nr);
+    for (uint32_t i = 0; i < nt_send; ++i) w.put<int32_t>(part_front_taps[i]);
+    w.put<uint32_t>(0u);   // no vl_words for multi-seq decode
+    const size_t hand_bytes = (size_t) T * part_hand_row();
+    const size_t tap_bytes = (size_t) nt_send * (size_t) tap_nr * (size_t) g.dim * sizeof(float);
+    raw += hand_bytes + tap_bytes;
+
+    const size_t at = w.b.size();
+    w.b.resize(at + raw);
+    uint8_t* dst = w.b.data() + at;
+    for (const SrcJob& sj : sjobs) {
+        if (sj.ng <= 0) continue;
+        const SeqState& q = sqs[(size_t) sj.seq];
+        if (sj.hc) {
+            CK(cudaMemcpyAsync(dst, q.ckv[(size_t) sj.sidx][(size_t) dl] + (size_t) sj.gf * ckv_rb(),
+                               (size_t) sj.ng * ckv_rb(), cudaMemcpyDeviceToHost, d.st));
+            dst += (size_t) sj.ng * ckv_rb();
+        }
+        if (sj.hi) {
+            CK(cudaMemcpyAsync(dst, q.ik[(size_t) sj.sidx][(size_t) dl] + (size_t) sj.gf * ik_rb(),
+                               (size_t) sj.ng * ik_rb(), cudaMemcpyDeviceToHost, d.st));
+            dst += (size_t) sj.ng * ik_rb();
+        }
+    }
+    const Xfer hx = hand_xfer(nullptr, d, T, true);
+    for (int i = 0; i < hx.n; ++i) {
+        CK(cudaMemcpyAsync(dst, hx.src[i], hx.bytes[i], cudaMemcpyDeviceToHost, d.st));
+        dst += hx.bytes[i];
+    }
+    CK(cudaStreamSynchronize(d.st));
+    if (tap_bytes > 0) {
+        for (int j : part_front_taps) {
+            const int td = L[(size_t) g.d_targets[(size_t) j]].dev;
+            if (td != dl) {
+                CK(cudaSetDevice(devs[(size_t) td].id));
+                CK(cudaStreamSynchronize(devs[(size_t) td].st));
+            }
+        }
+        CK(cudaSetDevice(d.id));
+        part_taps_pack(dst, tap_nr);
+    }
+    return true;
+}
+bool part_step_runs_out(const int* sv, const int* tk, const int* lens, int n, int T, bool spec, std::string& err) {
+    part::Writer w;
+    if (!part_step_runs_build(sv, tk, lens, n, T, spec, w, err)) return false;
+    if (!part_send(part::kStepMulti, w)) {
+        err = "pool: the link failed";
+        return false;
+    }
+    std::vector<uint8_t> rep;
+    return part_reply(rep, err);
+}
+bool part_verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
+                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
+    if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
+        err = "pool: invalid verify_multi run index";
+        return false;
+    }
+    MRun& r_run = mruns[(size_t) i];
+    part::Writer w;
+    w.put<int32_t>(i);
+    w.put<uint32_t>((uint32_t) drafts.size());
+    for (int d : drafts) w.put<int32_t>(d);
+    w.put<float>(temperature);
+    w.put<float>(top_p);
+    w.put<int32_t>(top_k);
+    w.put<float>(min_p);
+    w.put<uint64_t>(seed);
+    w.put<uint64_t>(counter);
+    if (!part_send(part::kVerifyMulti, w)) {
+        err = "pool: the link failed";
+        return false;
+    }
+    std::vector<uint8_t> rep;
+    if (!part_reply(rep, err)) return false;
+    part::Reader r(rep);
+    (void) r.get<int32_t>();
+    const int acc = r.get<int32_t>();
+    next = r.get<int32_t>();
+    std::vector<LogprobRow> got_lp;
+    if (!part::read_logprob_rows(r, got_lp) || r.bad || acc < 0 || acc >= r_run.n) {
+        err = "pool: a bad verify_multi answer";
+        part_lost(err);
+        return false;
+    }
+    if (lp_k >= 0) lp_rows = std::move(got_lp);
+    const int keep = acc + 1;
+    r_run.open = false;
+    seq_park();
+    struct SeqUnparkGuard {
+        Impl* p;
+        ~SeqUnparkGuard() { p->seq_unpark(); }
+    } unpark_guard_{this};
+    if (!rollback_run(i, keep, err)) return false;
+    SeqState& q = sqs[(size_t) r_run.seq];
+    q.pos = r_run.p0 + keep;
+    q.toks.resize((size_t) q.pos);
+    q.ctoks.resize((size_t) q.pos);
+    q.slot_held = false;
+    accepted = acc;
+    ++part_rounds;
+    st.drafts_offered += r_run.n - 1;
+    st.drafts_accepted += acc;
+    for (int k = 0; k < r_run.n - 1 && k <= acc && k < 8; ++k) {
+        ++st.draft_reached[k];
+        if (k < acc) ++st.draft_kept[k];
+    }
+    return true;
+}
+int part_sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+    part::Writer w;
+    w.put<int32_t>(row);
+    w.put<float>(temperature);
+    w.put<float>(top_p);
+    w.put<int32_t>(top_k);
+    w.put<float>(min_p);
+    w.put<uint64_t>(seed);
+    w.put<uint64_t>(counter);
+    if (!part_send(part::kSampleMulti, w)) return -1;
+    std::vector<uint8_t> rep;
+    std::string err;
+    if (!part_reply(rep, err)) return -1;
+    part::Reader r(rep);
+    (void) r.get<int32_t>();
+    const int tok = r.get<int32_t>();
+    std::vector<LogprobRow> got_lp;
+    if (!part::read_logprob_rows(r, got_lp) || r.bad) return -1;
+    if (lp_k >= 0) lp_rows = std::move(got_lp);
+    return tok;
+}
+bool part_draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
+                      std::vector<std::vector<float>>& conf, std::string& err, const Model::DraftSample* sample) {
+    out.assign((size_t) std::max(0, n), {});
+    conf.assign((size_t) std::max(0, n), {});
+    part::Writer w;
+    w.put<int32_t>(n);
+    for (int i = 0; i < n; ++i) {
+        w.put<int32_t>(sv[i]);
+        w.put<int32_t>(ys[i]);
+    }
+    const bool has_s = sample != nullptr;
+    w.put<uint8_t>(has_s ? 1 : 0);
+    if (has_s) {
+        w.put<float>(sample->temperature);
+        w.put<float>(sample->top_p);
+        w.put<int32_t>(sample->top_k);
+        w.put<float>(sample->min_p);
+        w.put<uint64_t>(sample->seed);
+        w.put<uint64_t>(sample->counter);
+    }
+    if (!part_send(part::kDraftMulti, w)) {
+        err = "pool: the link failed";
+        return false;
+    }
+    std::vector<uint8_t> rep;
+    if (!part_reply(rep, err)) return false;
+    part::Reader r(rep);
+    (void) r.get<int32_t>();
+    const int rn = r.get<int32_t>();
+    if (r.bad || rn != n) {
+        err = "pool: a bad draft_multi answer";
+        part_lost(err);
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        const int nd = r.get<int32_t>();
+        if (r.bad || nd < 0 || nd > 64) {
+            err = "pool: a bad draft_multi entry";
+            part_lost(err);
+            return false;
+        }
+        out[(size_t) i].resize((size_t) nd);
+        conf[(size_t) i].resize((size_t) nd);
+        for (int j = 0; j < nd; ++j) out[(size_t) i][(size_t) j] = r.get<int32_t>();
+        for (int j = 0; j < nd; ++j) conf[(size_t) i][(size_t) j] = r.get<float>();
+    }
+    if (r.bad) {
+        err = "pool: truncated draft_multi answer";
+        part_lost(err);
+        return false;
+    }
+    ++st.drafts_rounds;
+    return true;
+}
+// Front: after run_dev_chunks completed L[0..K) for a ragged prefill batch, send slices + flat_toks + per-slice part_srcs
+// + T_total handoff rows + front taps to the part server in a single kFeedRagged frame.
+bool part_feed_ragged_send(const std::vector<RaggedSlice>& slices, int T_total, int n_logits_rag, int n_snaps,
+                           int tap_total, std::string& err) {
+    const int dl = L[(size_t) part_hi - 1].dev;
+    Dev& d = devs[(size_t) dl];
+    Chunk& c = *chunks[(size_t) dl];
+    CK(cudaSetDevice(d.id));
+    part::Writer w;
+    w.put<uint32_t>((uint32_t) slices.size());
+    for (const RaggedSlice& sl : slices) {
+        w.put<int32_t>(sl.seq);
+        w.put<int32_t>(sl.off);
+        w.put<int32_t>(sl.n);
+        w.put<int64_t>(sl.p0);
+        w.put<uint8_t>(sl.want_logits ? 1 : 0);
+        w.put<int32_t>(sl.snap_slot);
+        w.put<int32_t>(sl.snap_ix);
+        w.put<int32_t>(sl.tap_off);
+        w.put<int32_t>(sl.tap_nr);
+        w.put<int32_t>(sl.logit_row);
+    }
+    w.put<int32_t>(T_total);
+    w.put<int32_t>(n_logits_rag);
+    w.put<int32_t>(n_snaps);
+    w.put<int32_t>(tap_total);
+    w.put_bytes(ragged.flat_toks.data(), (size_t) T_total * 4);
+
+    size_t raw = 0;
+    struct SrcJob {
+        int sidx, seq;
+        int64_t gf;
+        int ng;
+        bool hc, hi;
+    };
+    std::vector<SrcJob> sjobs;
+    for (const RaggedSlice& sl : slices) {
+        const SeqState& q = sqs[(size_t) sl.seq];
+        for (const PartSrc& ps : part_srcs) {
+            int64_t gf;
+            int ng;
+            part_src_rows(ps.sidx, sl.p0, sl.n, gf, ng);
+            const bool hc = (size_t) ps.sidx < q.ckv.size() && q.ckv[(size_t) ps.sidx][(size_t) dl] != nullptr;
+            const bool hi = (size_t) ps.sidx < q.ik.size() && q.ik[(size_t) ps.sidx][(size_t) dl] != nullptr;
+            sjobs.push_back({ps.sidx, sl.seq, gf, ng, hc, hi});
+            raw += (size_t) ng * ((hc ? ckv_rb() : 0) + (hi ? ik_rb() : 0));
+        }
+    }
+    w.put<uint32_t>((uint32_t) sjobs.size());
+    for (const SrcJob& sj : sjobs) {
+        w.put<int32_t>(sj.sidx);
+        w.put<int32_t>(sj.seq);
+        w.put<int64_t>(sj.gf);
+        w.put<int32_t>(sj.ng);
+        w.put<uint8_t>(sj.hc ? 1 : 0);
+        w.put<uint8_t>(sj.hi ? 1 : 0);
+    }
+    w.put<int32_t>(T_total);
+    w.put<int32_t>(0);
+    const uint32_t nt_send = (tap_total > 0 && !part_front_taps.empty()) ? (uint32_t) part_front_taps.size() : 0u;
+    const int tap_nr = nt_send > 0 ? tap_total : 0;
+    w.put<uint32_t>(nt_send);
+    w.put<int32_t>(tap_nr);
+    for (uint32_t i = 0; i < nt_send; ++i) w.put<int32_t>(part_front_taps[i]);
+    w.put<uint32_t>(0u);   // no vision in ragged prefill
+    const size_t hand_bytes = (size_t) T_total * part_hand_row();
+    const size_t tap_bytes = (size_t) nt_send * (size_t) tap_nr * (size_t) g.dim * sizeof(float);
+    raw += hand_bytes + tap_bytes;
+
+    const size_t at = w.b.size();
+    w.b.resize(at + raw);
+    uint8_t* dst = w.b.data() + at;
+    for (const SrcJob& sj : sjobs) {
+        if (sj.ng <= 0) continue;
+        const SeqState& q = sqs[(size_t) sj.seq];
+        if (sj.hc) {
+            CK(cudaMemcpyAsync(dst, q.ckv[(size_t) sj.sidx][(size_t) dl] + (size_t) sj.gf * ckv_rb(),
+                               (size_t) sj.ng * ckv_rb(), cudaMemcpyDeviceToHost, d.st));
+            dst += (size_t) sj.ng * ckv_rb();
+        }
+        if (sj.hi) {
+            CK(cudaMemcpyAsync(dst, q.ik[(size_t) sj.sidx][(size_t) dl] + (size_t) sj.gf * ik_rb(),
+                               (size_t) sj.ng * ik_rb(), cudaMemcpyDeviceToHost, d.st));
+            dst += (size_t) sj.ng * ik_rb();
+        }
+    }
+    const Xfer hx = chunk_xfer(nullptr, c, T_total, true);
+    for (int i = 0; i < hx.n; ++i) {
+        CK(cudaMemcpyAsync(dst, hx.src[i], hx.bytes[i], cudaMemcpyDeviceToHost, d.st));
+        dst += hx.bytes[i];
+    }
+    CK(cudaStreamSynchronize(d.st));
+    if (tap_bytes > 0) part_taps_pack(dst, tap_nr, h_taps_rag);
+    if (!part_send(part::kFeedRagged, w)) {
+        err = "pool: the link failed";
+        return false;
+    }
+    std::vector<uint8_t> rep;
+    return part_reply(rep, err, part_timeout_ms * 6);
+}
+
+// ---- 2-micro-batch cross-host speculative pipelining (front side, MAYA_POOL_PIPE=1)
+bool pool_pipe_ready() const {
+    return part_link() && !sqs.empty() && o.seqs > 1 && devs.size() >= 1 && L.size() > 0 && !away(0) &&
+           L[0].ring_bak_slot[1] != nullptr;
+}
+bool pool_pipe_inflight() const { return ppipe.inflight_slot >= 0; }
+bool pool_pipe_submit(int slot, const std::vector<Model::PoolBatchItem>& items, bool spec, std::string& err) {
+    slot &= 1;
+    if (!pool_pipe_ready() || items.empty()) {
+        err = "pool pipe: not ready";
+        return false;
+    }
+    if (ppipe.pending[slot] || ppipe.inflight_slot == slot) {
+        err = "pool pipe: slot busy";
+        return false;
+    }
+    bak_point(slot);
+    std::vector<int> sv, lens;
+    std::vector<const int*> tkp;
+    sv.reserve(items.size());
+    lens.reserve(items.size());
+    tkp.reserve(items.size());
+    for (const auto& it : items) {
+        sv.push_back(it.seq);
+        lens.push_back((int) it.tokens.size());
+        tkp.push_back(it.tokens.data());
+    }
+    part_defer = true;
+    const double t0 = now_ms();
+    const bool ok = step_runs(sv.data(), tkp.data(), lens.data(), (int) items.size(), spec, err);
+    part_defer = false;
+    if (!ok) return false;
+    part_local_ms += now_ms() - t0;
+
+    std::vector<part::PoolBatchItemWire> witems;
+    witems.reserve(items.size());
+    for (const auto& it : items) {
+        part::PoolBatchItemWire wi;
+        wi.seq = it.seq;
+        wi.p0 = seq_pos(it.seq);
+        if (!spec && wi.p0 >= (int64_t) it.tokens.size()) wi.p0 -= (int64_t) it.tokens.size();
+        wi.tokens.assign(it.tokens.begin(), it.tokens.end());
+        wi.temperature = it.temperature;
+        wi.top_p = it.top_p;
+        wi.min_p = it.min_p;
+        wi.top_k = it.top_k;
+        wi.seed = it.seed;
+        wi.counter = it.counter;
+        wi.pen_n = it.pen_n;
+        wi.pen_repeat = it.pen_repeat;
+        wi.pen_freq = it.pen_freq;
+        wi.pen_present = it.pen_present;
+        for (const auto& kv : it.bias) wi.bias.push_back({kv.first, kv.second});
+        wi.lp_k = it.lp_k;
+        wi.lp_force = it.lp_force;
+        wi.want_predraft = it.want_predraft ? 1 : 0;
+        wi.draft_conf_min = it.draft_conf_min;
+        wi.draft_cum_min = it.draft_cum_min;
+        wi.draft_max_n = it.draft_max_n;
+        wi.draft_min_n = it.draft_min_n;
+        witems.push_back(std::move(wi));
+    }
+    part::Writer w;
+    if (!part::write_batch_items(w, witems)) {
+        err = "pool pipe: failed to serialize batch items";
+        return false;
+    }
+    w.put_bytes(part_w.b.data(), part_w.b.size());
+
+    ppipe.spec[slot] = spec;
+    ppipe.items[slot] = items;
+    ppipe.submit_ms[slot] = t0;
+    if (ppipe.inflight_slot < 0) {
+        if (!part_send(part::kStepBatch, w)) {
+            err = "pool: the link failed";
+            return false;
+        }
+        ppipe.inflight_slot = slot;
+    } else {
+        ppipe.pending_w[slot] = std::move(w);
+        ppipe.pending[slot] = true;
+    }
+    return true;
+}
+bool pool_pipe_complete(int slot, std::vector<Model::PoolBatchResult>& out, std::string& err) {
+    slot &= 1;
+    out.clear();
+    if (ppipe.inflight_slot != slot) {
+        err = "pool pipe: slot not inflight";
+        return false;
+    }
+    std::vector<uint8_t> rep;
+    const bool r_ok = part_reply(rep, err);
+    ppipe.inflight_slot = -1;
+    // Immediately dispatch the other micro-batch if queued so bailey starts right away!
+    const int other = 1 - slot;
+    if (r_ok && ppipe.pending[other]) {
+        ppipe.pending[other] = false;
+        if (!part_send(part::kStepBatch, ppipe.pending_w[other])) {
+            err = "pool: the link failed";
+            return false;
+        }
+        ppipe.pending_w[other].b.clear();
+        ppipe.inflight_slot = other;
+    }
+    if (!r_ok) return false;
+    part::Reader r(rep);
+    (void) r.get<int32_t>();
+    std::vector<part::PoolBatchResultWire> wres;
+    if (!part::read_batch_results(r, wres) || r.bad || wres.size() != ppipe.items[slot].size()) {
+        err = "pool pipe: bad kStepBatch reply";
+        part_lost(err);
+        return false;
+    }
+    const bool spec = ppipe.spec[slot];
+    bak_point(slot);
+    if (spec && mruns.size() != wres.size()) {
+        err = "pool pipe: mruns size mismatch";
+        return false;
+    }
+    out.reserve(wres.size());
+    seq_park();
+    struct SeqUnparkGuard {
+        Impl* p;
+        ~SeqUnparkGuard() { p->seq_unpark(); }
+    } unpark_guard_{this};
+    for (size_t i = 0; i < wres.size(); ++i) {
+        const auto& wr = wres[i];
+        Model::PoolBatchResult res;
+        res.accepted = wr.accepted;
+        res.next = wr.next;
+        res.lp = wr.lp;
+        res.has_predraft = wr.has_predraft != 0;
+        res.predrafts.assign(wr.predrafts.begin(), wr.predrafts.end());
+        res.preconf = wr.preconf;
+        if (spec) {
+            MRun& rr = mruns[i];
+            if (wr.accepted < 0 || wr.accepted >= rr.n) {
+                err = "pool pipe: invalid accepted count";
+                return false;
+            }
+            const int keep = wr.accepted + 1;
+            rr.open = false;
+            if (!rollback_run((int) i, keep, err)) return false;
+            SeqState& q = sqs[(size_t) rr.seq];
+            q.pos = rr.p0 + keep;
+            q.toks.resize((size_t) q.pos);
+            q.ctoks.resize((size_t) q.pos);
+            q.slot_held = false;
+            st.drafts_offered += rr.n - 1;
+            st.drafts_accepted += wr.accepted;
+            for (int k = 0; k < rr.n - 1 && k <= wr.accepted && k < 8; ++k) {
+                ++st.draft_reached[k];
+                if (k < wr.accepted) ++st.draft_kept[k];
+            }
+            ++part_rounds;
+        }
+        out.push_back(std::move(res));
+    }
+    if (spec) st.verify_ms += now_ms() - ppipe.submit_ms[slot];
+    ++part_pipe_batches;
+    part_pipe_items += (int64_t) wres.size();
+    return true;
+}
+
+// ---- slot_save / slot_load over the pool (produces/consumes exact DS4SLOT2 bytes)
+uint64_t part_slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics) {
+    if (is_drain_broken()) { err = kDrainBroken; return 0; }
+    if (state_dirty) { err = kStateDirty; return 0; }
+    if (slot_held) { err = "it is already set aside"; return 0; }
+    if (pos <= 0 || (int64_t) toks.size() != pos) { err = "there is no valid conversation"; return 0; }
+    if (g.dsp2.active) { err = "dspine2 slots are not supported over the pool"; return 0; }
+    for (size_t i = 0; i < pics.size(); ++i) {
+        const PicMark& k = pics[i];
+        if (!slot_mark_ok(k.start, k.len, (uint64_t) pos) || (i > 0 && k.start <= pics[i - 1].start)) {
+            err = "a picture's mark is invalid or out of order";
+            return 0;
+        }
+    }
+    part::Writer req;
+    req.put<int64_t>(pos);
+    if (!part_send(part::kSlotSave, req)) { err = "pool: the link failed"; return 0; }
+    std::vector<uint8_t> rep;
+    if (!part_reply(rep, err, part_timeout_ms * 3)) return 0;
+    part::Reader r(rep);
+    (void) r.get<int32_t>();
+    const int64_t r_pos = r.get<int64_t>();
+    if (r.bad || r_pos != pos) { err = "pool: slot position mismatch"; return 0; }
+
+    // Pre-parse remote layer blobs indexed by layer index
+    std::vector<std::pair<const uint8_t*, size_t>> rem_win(L.size(), {nullptr, 0});
+    std::vector<std::pair<const uint8_t*, size_t>> rem_c(L.size(), {nullptr, 0});
+    for (size_t i = 0; i < L.size(); ++i) {
+        if (!part_layer_on_part(L[i])) continue;
+        const uint64_t wb = r.get<uint64_t>();
+        const uint8_t* wp = r.bytes((size_t) wb);
+        const uint64_t cn = r.get<uint64_t>();
+        const uint8_t* cp = cn > 0 ? r.bytes((size_t) cn * 8) : nullptr;
+        if (r.bad || wb != (uint64_t) g.win * win_rb() || cn != (L[i].c_kv ? (uint64_t) L[i].ratio * g.hd : 0)) {
+            err = "pool: remote slot layer mismatch";
+            return 0;
+        }
+        rem_win[i] = {wp, (size_t) wb};
+        rem_c[i] = {cp, (size_t) cn * 8};
+    }
+    std::vector<std::tuple<uint64_t, const uint8_t*, const uint8_t*>> rem_src(srcs.size(), {0, nullptr, nullptr});
+    for (size_t s = 0; s < srcs.size(); ++s) {
+        if (!away(srcs[s].layer)) continue;
+        const uint64_t rows = r.get<uint64_t>();
+        if (r.bad || rows != (uint64_t) src_rows(srcs[s])) { err = "pool: remote slot src mismatch"; return 0; }
+        const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
+        const uint8_t* ckvp = rows > 0 ? r.bytes(cb) : nullptr;
+        const uint8_t* ikp = rows > 0 ? r.bytes(ib) : nullptr;
+        if (r.bad) { err = "pool: remote slot src truncated"; return 0; }
+        rem_src[s] = {rows, ckvp, ikp};
+    }
+    const uint64_t r_nc = r.get<uint64_t>();
+    const std::vector<int> cs = slot_checks();
+    if (r.bad || r_nc != (uint64_t) cs.size()) { err = "pool: remote slot check count mismatch"; return 0; }
+    struct RemCk {
+        uint64_t role, cp;
+        std::vector<const uint8_t*> win, comp;
+    };
+    std::vector<RemCk> rcks(cs.size());
+    for (size_t k = 0; k < cs.size(); ++k) {
+        rcks[k].role = r.get<uint64_t>();
+        rcks[k].cp = r.get<uint64_t>();
+        rcks[k].win.assign(L.size(), nullptr);
+        rcks[k].comp.assign(L.size(), nullptr);
+        for (size_t i = 0; i < L.size(); ++i) {
+            if (!part_layer_on_part(L[i])) continue;
+            const size_t wb = (size_t) g.win * win_rb(), cb = L[i].c_kv ? (size_t) L[i].ratio * g.hd * 4 : 0;
+            rcks[k].win[i] = r.bytes(wb);
+            if (cb > 0) rcks[k].comp[i] = r.bytes(2 * cb);
+        }
+        if (r.bad) { err = "pool: remote slot check truncated"; return 0; }
+    }
+
+    const std::string id = slot_identity();
+    out.assign(slot_bytes(pics.size()), 0);
+    uint8_t* p = out.data();
+    size_t off = 0;
+    const auto put = [&](const void* s, size_t b) {
+        if (b > 0) std::memcpy(p + off, s, b);
+        off += b;
+    };
+    const uint64_t il = id.size(), n = (uint64_t) pos;
+    put(&kSlotMagic, 8);
+    put(&il, 8);
+    put(id.data(), (size_t) il);
+    put(&n, 8);
+    put(toks.data(), (size_t) n * 4);
+    const uint64_t np = pics.size();
+    put(&np, 8);
+    for (const PicMark& k : pics) { put(&k.start, 8); put(&k.hash, 8); put(&k.len, 8); }
+    for (Dev& d : devs) { cudaSetDevice(d.id); cudaStreamSynchronize(d.st); }
+    for (size_t i = 0; i < L.size(); ++i) {
+        const Layer& l = L[i];
+        const uint64_t wb = (uint64_t) g.win * win_rb();
+        const uint64_t cn = l.c_kv ? (uint64_t) l.ratio * (uint64_t) g.hd : 0;
+        put(&wb, 8);
+        if (part_layer_on_part(l)) {
+            put(rem_win[i].first, (size_t) wb);
+            put(&cn, 8);
+            if (cn > 0) put(rem_c[i].first, (size_t) cn * 8);
+        } else {
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            if (cudaMemcpy(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
+                return 0;
+            }
+            off += (size_t) wb;
+            put(&cn, 8);
+            if (cn > 0) {
+                const size_t cb = (size_t) cn * 4;
+                if (cudaMemcpy(p + off, l.c_kv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    cudaMemcpy(p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = l.name + "compressor group: " + cudaGetErrorString(cudaGetLastError());
+                    return 0;
+                }
+                off += 2 * cb;
+            }
+        }
+    }
+    for (size_t s = 0; s < srcs.size(); ++s) {
+        const Src& sr = srcs[s];
+        const uint64_t rows = (uint64_t) src_rows(sr);
+        put(&rows, 8);
+        if (rows == 0) continue;
+        const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
+        if (away(sr.layer)) {
+            put(std::get<1>(rem_src[s]), cb);
+            put(std::get<2>(rem_src[s]), ib);
+        } else {
+            const int di = L[(size_t) sr.layer].dev;
+            cudaSetDevice(devs[(size_t) di].id);
+            if (cudaMemcpy(p + off, sr.ckv[(size_t) di], cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                (sr.ik[(size_t) di] != nullptr && cudaMemcpy(p + off + cb, sr.ik[(size_t) di], ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
+                err = "source layer " + std::to_string(sr.layer) + " copy failed";
+                return 0;
+            }
+            off += cb + ib;
+        }
+    }
+    const uint64_t nc = cs.size();
+    put(&nc, 8);
+    for (size_t ki = 0; ki < cs.size(); ++ki) {
+        const Check& c = check_at(cs[ki]);
+        const uint64_t role = cs[ki] < 3 ? (uint64_t) cs[ki] : c.shared ? 4 : 3, cp = (uint64_t) c.pos;
+        if (rcks[ki].role != role || rcks[ki].cp != cp) { err = "pool: slot check header mismatch"; return 0; }
+        put(&role, 8);
+        put(&cp, 8);
+        for (size_t i = 0; i < L.size(); ++i) {
+            const size_t wb = (size_t) g.win * win_rb(), cb = L[i].c_kv ? (size_t) L[i].ratio * g.hd * 4 : 0;
+            if (part_layer_on_part(L[i])) {
+                put(rcks[ki].win[i], wb);
+                if (cb > 0) put(rcks[ki].comp[i], 2 * cb);
+            } else {
+                put(c.win[i].data(), wb);
+                if (cb > 0) {
+                    put(c.comp[2 * i].data(), cb);
+                    put(c.comp[2 * i + 1].data(), cb);
+                }
+            }
+        }
+    }
+    if (off + 8 != out.size()) { err = "the state's size does not add up"; return 0; }
+    put(&kSlotMagic, 8);
+    slot_held = true;
+    return (uint64_t) off;
+}
+bool part_slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
+    taps_on_dev = false;
+    if (is_drain_broken()) { err = kDrainBroken; return false; }
+    if (g.dsp2.active) { err = "dspine2 slots are not supported over the pool"; return false; }
+    size_t off = 0;
+    bool wrote = false, ok = false;
+    struct FailClosed {
+        Impl& p;
+        const bool& wrote;
+        const bool& ok;
+        ~FailClosed() { if (!ok && wrote) { p.reset(); if (p.part_link()) p.part_mirror(part::kReset, part::Writer()); } }
+    } guard{*this, wrote, ok};
+    const auto room = [&](size_t b) { return b <= bytes && off <= bytes - b; };
+    uint64_t magic = 0, il = 0, n = 0;
+    if (!room(16)) { err = "the slot is cut short"; return false; }
+    std::memcpy(&magic, data + off, 8);
+    std::memcpy(&il, data + off + 8, 8);
+    off += 16;
+    if (magic != kSlotMagic || il == 0 || il > (1u << 20) || !room((size_t) il + 8)) {
+        err = "not a saved conversation";
+        return false;
+    }
+    std::string id((size_t) il, '\0');
+    std::memcpy(id.data(), data + off, (size_t) il);
+    off += (size_t) il;
+    std::memcpy(&n, data + off, 8);
+    off += 8;
+    if (id != slot_identity()) { err = "another model's, or another engine version's, conversation"; return false; }
+    if (n != (uint64_t) n_pos || n_pos <= 0 || n_pos > o.max_context || !room((size_t) n * 4)) {
+        err = "the conversation's position is not this prompt's";
+        return false;
+    }
+    std::vector<int32_t> toks_in((size_t) n);
+    std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
+    off += (size_t) n * 4;
+    for (int32_t t : toks_in)
+        if (!slot_token_ok(t, g.vocab)) { err = "a token in the slot is not this model's"; return false; }
+    uint64_t np = 0;
+    if (!room(8)) { err = "the slot is cut short"; return false; }
+    std::memcpy(&np, data + off, 8);
+    off += 8;
+    if (np > 4096 || !room((size_t) np * 24) || (np > 0 && pics == nullptr)) {
+        err = "the slot's pictures are damaged";
+        return false;
+    }
+    std::vector<PicMark> marks((size_t) np);
+    for (uint64_t k = 0; k < np; ++k) {
+        std::memcpy(&marks[(size_t) k].start, data + off, 8);
+        std::memcpy(&marks[(size_t) k].hash, data + off + 8, 8);
+        std::memcpy(&marks[(size_t) k].len, data + off + 16, 8);
+        off += 24;
+        if (!slot_mark_ok(marks[(size_t) k].start, marks[(size_t) k].len, n) ||
+            (k > 0 && marks[(size_t) k].start <= marks[(size_t) k - 1].start)) {
+            err = "the slot's pictures are damaged";
+            return false;
+        }
+    }
+    if (kv_elastic && !ensure_kv_mapped(sqs.empty() ? 0 : sq_bound, n_pos + 16, err)) return false;
+    for (Dev& d : devs) { cudaSetDevice(d.id); cudaStreamSynchronize(d.st); }
+
+    part::Writer pw;
+    pw.put<int64_t>(n_pos);
+    pw.put_bytes(toks_in.data(), (size_t) n * 4);
+    pw.put<uint64_t>(np);
+    for (const PicMark& m : marks) { pw.put<uint64_t>(m.start); pw.put<uint64_t>(m.hash); pw.put<uint64_t>(m.len); }
+
+    for (size_t i = 0; i < L.size(); ++i) {
+        Layer& l = L[i];
+        uint64_t wb = 0, cn = 0;
+        if (!room(8)) { err = "the slot is cut short"; return false; }
+        std::memcpy(&wb, data + off, 8); off += 8;
+        if (wb != (uint64_t) g.win * win_rb() || !room((size_t) wb + 8)) { err = l.name + "window ring mismatch"; return false; }
+        const uint8_t* wp = data + off; off += (size_t) wb;
+        std::memcpy(&cn, data + off, 8); off += 8;
+        if (cn != (l.c_kv ? (uint64_t) l.ratio * (uint64_t) g.hd : 0)) { err = l.name + "compressor mismatch"; return false; }
+        const size_t cb = (size_t) cn * 4;
+        if (cb > 0 && !room(2 * cb)) { err = "the slot is cut short"; return false; }
+        const uint8_t* cp = data + off; off += 2 * cb;
+        if (part_layer_on_part(l)) {
+            pw.put<uint64_t>(wb);
+            pw.put_bytes(wp, (size_t) wb);
+            pw.put<uint64_t>(cn);
+            if (cb > 0) pw.put_bytes(cp, 2 * cb);
+        } else {
+            wrote = true;
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            for (int m = 0; m < l.nm; ++m) {
+                Layer& lm = member(l, m);
+                if (cudaMemcpy(lm.win, wp, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = l.name + "window ring load failed";
+                    return false;
+                }
+                if (cb > 0 && (cudaMemcpy(lm.c_kv, cp, cb, cudaMemcpyHostToDevice) != cudaSuccess ||
+                               cudaMemcpy(lm.c_score, cp + cb, cb, cudaMemcpyHostToDevice) != cudaSuccess)) {
+                    err = l.name + "compressor load failed";
+                    return false;
+                }
+            }
+        }
+    }
+    std::vector<const uint8_t*> src_ptrs(srcs.size(), nullptr);
+    for (size_t si = 0; si < srcs.size(); ++si) {
+        const Src& s = srcs[si];
+        uint64_t rows = 0;
+        if (!room(8)) { err = "the slot is cut short"; return false; }
+        std::memcpy(&rows, data + off, 8); off += 8;
+        if (rows != (uint64_t) (n_pos / std::max(1, s.ratio))) { err = "source rows mismatch"; return false; }
+        const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
+        if (rows > 0 && !room(cb + ib)) { err = "the slot is cut short"; return false; }
+        const uint8_t* sp = data + off; off += cb + ib;
+        src_ptrs[si] = sp;
+        if (away(s.layer)) {
+            pw.put<uint64_t>(rows);
+            if (rows > 0) pw.put_bytes(sp, cb + ib);
+        } else if (rows > 0) {
+            wrote = true;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
+                cudaSetDevice(devs[di].id);
+                if (s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], sp, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "source ckv load failed"; return false;
+                }
+                if (s.ik[di] != nullptr && cudaMemcpy(s.ik[di], sp + cb, ib, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "source ik load failed"; return false;
+                }
+            }
+        }
+    }
+    // Ship front-owned KV sources read by the part's layers so resumed conversations attend to exact KV/index rows.
+    pw.put<uint32_t>((uint32_t) part_srcs.size());
+    for (const PartSrc& ps : part_srcs) {
+        const Src& s = srcs[(size_t) ps.sidx];
+        const uint64_t rows = (uint64_t) (n_pos / std::max(1, s.ratio));
+        const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
+        pw.put<int32_t>(ps.sidx);
+        pw.put<uint64_t>(rows);
+        if (rows > 0) pw.put_bytes(src_ptrs[(size_t) ps.sidx], cb + ib);
+    }
+    uint64_t nc = 0;
+    if (!room(8)) { err = "the slot is cut short"; return false; }
+    std::memcpy(&nc, data + off, 8); off += 8;
+    if (nc > 3 + (uint64_t) kMarksMax) { err = "slot checks damaged"; return false; }
+    pw.put<uint64_t>(nc);
+    Check got[3];
+    std::vector<Check> got_mk;
+    for (uint64_t k = 0; k < nc; ++k) {
+        uint64_t role = 0, cp = 0;
+        if (!room(16)) { err = "the slot is cut short"; return false; }
+        std::memcpy(&role, data + off, 8);
+        std::memcpy(&cp, data + off + 8, 8);
+        off += 16;
+        if (role > 4 || (role < 3 && got[role].pos >= 0) || cp == 0 || cp > (uint64_t) n_pos) {
+            err = "slot checks damaged";
+            return false;
+        }
+        pw.put<uint64_t>(role);
+        pw.put<uint64_t>(cp);
+        if (role >= 3) { got_mk.emplace_back(); got_mk.back().shared = role == 4; }
+        Check& c = role < 3 ? got[role] : got_mk.back();
+        c.pos = (int64_t) cp;
+        c.win.resize(L.size());
+        c.comp.resize(L.size() * 2);
+        for (size_t i = 0; i < L.size(); ++i) {
+            const size_t wb = (size_t) g.win * win_rb(), cb = L[i].c_kv ? (size_t) L[i].ratio * g.hd * 4 : 0;
+            if (!room(wb + 2 * cb)) { err = "the slot is cut short"; return false; }
+            if (part_layer_on_part(L[i])) {
+                pw.put_bytes(data + off, wb + 2 * cb);
+            } else {
+                c.win[i].assign(data + off, data + off + wb);
+                if (cb > 0) {
+                    c.comp[2 * i].resize(cb / 4);
+                    c.comp[2 * i + 1].resize(cb / 4);
+                    std::memcpy(c.comp[2 * i].data(), data + off + wb, cb);
+                    std::memcpy(c.comp[2 * i + 1].data(), data + off + wb + cb, cb);
+                }
+            }
+            off += wb + 2 * cb;
+        }
+    }
+    uint64_t end = 0;
+    if (!room(8)) { err = "the slot is cut short"; return false; }
+    std::memcpy(&end, data + off, 8); off += 8;
+    if (end != kSlotMagic) { err = "the slot does not end where it should"; return false; }
+
+    if (!part_send(part::kSlotLoad, pw)) { err = "pool: the link failed"; return false; }
+    std::vector<uint8_t> rep;
+    if (!part_reply(rep, err, part_timeout_ms * 3)) return false;
+
+    pos = n_pos;
+    toks.swap(toks_in);
+    ctoks.resize((size_t) pos);
+    n_logits = 0;
+    logits_all = false;
+    chunk_logits.clear();
+    state_dirty = false;
+    for (size_t i = 0; i < (size_t) pos; ++i)
+        ctoks[i] = img_tok >= 0 && toks[i] == img_tok ? -1 : (toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0);
+    imgs.clear();
+    if (pics != nullptr) *pics = std::move(marks);
+    for (int k = 0; k < 3; ++k) ck[k] = std::move(got[k]);
+    mk = std::move(got_mk);
+    for (Check& x : mk) {
+        x.used = ++mark_clock;
+        if (freetoken_on) x.prio = x.shared ? (uint8_t) kAnchorShared : 0;
+    }
+    while ((int) mk.size() > marks_cap()) {
+        std::vector<MarkUse> u;
+        for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used, x.prio});
+        mk.erase(mk.begin() + (freetoken_on ? freetoken_mark_victim(u) : mark_victim(u)));
+    }
+    slot_held = false;
+    ok = true;
+    return true;
+}
+
 // the conversation's first keep tokens read again through every layer here (after the link failed); logits: the last
 // row's, for a sample
 bool part_recover(int64_t keep, bool logits, std::string& err) {
@@ -789,7 +1775,7 @@ bool part_shm_setup(size_t cap, std::string& why) {
         if (!ok) why = "the part could not open it";
     } else
         why = "the link failed";
-    pshm.unlink();   // (both hold it, or it is not used: no name left behind)
+    pshm.unlink();
     if (!ok) {
         cudaHostUnregister(pshm.base());
         pshm.close();
@@ -811,7 +1797,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
     w.put<int32_t>(fp.cut_r);
     w.put<uint32_t>((uint32_t) fp.ends.size());
     for (int e : fp.ends) w.put<int32_t>(e);
-    w.put<uint32_t>((uint32_t) fp.cone.size());   // (DS4_YOCO_CONE: each skipped layer's first row - the part's layers too)
+    w.put<uint32_t>((uint32_t) fp.cone.size());
     for (int c : fp.cone) w.put<int32_t>(c);
     w.put<int32_t>(k0);
     w.put<int32_t>(k1);
@@ -825,8 +1811,6 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
             w.put<int64_t>(m.first);
             w.put<uint8_t>(m.second ? 1 : 0);
         }
-    // the slots: a chunk's rows at most (its sources' rows and its hand-off) - before the run's header: the part
-    // answers the shared block's frame from its main loop
     const int rows = std::max(per, chunk);
     size_t need = (size_t) rows * part_hand_row();
     for (const PartSrc& ps : part_srcs) {
@@ -842,7 +1826,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
             cudaHostUnregister(pshm.base());
             pshm.close();
         }
-        ptx.slot[0] = ptx.slot[1] = nullptr;   // (pinned slots of an earlier, smaller run: freed with the model)
+        ptx.slot[0] = ptx.slot[1] = nullptr;
         ptx.cap = 0;
         ptx.shm = false;
         std::string why;
@@ -921,12 +1905,12 @@ void part_tx_loop() {
                     part_taps_pack(ptx.slot[sl] + j.tap_off, j.tap_nr);
                 }
                 std::vector<uint8_t> h;
-                {   // (the sender's own copy: the devices' thread adds headers meanwhile)
+                {
                     std::lock_guard<std::mutex> lk(ptx.mu);
                     h = ptx.hdr[j.hdr_idx];
                 }
                 const double t0 = now_ms();
-                if (ptx.shm) {   // (the rows wait in the block: the part copies them out and frees the slot)
+                if (ptx.shm) {
                     pshm.set_full(sl, true);
                     part::Writer w;
                     w.put<int32_t>(sl);
@@ -971,12 +1955,18 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k
     const int r0 = hand ? std::max(0, std::min(run.r0(k, part_hi), T - 1)) : 0;
     const int tap_nr = (last_k && !part_front_taps.empty()) ? std::min(T, tap_cap) : 0;
     const size_t tap_bytes = (size_t) tap_nr * part_front_taps.size() * (size_t) g.dim * sizeof(float);
+    std::vector<uint32_t> vl_words;
+    if (!imgs.empty()) {
+        std::vector<uint8_t> is_vl((size_t) T, 0);
+        for (int t = 0; t < T; ++t) is_vl[(size_t) t] = in_image(p0 + t) ? 1 : 0;
+        part::pack_vl_words(is_vl.data(), T, vl_words);
+    }
     std::vector<uint8_t> h;
     size_t raw = 0;
     {
         part::Writer w;
         w.put<int32_t>(k);
-        raw = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr);
+        raw = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr, vl_words.empty() ? nullptr : &vl_words);
         if (raw > ptx.cap) {
             err = "pool: a chunk larger than its slot";
             return false;
@@ -996,7 +1986,6 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k
     (void) d;
     return true;
 }
-// Drain the front's row-sender thread after workers complete, before local cleanup/snapshots finish.
 bool part_chunks_flush(std::string& err) {
     {
         std::lock_guard<std::mutex> lk(ptx.mu);
@@ -1014,8 +2003,6 @@ bool part_chunks_flush(std::string& err) {
     }
     return true;
 }
-// the front's run over (any way): the sender drained, the final status sent (took: the tokens taken, or -1 on failure),
-// and the part's reply verified against ok_here
 bool part_chunks_end(int took, bool ok_here, std::string& err) {
     if (!part_chunks_flush(err)) return false;
     part::Writer w;
@@ -1031,7 +2018,7 @@ bool part_chunks_end(int took, bool ok_here, std::string& err) {
     if (!part_reply(rep, err, part_timeout_ms * 6)) return false;
     part::Reader r(rep);
     (void) r.get<int32_t>();
-    const int32_t their = r.get<int32_t>();   // 1: committed, 0: rolled back / invalidated
+    const int32_t their = r.get<int32_t>();
     if (!part::validate_pool_chunk_reply(ok_here, their, r.bad, err, r.at != r.n)) {
         part_lost(err);
         return false;
@@ -1040,7 +2027,6 @@ bool part_chunks_end(int took, bool ok_here, std::string& err) {
 }
 
 // ---- the part server
-// run_dev_chunks on a part: chunk k's frame (false: the front's run ended before it, or the link closed)
 bool part_chunk_in(int k, std::string& err) {
     std::unique_lock<std::mutex> lk(prx_mu);
     const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(part_timeout_ms * 6);
@@ -1052,16 +2038,16 @@ bool part_chunk_in(int k, std::string& err) {
         }
     }
     prx_wait_ms += now_ms() - tw;
-    if (prx_chunks.front()->k == -1) {   // (the front's run ended: left in the queue for the main thread)
+    if (prx_chunks.front()->k == -1) {
         std::fprintf(stderr, "ds4 pool: the front's run ended before its chunk %d\n", k);
         err = kHalted;
         return false;
     }
-    if (prx_chunks.front()->k == -2) {   // (link closed: left in queue so session loop invalidates before exiting)
+    if (prx_chunks.front()->k == -2) {
         err = "pool: the link closed";
         return false;
     }
-    if (prx_chunks.front()->k == -3) {   // (malformed frame: preserved in queue as a terminal error for session loop)
+    if (prx_chunks.front()->k == -3) {
         err = "pool: malformed chunk or end frame from the front";
         return false;
     }
@@ -1073,7 +2059,7 @@ bool part_chunk_in(int k, std::string& err) {
     }
     prx_recycle(prx_hold[k % 2]);
     prx_hold[k % 2] = std::move(f);
-    prx_cv.notify_all();   // (the reader: room for a chunk more)
+    prx_cv.notify_all();
     return true;
 }
 void part_reader_loop() {
@@ -1082,13 +2068,12 @@ void part_reader_loop() {
         std::vector<uint8_t> b;
         pc->set_timeout(0);
         const bool ok = pc->recv_frame(op, b);
-        if (ok && op == part::kChunkShm) {   // (a chunk's rows in the shared block: copied out, its slot freed)
+        if (ok && op == part::kChunkShm) {
             part::Reader r(b);
             const int sl = r.get<int32_t>();
             const uint64_t nraw = r.get<uint64_t>();
             auto f = std::make_unique<PartRows>();
             std::unique_lock<std::mutex> lk(prx_mu);
-            // (two chunks waiting: the front's GPU holds the next in its slot until the part's layers took one)
             prx_cv.wait(lk, [this] { return prx_chunks.size() < 2 || !prx_run; });
             if (r.bad || !pshm.ok() || sl < 0 || sl > 1 || nraw > pshm.cap()) f->k = -3;
             else {
@@ -1132,7 +2117,7 @@ void part_reader_loop() {
                 f->k = -3;
             } else if (f->k >= 0) {
                 if (!part_rows_parse(r, *f)) f->k = -3;
-            } else if (f->k == -1) {   // (the run's end: the front's tokens taken and completion status)
+            } else if (f->k == -1) {
                 if (!part::parse_chunk_end_frame(r, f->T, f->front_ok)) f->k = -3;
             } else {
                 f->k = -3;
@@ -1152,11 +2137,10 @@ bool part_reply_send(int32_t st, const std::string& msg, const part::Writer* w =
     else {
         h.put<double>(part_busy_ms);
         part_busy_ms = 0;
-        if (w != nullptr) h.put_bytes(w->b.data(), w->b.size());   // (one send: the answer in the header's packet)
+        if (w != nullptr) h.put_bytes(w->b.data(), w->b.size());
     }
     return pc->send_frame(part::kReply, h.b.data(), h.b.size());
 }
-// the part server's loop: one front at a time; each connection starts from an empty conversation
 bool part_serve(int port, std::string& err) {
     pc = std::make_unique<part::Conn>();
     if (!pc->listen(port, err)) return false;
@@ -1166,7 +2150,15 @@ bool part_serve(int port, std::string& err) {
     for (;;) {
         if (!pc->accept(err)) return false;
         std::fprintf(stderr, "ds4 pool: front %s connected\n", pc->peer().c_str());
-        reset();
+        if (!sqs.empty()) {
+            for (int s = 0; s < (int) sqs.size(); ++s) {
+                seq_bind(s);
+                reset();
+            }
+            seq_bind(0);
+        } else {
+            reset();
+        }
         part_dargs = DraftArgs();
         prx_chunks.clear();
         prx_ops.clear();
@@ -1201,7 +2193,7 @@ bool part_serve(int port, std::string& err) {
     }
 }
 std::string part_session() {
-    std::string fail;   // (the first failure: every answer after it says so)
+    std::string fail;
     for (;;) {
         std::pair<uint32_t, std::vector<uint8_t>> m;
         {
@@ -1243,7 +2235,8 @@ std::string part_session() {
             const int64_t ctx = r.get<int64_t>();
             const int ch = r.get<int32_t>();
             (void) r.get<int32_t>();
-            if (ver != 2) ok = false, err = "pool protocol version mismatch (got " + std::to_string(ver) + ", need 2)";
+            const int seqs_front = r.get<int32_t>();
+            if (!part::validate_hello_v3(ver, seqs_front, std::max(1, o.seqs), err)) ok = false;
             else if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
             else if (ctx > o.max_context) ok = false, err = "the front's context " + std::to_string(ctx) + " > " +
                                                          std::to_string(o.max_context);
@@ -1252,7 +2245,7 @@ std::string part_session() {
             if (ok) {
                 part_src_list(part_lo);
                 char b[128];
-                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d", part_lo, g.nl - 1, chunk);
+                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d, seqs %d", part_lo, g.nl - 1, chunk, std::max(1, o.seqs));
                 part::Writer h;
                 h.put<int32_t>(0);
                 h.put_str(b);
@@ -1265,6 +2258,7 @@ std::string part_session() {
         case part::kWin: {
             const int64_t p0 = r.get<int64_t>();
             const int T = r.get<int32_t>(), lr = r.get<int32_t>(), sr = r.get<int32_t>();
+            const uint32_t vl_win = r.get<uint32_t>();
             const uint8_t* tk = r.bytes((size_t) std::max(0, T) * 4);
             PartRows pr;
             if (r.bad || tk == nullptr || !part_rows_parse(r, pr)) ok = false, err = "a bad window";
@@ -1273,9 +2267,11 @@ std::string part_session() {
                 std::vector<int> t((size_t) T);
                 std::memcpy(t.data(), tk, (size_t) T * 4);
                 part_cur = &pr;
+                part_cur_vl_win = vl_win;
                 graphs_step = (lr > 0 && T <= kWin);
                 ok = forward(t.data(), T, lr, err, sr);
                 graphs_step = false;
+                part_cur_vl_win = 0;
                 part_cur = nullptr;
                 pp_mark(1);
             }
@@ -1291,6 +2287,7 @@ std::string part_session() {
             const int T = r.get<int32_t>();
             (void) r.get<int32_t>();
             (void) r.get<int32_t>();
+            const uint32_t vl_win = r.get<uint32_t>();
             const uint8_t* tq = r.bytes((size_t) std::max(0, T) * 4);
             PartRows pr;
             if (r.bad || tq == nullptr || T < 1 || !part_rows_parse(r, pr)) ok = false, err = "a bad verify";
@@ -1301,12 +2298,15 @@ std::string part_session() {
                 std::vector<int> d(ids.begin() + 1, ids.end());
                 int acc = 0, next = 0;
                 part_cur = &pr;
+                part_cur_vl_win = vl_win;
                 ok = verify(ids[0], d, t, tp, tk, mp, seed, counter, acc, next, err);
+                part_cur_vl_win = 0;
                 part_cur = nullptr;
                 if (ok) {
                     w.put<int32_t>(acc);
                     w.put<int32_t>(next);
                     part_predraft(next, counter + (uint64_t) acc + 1, w, err);
+                    part::write_logprob_rows(w, lp_k >= 0 ? lp_rows : std::vector<LogprobRow>{});
                 }
             }
             break;
@@ -1323,6 +2323,7 @@ std::string part_session() {
                 if (x < 0) ok = false, err = "the sample failed";
                 w.put<int32_t>(x);
                 part_predraft(x, counter + 1, w, err);
+                part::write_logprob_rows(w, lp_k >= 0 ? lp_rows : std::vector<LogprobRow>{});
             }
             break;
         }
@@ -1353,6 +2354,513 @@ std::string part_session() {
                     for (int x : d) w.put<int32_t>(x);
                     for (float x : c) w.put<float>(x);
                 }
+            }
+            break;
+        }
+        case part::kBind: {
+            const int s = r.get<int32_t>();
+            if (!r.bad && !sqs.empty() && s >= 0 && s < (int) sqs.size()) seq_bind(s);
+            break;
+        }
+        case part::kCopyPrefix: {
+            reply = true;
+            const int src_seq = r.get<int32_t>();
+            const int64_t limit = r.get<int64_t>();
+            if (r.bad) ok = false, err = "a bad copy_prefix";
+            else if (fail.empty()) {
+                const int64_t np = seq_copy_prefix(src_seq, limit, err);
+                if (np <= 0) ok = false;
+                else w.put<int64_t>(np);
+            }
+            break;
+        }
+        case part::kStepMulti: {
+            reply = true;
+            const int n = r.get<int32_t>();
+            const bool spec = r.get<uint8_t>() != 0;
+            const int T = r.get<int32_t>();
+            std::vector<int> sv((size_t) std::max(0, n)), lens((size_t) std::max(0, n));
+            std::vector<int64_t> p0s((size_t) std::max(0, n));
+            for (int i = 0; i < n && !r.bad; ++i) {
+                sv[(size_t) i] = r.get<int32_t>();
+                lens[(size_t) i] = r.get<int32_t>();
+                p0s[(size_t) i] = r.get<int64_t>();
+            }
+            const uint8_t* tq = r.bytes((size_t) std::max(0, T) * 4);
+            PartRows pr;
+            if (r.bad || n < 1 || tq == nullptr || !part_rows_parse(r, pr)) ok = false, err = "a bad step_multi";
+            else {
+                for (int i = 0; i < n; ++i)
+                    if (sv[(size_t) i] < 0 || sv[(size_t) i] >= (int) sqs.size() || seq_pos(sv[(size_t) i]) != p0s[(size_t) i]) {
+                        ok = false;
+                        err = "step_multi seq position mismatch";
+                        break;
+                    }
+            }
+            if (ok && fail.empty()) {
+                std::vector<int> tk((size_t) T);
+                std::memcpy(tk.data(), tq, (size_t) T * 4);
+                std::vector<const int*> tkp((size_t) n);
+                int off = 0;
+                for (int i = 0; i < n; ++i) { tkp[(size_t) i] = tk.data() + off; off += lens[(size_t) i]; }
+                part_cur = &pr;
+                ok = step_runs(sv.data(), tkp.data(), lens.data(), n, spec, err);
+                part_cur = nullptr;
+            }
+            break;
+        }
+        case part::kVerifyMulti: {
+            reply = true;
+            const int idx = r.get<int32_t>();
+            const uint32_t nd = r.get<uint32_t>();
+            std::vector<int> drafts((size_t) std::min<uint32_t>(nd, 64u));
+            for (uint32_t j = 0; j < drafts.size() && !r.bad; ++j) drafts[j] = r.get<int32_t>();
+            const float t = r.get<float>(), tp = r.get<float>();
+            const int tk = r.get<int32_t>();
+            const float mp = r.get<float>();
+            const uint64_t seed = r.get<uint64_t>(), counter = r.get<uint64_t>();
+            if (r.bad || nd > 64u) ok = false, err = "a bad verify_multi";
+            else if (fail.empty()) {
+                int acc = 0, next = 0;
+                ok = verify_multi(idx, drafts, t, tp, tk, mp, seed, counter, acc, next, err);
+                if (ok) {
+                    w.put<int32_t>(acc);
+                    w.put<int32_t>(next);
+                    part::write_logprob_rows(w, lp_k >= 0 ? lp_rows : std::vector<LogprobRow>{});
+                }
+            }
+            break;
+        }
+        case part::kSampleMulti: {
+            reply = true;
+            const int row = r.get<int32_t>();
+            const float t = r.get<float>(), tp = r.get<float>();
+            const int tk = r.get<int32_t>();
+            const float mp = r.get<float>();
+            const uint64_t seed = r.get<uint64_t>(), counter = r.get<uint64_t>();
+            if (r.bad) ok = false, err = "a bad sample_multi";
+            else if (fail.empty()) {
+                const int tok = sample_multi(row, t, tp, tk, mp, seed, counter);
+                if (tok < 0) ok = false, err = "sample_multi failed";
+                w.put<int32_t>(tok);
+                part::write_logprob_rows(w, lp_k >= 0 ? lp_rows : std::vector<LogprobRow>{});
+            }
+            break;
+        }
+        case part::kDraftMulti: {
+            reply = true;
+            const int n = r.get<int32_t>();
+            std::vector<int> sv((size_t) std::max(0, n)), ys((size_t) std::max(0, n));
+            for (int i = 0; i < n && !r.bad; ++i) { sv[(size_t) i] = r.get<int32_t>(); ys[(size_t) i] = r.get<int32_t>(); }
+            const bool has_s = r.get<uint8_t>() != 0;
+            Model::DraftSample ds;
+            if (has_s) {
+                ds.temperature = r.get<float>();
+                ds.top_p = r.get<float>();
+                ds.top_k = r.get<int32_t>();
+                ds.min_p = r.get<float>();
+                ds.seed = r.get<uint64_t>();
+                ds.counter = r.get<uint64_t>();
+            }
+            if (r.bad || n < 2) ok = false, err = "a bad draft_multi";
+            else if (fail.empty()) {
+                std::vector<std::vector<int>> d;
+                std::vector<std::vector<float>> c;
+                ok = draft_multi(sv.data(), ys.data(), n, d, c, err, has_s ? &ds : nullptr);
+                if (ok) {
+                    w.put<int32_t>(n);
+                    for (int i = 0; i < n; ++i) {
+                        w.put<int32_t>((int32_t) d[(size_t) i].size());
+                        for (int x : d[(size_t) i]) w.put<int32_t>(x);
+                        for (float x : c[(size_t) i]) w.put<float>(x);
+                    }
+                }
+            }
+            break;
+        }
+        case part::kStepBatch: {
+            reply = true;
+            std::vector<part::PoolBatchItemWire> items;
+            if (!part::read_batch_items(r, items)) { ok = false; err = "a bad kStepBatch items"; break; }
+            const int n = r.get<int32_t>();
+            const bool spec = r.get<uint8_t>() != 0;
+            const int T = r.get<int32_t>();
+            std::vector<int> sv((size_t) std::max(0, n)), lens((size_t) std::max(0, n));
+            std::vector<int64_t> p0s((size_t) std::max(0, n));
+            for (int i = 0; i < n && !r.bad; ++i) {
+                sv[(size_t) i] = r.get<int32_t>();
+                lens[(size_t) i] = r.get<int32_t>();
+                p0s[(size_t) i] = r.get<int64_t>();
+            }
+            const uint8_t* tq = r.bytes((size_t) std::max(0, T) * 4);
+            PartRows pr;
+            if (r.bad || n != (int) items.size() || tq == nullptr || !part_rows_parse(r, pr)) {
+                ok = false;
+                err = "a bad kStepBatch frame";
+                break;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (sv[(size_t) i] < 0 || sv[(size_t) i] >= (int) sqs.size() || seq_pos(sv[(size_t) i]) != p0s[(size_t) i]) {
+                    ok = false;
+                    err = "kStepBatch seq position mismatch";
+                    break;
+                }
+            }
+            if (ok && fail.empty()) {
+                std::vector<int> tk((size_t) T);
+                std::memcpy(tk.data(), tq, (size_t) T * 4);
+                std::vector<const int*> tkp((size_t) n);
+                int off = 0;
+                for (int i = 0; i < n; ++i) { tkp[(size_t) i] = tk.data() + off; off += lens[(size_t) i]; }
+                part_cur = &pr;
+                ok = step_runs(sv.data(), tkp.data(), lens.data(), n, spec, err);
+                part_cur = nullptr;
+            }
+            if (ok && fail.empty()) {
+                const int saved_lp_k = lp_k, saved_lp_force = lp_force;
+                const int saved_pen_n = pen_n;
+                const float saved_pr = pen_repeat, saved_pf = pen_freq, saved_pp = pen_present;
+                std::vector<part::PoolBatchResultWire> results((size_t) n);
+                std::vector<int> pd_idx, pd_sv, pd_ys;
+                for (int i = 0; i < n && ok; ++i) {
+                    const auto& it = items[(size_t) i];
+                    set_pen(it.pen_n, it.pen_repeat, it.pen_freq, it.pen_present);
+                    std::vector<std::pair<int, float>> bv;
+                    bv.reserve(it.bias.size());
+                    for (const auto& kv : it.bias) bv.push_back({kv.first, kv.second});
+                    set_logit_bias(bv);
+                    lp_k = it.lp_k < 0 ? -1 : std::min(it.lp_k, kTopLogprobs);
+                    lp_force = it.lp_k < 0 ? -1 : it.lp_force;
+                    if (lp_k < 0) lp_rows.clear();
+                    auto& res = results[(size_t) i];
+                    if (spec) {
+                        std::vector<int> drafts(it.tokens.begin() + 1, it.tokens.end());
+                        int acc = 0, next = -1;
+                        ok = verify_multi(i, drafts, it.temperature, it.top_p, it.top_k, it.min_p, it.seed, it.counter,
+                                          acc, next, err);
+                        res.accepted = acc;
+                        res.next = next;
+                    } else {
+                        res.accepted = 0;
+                        res.next = sample_multi(i, it.temperature, it.top_p, it.top_k, it.min_p, it.seed, it.counter);
+                        if (res.next < 0) ok = false, err = "kStepBatch sample_multi failed";
+                    }
+                    if (lp_k >= 0) res.lp = lp_rows;
+                    if (ok && it.want_predraft && g.n_mtp > 0 && res.next >= 0) {
+                        pd_idx.push_back(i);
+                        pd_sv.push_back(it.seq);
+                        pd_ys.push_back(res.next);
+                    }
+                }
+                set_pen(saved_pen_n, saved_pr, saved_pf, saved_pp);
+                set_logit_bias({});
+                lp_k = saved_lp_k;
+                lp_force = saved_lp_force;
+                // Piggyback next-round predrafts: draft_multi for >= 2 eligible items, single-seq draft() fallback for 1
+                if (ok && pd_idx.size() >= 2 && can_draft_multi(pd_sv.data(), (int) pd_sv.size())) {
+                    std::vector<Model::DraftSample> dsamp;
+                    if (dice_cfg.enabled) {
+                        dsamp.reserve(pd_idx.size());
+                        for (size_t k = 0; k < pd_idx.size(); ++k) {
+                            const int idx = pd_idx[k];
+                            const auto& it = items[(size_t) idx];
+                            const auto& res = results[(size_t) idx];
+                            const uint64_t next_counter = it.counter + (spec ? (uint64_t) res.accepted + 1 : 1);
+                            dsamp.push_back({it.temperature, it.top_p, it.min_p, it.top_k, it.seed, next_counter});
+                        }
+                    }
+                    std::vector<std::vector<int>> dm;
+                    std::vector<std::vector<float>> cm;
+                    std::string derr;
+                    if (draft_multi(pd_sv.data(), pd_ys.data(), (int) pd_sv.size(), dm, cm, derr,
+                                    dice_cfg.enabled ? dsamp.data() : nullptr)) {
+                        for (size_t k = 0; k < pd_idx.size(); ++k) {
+                            auto& res = results[(size_t) pd_idx[k]];
+                            res.has_predraft = 1;
+                            res.predrafts.assign(dm[k].begin(), dm[k].end());
+                            res.preconf = cm[k];
+                        }
+                    }
+                } else if (ok && pd_idx.size() == 1) {
+                    const int i = pd_idx[0];
+                    const auto& it = items[(size_t) i];
+                    auto& res = results[(size_t) i];
+                    const uint64_t next_counter = it.counter + (spec ? (uint64_t) res.accepted + 1 : 1);
+                    const int saved_sq = sq_bound;
+                    seq_bind(it.seq);
+                    std::vector<int> d;
+                    std::vector<float> c;
+                    std::string derr;
+                    const bool dok = dice_cfg.enabled
+                                         ? draft(res.next, d, c, derr, it.temperature, it.top_p, it.top_k, it.min_p,
+                                                 it.seed, next_counter, 0, 0.0f, 0.0f, 0)
+                                         : draft(res.next, d, c, derr, 0.0f, 1.0f, 0, 0.0f, 0, 0, 0, 0.0f, 0.0f, 0);
+                    if (dok) {
+                        res.has_predraft = 1;
+                        res.predrafts.assign(d.begin(), d.end());
+                        res.preconf = c;
+                    }
+                    seq_bind(saved_sq);
+                }
+                if (ok && !part::write_batch_results(w, results)) ok = false, err = "failed to write kStepBatch results";
+            }
+            break;
+        }
+        case part::kFeedRagged: {
+            reply = true;
+            const uint32_t ns = r.get<uint32_t>();
+            std::vector<Model::RaggedItem> rag_items;
+            std::vector<std::vector<int32_t>> rag_toks_keep;
+            rag_items.reserve(ns);
+            rag_toks_keep.reserve(ns);
+            struct WireSl {
+                int seq, off, n, snap_slot, snap_ix, tap_off, tap_nr, logit_row;
+                int64_t p0;
+                bool want_logits;
+            };
+            std::vector<WireSl> wsl(ns);
+            for (uint32_t i = 0; i < ns && !r.bad; ++i) {
+                wsl[i].seq = r.get<int32_t>();
+                wsl[i].off = r.get<int32_t>();
+                wsl[i].n = r.get<int32_t>();
+                wsl[i].p0 = r.get<int64_t>();
+                wsl[i].want_logits = r.get<uint8_t>() != 0;
+                wsl[i].snap_slot = r.get<int32_t>();
+                wsl[i].snap_ix = r.get<int32_t>();
+                wsl[i].tap_off = r.get<int32_t>();
+                wsl[i].tap_nr = r.get<int32_t>();
+                wsl[i].logit_row = r.get<int32_t>();
+            }
+            const int T_total = r.get<int32_t>();
+            (void) r.get<int32_t>();   // n_logits_rag
+            (void) r.get<int32_t>();   // n_snaps
+            (void) r.get<int32_t>();   // tap_total
+            const uint8_t* ft = r.bytes((size_t) std::max(0, T_total) * 4);
+            PartRows pr;
+            if (r.bad || ns < 1 || ft == nullptr || !part_rows_parse(r, pr)) {
+                ok = false;
+                err = "a bad kFeedRagged";
+                break;
+            }
+            std::vector<int32_t> flat((size_t) T_total);
+            std::memcpy(flat.data(), ft, (size_t) T_total * 4);
+            for (uint32_t i = 0; i < ns; ++i) {
+                if (wsl[i].off < 0 || wsl[i].n < 1 || wsl[i].off + wsl[i].n > T_total) {
+                    ok = false;
+                    err = "kFeedRagged slice out of bounds";
+                    break;
+                }
+                rag_toks_keep.emplace_back(flat.begin() + wsl[i].off, flat.begin() + wsl[i].off + wsl[i].n);
+                Model::RaggedItem it;
+                it.seq = wsl[i].seq;
+                it.tokens = rag_toks_keep.back().data();
+                it.n = wsl[i].n;
+                it.want_logits = wsl[i].want_logits;
+                it.snap_slot = wsl[i].snap_slot;
+                rag_items.push_back(it);
+            }
+            if (ok && fail.empty()) {
+                part_cur = &pr;
+                ok = feed_ragged(rag_items.data(), (int) rag_items.size(), err);
+                part_cur = nullptr;
+            }
+            break;
+        }
+        case part::kSlotSave: {
+            reply = true;
+            const int64_t f_pos = r.get<int64_t>();
+            if (r.bad || f_pos != pos || state_dirty || g.dsp2.active) {
+                ok = false;
+                err = "slot save state mismatch";
+                break;
+            }
+            for (Dev& d : devs) { cudaSetDevice(d.id); cudaStreamSynchronize(d.st); }
+            w.put<int64_t>(pos);
+            for (size_t i = 0; i < L.size() && ok; ++i) {
+                if (!part_layer_on_part(L[i])) continue;
+                const Layer& l = L[i];
+                cudaSetDevice(devs[(size_t) l.dev].id);
+                const uint64_t wb = (uint64_t) g.win * win_rb();
+                const uint64_t cn = l.c_kv ? (uint64_t) l.ratio * (uint64_t) g.hd : 0;
+                w.put<uint64_t>(wb);
+                const size_t wo = w.b.size(); w.b.resize(wo + (size_t) wb);
+                if (cudaMemcpy(w.b.data() + wo, l.win, (size_t) wb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    ok = false; err = "part slot win read failed"; break;
+                }
+                w.put<uint64_t>(cn);
+                if (cn > 0) {
+                    const size_t cb = (size_t) cn * 4, co = w.b.size();
+                    w.b.resize(co + 2 * cb);
+                    if (cudaMemcpy(w.b.data() + co, l.c_kv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(w.b.data() + co + cb, l.c_score, cb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        ok = false; err = "part slot comp read failed"; break;
+                    }
+                }
+            }
+            for (size_t s = 0; s < srcs.size() && ok; ++s) {
+                if (away(srcs[s].layer)) continue;
+                const Src& sr = srcs[s];
+                const uint64_t rows = (uint64_t) src_rows(sr);
+                w.put<uint64_t>(rows);
+                if (rows == 0) continue;
+                const int di = L[(size_t) sr.layer].dev;
+                const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb(), so = w.b.size();
+                w.b.resize(so + cb + ib);
+                cudaSetDevice(devs[(size_t) di].id);
+                if (cudaMemcpy(w.b.data() + so, sr.ckv[(size_t) di], cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    (sr.ik[(size_t) di] != nullptr && cudaMemcpy(w.b.data() + so + cb, sr.ik[(size_t) di], ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
+                    ok = false; err = "part slot src read failed"; break;
+                }
+            }
+            if (ok) {
+                const std::vector<int> cs = slot_checks();
+                w.put<uint64_t>((uint64_t) cs.size());
+                for (int k : cs) {
+                    const Check& c = check_at(k);
+                    const uint64_t role = k < 3 ? (uint64_t) k : c.shared ? 4 : 3, cp = (uint64_t) c.pos;
+                    w.put<uint64_t>(role);
+                    w.put<uint64_t>(cp);
+                    for (size_t i = 0; i < L.size(); ++i) {
+                        if (!part_layer_on_part(L[i])) continue;
+                        w.put_bytes(c.win[i].data(), (size_t) g.win * win_rb());
+                        if (L[i].c_kv) {
+                            const size_t cb = (size_t) L[i].ratio * g.hd * 4;
+                            w.put_bytes(c.comp[2 * i].data(), cb);
+                            w.put_bytes(c.comp[2 * i + 1].data(), cb);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case part::kSlotLoad: {
+            reply = true;
+            const int64_t n_pos = r.get<int64_t>();
+            const uint8_t* tq = r.bytes((size_t) std::max<int64_t>(0, n_pos) * 4);
+            const uint64_t np = r.get<uint64_t>();
+            for (uint64_t k = 0; k < np && !r.bad; ++k) { (void) r.get<uint64_t>(); (void) r.get<uint64_t>(); (void) r.get<uint64_t>(); }
+            if (r.bad || n_pos <= 0 || n_pos > o.max_context || tq == nullptr) {
+                ok = false;
+                err = "a bad kSlotLoad";
+                break;
+            }
+            if (kv_elastic && !ensure_kv_mapped(sqs.empty() ? 0 : sq_bound, n_pos + 16, err)) { ok = false; break; }
+            std::vector<int32_t> toks_in((size_t) n_pos);
+            std::memcpy(toks_in.data(), tq, (size_t) n_pos * 4);
+            for (Dev& d : devs) { cudaSetDevice(d.id); cudaStreamSynchronize(d.st); }
+            for (size_t i = 0; i < L.size() && ok; ++i) {
+                if (!part_layer_on_part(L[i])) continue;
+                Layer& l = L[i];
+                const uint64_t wb = r.get<uint64_t>();
+                const uint8_t* wp = r.bytes((size_t) wb);
+                const uint64_t cn = r.get<uint64_t>();
+                const uint8_t* cp = cn > 0 ? r.bytes((size_t) cn * 8) : nullptr;
+                if (r.bad || wb != (uint64_t) g.win * win_rb() || cn != (l.c_kv ? (uint64_t) l.ratio * g.hd : 0)) {
+                    ok = false; err = "part slot load layer mismatch"; break;
+                }
+                cudaSetDevice(devs[(size_t) l.dev].id);
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& lm = member(l, m);
+                    if (cudaMemcpy(lm.win, wp, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess ||
+                        (cn > 0 && (cudaMemcpy(lm.c_kv, cp, (size_t) cn * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                                    cudaMemcpy(lm.c_score, cp + (size_t) cn * 4, (size_t) cn * 4, cudaMemcpyHostToDevice) != cudaSuccess))) {
+                        ok = false; err = "part slot load cudaMemcpy failed"; break;
+                    }
+                }
+            }
+            for (const Src& s : srcs) {
+                if (!ok || away(s.layer)) continue;
+                const uint64_t rows = r.get<uint64_t>();
+                if (r.bad || rows != (uint64_t) (n_pos / std::max(1, s.ratio))) {
+                    ok = false; err = "part slot load src mismatch"; break;
+                }
+                if (rows == 0) continue;
+                const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
+                const uint8_t* sp = r.bytes(cb + ib);
+                if (r.bad) { ok = false; err = "part slot load src truncated"; break; }
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
+                    cudaSetDevice(devs[di].id);
+                    if ((s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], sp, cb, cudaMemcpyHostToDevice) != cudaSuccess) ||
+                        (s.ik[di] != nullptr && cudaMemcpy(s.ik[di], sp + cb, ib, cudaMemcpyHostToDevice) != cudaSuccess)) {
+                        ok = false; err = "part slot load src cudaMemcpy failed"; break;
+                    }
+                }
+            }
+            const uint32_t n_psrc = ok ? r.get<uint32_t>() : 0u;
+            for (uint32_t psi = 0; ok && psi < n_psrc; ++psi) {
+                const int32_t sidx = r.get<int32_t>();
+                const uint64_t rows = r.get<uint64_t>();
+                if (r.bad || sidx < 0 || sidx >= (int32_t) srcs.size()) {
+                    ok = false; err = "part slot load part_src invalid"; break;
+                }
+                const Src& s = srcs[(size_t) sidx];
+                if (rows != (uint64_t) (n_pos / std::max(1, s.ratio))) {
+                    ok = false; err = "part slot load part_src rows mismatch"; break;
+                }
+                if (rows == 0) continue;
+                const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
+                const uint8_t* sp = r.bytes(cb + ib);
+                if (r.bad) { ok = false; err = "part slot load part_src truncated"; break; }
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
+                    cudaSetDevice(devs[di].id);
+                    if ((s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], sp, cb, cudaMemcpyHostToDevice) != cudaSuccess) ||
+                        (s.ik[di] != nullptr && cudaMemcpy(s.ik[di], sp + cb, ib, cudaMemcpyHostToDevice) != cudaSuccess)) {
+                        ok = false; err = "part slot load part_src cudaMemcpy failed"; break;
+                    }
+                }
+            }
+            const uint64_t nc = ok ? r.get<uint64_t>() : 0;
+            Check got[3];
+            std::vector<Check> got_mk;
+            for (uint64_t k = 0; ok && k < nc; ++k) {
+                const uint64_t role = r.get<uint64_t>(), cp = r.get<uint64_t>();
+                if (r.bad || role > 4 || (role < 3 && got[role].pos >= 0)) { ok = false; err = "part slot checks damaged"; break; }
+                if (role >= 3) { got_mk.emplace_back(); got_mk.back().shared = role == 4; }
+                Check& c = role < 3 ? got[role] : got_mk.back();
+                c.pos = (int64_t) cp;
+                c.win.resize(L.size());
+                c.comp.resize(L.size() * 2);
+                for (size_t i = 0; i < L.size(); ++i) {
+                    if (!part_layer_on_part(L[i])) continue;
+                    const size_t wb = (size_t) g.win * win_rb(), cb = L[i].c_kv ? (size_t) L[i].ratio * g.hd * 4 : 0;
+                    const uint8_t* wp = r.bytes(wb);
+                    const uint8_t* cmp = cb > 0 ? r.bytes(2 * cb) : nullptr;
+                    if (r.bad) { ok = false; err = "part slot check truncated"; break; }
+                    c.win[i].assign(wp, wp + wb);
+                    if (cb > 0) {
+                        c.comp[2 * i].resize(cb / 4);
+                        c.comp[2 * i + 1].resize(cb / 4);
+                        std::memcpy(c.comp[2 * i].data(), cmp, cb);
+                        std::memcpy(c.comp[2 * i + 1].data(), cmp + cb, cb);
+                    }
+                }
+            }
+            if (ok) {
+                pos = n_pos;
+                toks.swap(toks_in);
+                ctoks.resize((size_t) pos);
+                for (size_t i = 0; i < (size_t) pos; ++i)
+                    ctoks[i] = img_tok >= 0 && toks[i] == img_tok ? -1 : (toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0);
+                for (int k = 0; k < 3; ++k) ck[k] = std::move(got[k]);
+                mk = std::move(got_mk);
+                for (Check& x : mk) {
+                    x.used = ++mark_clock;
+                    if (freetoken_on) x.prio = x.shared ? (uint8_t) kAnchorShared : 0;
+                }
+                while ((int) mk.size() > marks_cap()) {
+                    std::vector<MarkUse> u;
+                    for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used, x.prio});
+                    mk.erase(mk.begin() + (freetoken_on ? freetoken_mark_victim(u) : mark_victim(u)));
+                }
+                n_logits = 0;
+                logits_all = false;
+                chunk_logits.clear();
+                state_dirty = false;
+                slot_held = false;
+            } else {
+                reset();
             }
             break;
         }
@@ -1398,7 +2906,7 @@ std::string part_session() {
                 }
                 if (!run_ok && !halted) ok = false;
             }
-            {   // (the run over here: the reader takes what the front still sends without holding it back)
+            {
                 std::lock_guard<std::mutex> lk(prx_mu);
                 prx_run = false;
                 prx_cv.notify_all();
@@ -1408,7 +2916,6 @@ std::string part_session() {
                              "the front's rows (%.0f ms copying them out of the shared memory)\n", n, fp.ends.size(),
                              now_ms() - t_op, prx_wait_ms, prx_copy_ms);
             prx_wait_ms = prx_copy_ms = 0;
-            // the front's end of the run: wait for it (its chunks this run did not take dropped)
             int took = -1, front_ok = 0;
             part::PoolChunkEndEvent end_ev = part::PoolChunkEndEvent::kTimeout;
             for (;;) {
@@ -1482,7 +2989,7 @@ std::string part_session() {
             break;
         case part::kBegin:
             begin_request();
-            part_dargs = DraftArgs();   // (a request's first draft call says whether it drafts)
+            part_dargs = DraftArgs();
             break;
         case part::kPenalties: {
             const int n = r.get<int32_t>();
@@ -1500,12 +3007,20 @@ std::string part_session() {
             set_logit_bias(e);
             break;
         }
-        case part::kLogprobs:
-            break;   // (the front keeps none through the link)
+        case part::kLogprobs: {
+            const int k = r.get<int32_t>();
+            const int force = r.get<int32_t>();
+            if (!r.bad) {
+                lp_k = k < 0 ? -1 : std::min(k, kTopLogprobs);
+                lp_force = k < 0 ? -1 : force;
+                if (lp_k < 0) lp_rows.clear();
+            }
+            break;
+        }
         case part::kSync:
             reply = true;
             break;
-        case part::kShm: {   // (a front on this PC: the block its chunks' rows come through)
+        case part::kShm: {
             reply = true;
             const std::string name = r.str();
             const uint64_t cap = r.get<uint64_t>();
@@ -1539,8 +3054,7 @@ std::string part_session() {
         pp_redirect = -1;
     }
 }
-// the part: the next round's drafts after token y, with the last draft call's arguments, into an answer (n -1: none) -
-// the front takes them when its draft() asks the same, a round trip fewer a round
+// the part: the next round's drafts after token y, with the last draft call's arguments, into an answer (n -1: none)
 void part_predraft(int y, uint64_t next_counter, part::Writer& w, std::string& err) {
     std::vector<int> nd;
     std::vector<float> nc;
@@ -1549,8 +3063,6 @@ void part_predraft(int y, uint64_t next_counter, part::Writer& w, std::string& e
         a.counter = next_counter;
         part_dargs.counter = next_counter;
     }
-    // (with the last call's cut: the lazy head makes only the rows that cut can keep - none at a cut first draft, the
-    //  head's 5 rows a third of a round; MAYA_POOL_FULL_DRAFT=1: the whole block, cut by the front alone)
     static const bool full = std::getenv("MAYA_POOL_FULL_DRAFT") != nullptr;
     if (a.set && g.n_mtp > 0 && y >= 0 &&
         (full ? draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, next_counter, 0, 0.0f, 0.0f, 0)
@@ -1591,23 +3103,20 @@ void set_pen(int last_n, float repeat, float freq, float present) {
     pen_freq = freq;
     pen_present = present;
 }
-// MAYA_MIXED_GUESS_STATS=1 (a front, measuring only): how often the next round's window could have been guessed
-// before the part's verify ended - every draft kept, `next` the round's block's first token past its cut, the next
-// round's drafts the block's tokens after it (MAYA_POOL_FULL_DRAFT=1 on the part: the whole block comes back)
 struct GuessStats {
     bool on = std::getenv("MAYA_MIXED_GUESS_STATS") != nullptr;
     bool pending = false, all = false;
-    std::vector<int> block;   // the last round's drafts as they came, before the cut
-    int n = 0;                // ... of them the round offered
+    std::vector<int> block;
+    int n = 0;
     int64_t rounds = 0, all_kept = 0, next_hit = 0, win_hit = 0;
 } mg;
-void mg_round(int m, int n) {   // (part_verify: the verdict)
+void mg_round(int m, int n) {
     if (!mg.on) return;
     ++mg.rounds;
     mg.pending = true;
     mg.all = m == n;
 }
-void mg_draft(int y, const std::vector<int>& whole, const std::vector<int>& out) {   // (part_draft: the next drafts)
+void mg_draft(int y, const std::vector<int>& whole, const std::vector<int>& out) {
     if (!mg.on) return;
     if (mg.pending && mg.all) {
         ++mg.all_kept;
@@ -1624,11 +3133,14 @@ void mg_draft(int y, const std::vector<int>& whole, const std::vector<int>& out)
     mg.n = (int) out.size();
 }
 std::string part_stats() const {
-    char b[480];
+    char b[560];
     int k = std::snprintf(b, sizeof b, "pool: %lld verify rounds, %lld answers, %lld drafts from answers; own layers (verify) %.0f ms, sending %.0f ms, "
                   "waiting for answers %.0f ms (the part busy %.0f ms of it, the link the rest), %.1f MB sent",
                   (long long) part_rounds, (long long) part_waits, (long long) part_pre_hits, part_local_ms, part_net_ms, part_wait_ms,
                   part_remote_ms, part_tx_bytes / 1e6);
+    if (part_pipe_batches > 0 && k > 0 && k < (int) sizeof b)
+        k += std::snprintf(b + k, sizeof b - (size_t) k, "; pipe: %lld batches (%lld items)",
+                           (long long) part_pipe_batches, (long long) part_pipe_items);
     if (mg.on && k > 0 && k < (int) sizeof b)
         std::snprintf(b + k, sizeof b - (size_t) k, "; guess: %lld rounds, %lld all kept, %lld next = the block's, %lld "
                       "whole window guessed", (long long) mg.rounds, (long long) mg.all_kept, (long long) mg.next_hit,

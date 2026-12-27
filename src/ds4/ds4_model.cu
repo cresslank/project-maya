@@ -1407,6 +1407,8 @@ struct Layer {
     // the window's raw rows (kv, then score) to replay the accepted ones
     uint8_t* ring_bak = nullptr;
     float *c_snap = nullptr, *c_rows = nullptr;
+    uint8_t* ring_bak_slot[2] = {nullptr, nullptr};
+    float *c_snap_slot[2] = {nullptr, nullptr}, *c_rows_slot[2] = {nullptr, nullptr};
     unsigned long long* vram_tab = nullptr;     // device [n_exp]
     std::vector<std::array<x3::Mat, 3>> vm;     // expert -> its gate, up, down as EXL3 views of its VRAM blob
     std::vector<uint64_t> region_off;           // expert -> file region (offset, bytes, file)
@@ -1827,7 +1829,7 @@ struct Model::Impl {
     bool& seq_slot_held_mut(int s) { return s == sq_bound ? slot_held : sqs[(size_t) s].slot_held; }
     bool ragged_ready() const {
         if (g.dsp2.active) return false;
-        if (chunk <= 0 || lend_broken || is_drain_broken() || yc_active || part_srv || part_link() || sqs.empty())
+        if (chunk <= 0 || lend_broken || is_drain_broken() || yc_active || sqs.empty())
             return false;
         for (int il = 0; il < g.nl; ++il)
             if (L[(size_t) il].nm != 1 || L[(size_t) il].back) return false;
@@ -1839,6 +1841,7 @@ struct Model::Impl {
         ly_run = false;
         if (layer_yield <= 0 || !between_run || !between_wants || disallowed) return;
         const char* why = nullptr;
+        if (part_link() || part_srv) why = "pool uses chunk-boundary yield";
         for (int il = 0; il < g.nl && why == nullptr; ++il) {
             if (L[(size_t) il].nm != 1) why = "pure layer-split only (nm == 1)";
             else if (L[(size_t) il].back) why = "no n@g back-split layers";
@@ -7647,12 +7650,11 @@ struct Model::Impl {
                     bool pipe_single_gpu = !devs.empty() && groups.size() == devs.size();
                     for (const Group& G : groups) pipe_single_gpu = pipe_single_gpu && G.mem.size() == 1;
                     const bool common_el_ok = kv_el_env == 1 && pipe_single_gpu && NH == 1 && helper_id < 0 &&
-                                              helper_n == 0 && !pk.fitq && !part_srv && !front_only &&
-                                              o.remote_part.empty() && !rh_lead && !rh_serve && vmm::api().ok;
+                                              helper_n == 0 && !pk.fitq && !rh_lead && !rh_serve && vmm::api().ok;
                     const bool exl3_el_ok = devs.size() == 1 && !pk.gguf && !file_experts;
                     bool mx_el_ok = pk.gguf && o.mmap_experts <= 0 && !ram_tier;
                     for (const Layer& l : L) {
-                        if (!mx_el_ok || l.mtp) continue;
+                        if (!mx_el_ok || l.mtp || away(l.il)) continue;
                         mx_el_ok = l.lay.fmt == gg::kFmtMXFP4 && l.nm == 1 && l.n_cls <= 1 && !l.vram_mxp2 &&
                                    l.dev >= 0 && (size_t) l.dev < devs.size();
                     }
@@ -11947,10 +11949,23 @@ struct Model::Impl {
             // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
             //  compressor's rows by row - and each its own compressor snapshot, one a conversation)
             if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
-            if (l.kv_src && l.ratio > 1 &&
-                (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
-                 !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err)))
-                return false;
+            l.ring_bak_slot[0] = l.ring_bak;
+            if (l.kv_src && l.ratio > 1) {
+                if (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
+                    !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err))
+                    return false;
+                l.c_snap_slot[0] = l.c_snap;
+                l.c_rows_slot[0] = l.c_rows;
+            }
+            // Cross-host 2-micro-batch pipelining: double-buffer front speculative backups for disjoint A/B batches.
+            if (o.seqs > 1 && (!o.remote_part.empty() || front_only) && !away(l.il)) {
+                if (!dalloc(d, l.ring_bak_slot[1], (size_t) kWin * win_rb(), err)) return false;
+                if (l.kv_src && l.ratio > 1) {
+                    if (!dalloc(d, l.c_snap_slot[1], (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
+                        !dalloc(d, l.c_rows_slot[1], (size_t) 2 * kWin * g.hd, err))
+                        return false;
+                }
+            }
         }
         return dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct);
     }
@@ -13464,7 +13479,7 @@ struct Model::Impl {
         if (kv_elastic) {
             bool all_ok = true;
             for (const Layer& l : L)
-                if (!l.mtp && (l.n_cls > 1 || l.nm != 1 || l.dev < 0 || (size_t) l.dev >= devs.size() || l.vram_mxp2))
+                if (!l.mtp && !away(l.il) && (l.n_cls > 1 || l.nm != 1 || l.dev < 0 || (size_t) l.dev >= devs.size() || l.vram_mxp2))
                     all_ok = false;
             if (!all_ok) {
                 err = "DS4_KV_ELASTIC=1 requires single-device uniform trunk layers";
@@ -13485,7 +13500,7 @@ struct Model::Impl {
             std::vector<std::vector<int>> lord(L.size());
             std::vector<std::vector<float>> lsh(L.size());
             for (const Layer& l : L) {
-                if (l.mtp) continue;
+                if (l.mtp || away(l.il)) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -13510,7 +13525,7 @@ struct Model::Impl {
                 using ElCand = std::pair<float, int>;   // (neg score so max-heap pops lowest score first)
                 std::priority_queue<ElCand> pq;
                 for (const Layer& l : L) {
-                    if (l.mtp || l.dev != (int) di) continue;
+                    if (l.mtp || away(l.il) || l.dev != (int) di) continue;
                     const int min_keep = l.gp_cls >= 0 ? std::max(2, gp_min_static)
                                                        : std::max(2 + recent_n, n_tail[(size_t) l.il] + 2);
                     if (l.n_vram > min_keep) {
@@ -13523,7 +13538,7 @@ struct Model::Impl {
                 auto cur_reclaim = [&]() -> size_t {
                     size_t tot = 0;
                     for (const Layer& l : L)
-                        if (!l.mtp && l.dev == (int) di && el_k[(size_t) l.il] > 0)
+                        if (!l.mtp && !away(l.il) && l.dev == (int) di && el_k[(size_t) l.il] > 0)
                             tot += kv_vmm::align_up((size_t) el_k[(size_t) l.il] * unit(l), gran);
                     return tot;
                 };
@@ -13546,7 +13561,7 @@ struct Model::Impl {
                 // and post-shrink VRAM keeps >= reserve-mib headroom on every GPU.
                 size_t vmm_pad_bytes = 0;
                 for (const Layer& l : L) {
-                    if (l.mtp || l.dev != (int) di) continue;
+                    if (l.mtp || away(l.il) || l.dev != (int) di) continue;
                     if (el_k[(size_t) l.il] > 0) {
                         const size_t raw_b = (size_t) el_k[(size_t) l.il] * unit(l);
                         vmm_pad_bytes += kv_vmm::align_up(raw_b, gran) - raw_b;
@@ -14030,7 +14045,7 @@ struct Model::Impl {
                 int tot_el = 0;
                 size_t tot_el_b = 0;
                 for (Layer& l : L) {
-                    if (l.mtp || l.dev != (int) di || el_k[(size_t) l.il] <= 0) continue;
+                    if (l.mtp || away(l.il) || l.dev != (int) di || el_k[(size_t) l.il] <= 0) continue;
                     int k = el_k[(size_t) l.il];
                     const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                     double sum = 0;
@@ -17266,10 +17281,16 @@ struct Model::Impl {
     void seq_bind(int s) {
         if (sqs.empty() || s == sq_bound || s < 0 || s >= (int) sqs.size()) return;
         dtree.valid = false;
+        part_pre.have = false;
         seq_park();
         sq_bound = s;
         seq_point(s);
         seq_unpark();
+        if (part_link()) {
+            part::Writer w;
+            w.put<int32_t>(s);
+            part_mirror(part::kBind, w);
+        }
     }
     int64_t seq_pos(int s) const { return sqs.empty() || s == sq_bound ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
@@ -17277,7 +17298,7 @@ struct Model::Impl {
     }
     int64_t seq_clonable_prefix(int src_seq, int64_t limit) const {
         if (sqs.empty() || src_seq < 0 || src_seq >= (int) sqs.size() || src_seq == sq_bound ||
-            is_drain_broken() || part_link() || limit < 2) return 0;
+            is_drain_broken() || limit < 2) return 0;
         const SeqState& S = sqs[(size_t) src_seq];
         if (S.state_dirty || S.pos <= 0 || (int64_t) S.toks.size() != S.pos) return 0;
         const int64_t lim = std::min(limit, S.pos);
@@ -17299,7 +17320,7 @@ struct Model::Impl {
     }
     int64_t seq_copy_prefix(int src_seq, int64_t limit, std::string& err) {
         if (sqs.empty() || src_seq < 0 || src_seq >= (int) sqs.size() || src_seq == sq_bound ||
-            is_drain_broken() || part_link() || limit < 2) return 0;
+            is_drain_broken() || limit < 2) return 0;
         const SeqState& S = sqs[(size_t) src_seq];
         if (S.state_dirty || S.pos <= 0 || (int64_t) S.toks.size() != S.pos) return 0;
         const int64_t lim = std::min(limit, S.pos);
@@ -17343,6 +17364,7 @@ struct Model::Impl {
         const size_t full_wb = (size_t) g.win * win_rb();
         const size_t copy_wb = n_pos < (int64_t) g.win ? (size_t) n_pos * win_rb() : full_wb;
         for (size_t i = 0; i < L.size(); ++i) {
+            if (away(L[i].il) || (front_only && L[i].mtp)) continue;
             for (int m = 0; m < L[i].nm; ++m) {
                 Layer& lm = member(L[i], m);
                 Dev& d = devs[(size_t) lm.dev];
@@ -17437,6 +17459,12 @@ struct Model::Impl {
                 dsp2_reset_seq(dsp2_seqs[(size_t) sq_bound]);
             }
         }
+        if (part_link()) {
+            if (!part_copy_prefix(src_seq, limit, n_pos, err)) {
+                state_dirty = true;
+                return 0;
+            }
+        }
         pos = n_pos;
         toks.assign(S.toks.begin(), S.toks.begin() + (size_t) n_pos);
         ctoks.assign(S.ctoks.begin(), S.ctoks.begin() + (size_t) n_pos);
@@ -17514,7 +17542,7 @@ struct Model::Impl {
                     int best_li = -1;
                     float best_sc = 1e30f;
                     for (const Layer& l : L) {
-                        if (l.mtp || l.dev != (int) di || l.n_el_live <= 0) continue;
+                        if (l.mtp || away(l.il) || l.dev != (int) di || l.n_el_live <= 0) continue;
                         const float sc = l.el_score[(size_t) (l.n_el_live - 1)];
                         if (sc < best_sc) {
                             best_sc = sc;
@@ -17602,7 +17630,7 @@ struct Model::Impl {
         std::vector<uint8_t> blob;
         auto has_host_copy = [&](const Layer& l, int e) -> bool {
             if (e < 0 || e >= l.n_exp) return false;
-            if (l.lay.fmt == gg::kFmtMXFP4) return !l.ram.empty() && l.ram[(size_t) e] >= 0;
+            if (l.lay.fmt == gg::kFmtMXFP4) return (!l.ram.empty() && l.ram[(size_t) e] >= 0) || l.mx_file[0] >= 0;
             return (size_t) e < l.hh.size() && l.hh[(size_t) e][0] != nullptr;
         };
         for (size_t di = 0; di < devs.size(); ++di) {
@@ -17727,7 +17755,8 @@ struct Model::Impl {
         mk.clear();
         mark_prio_hints.clear();
         if (skip_gpu) return;
-        for (Layer& l0 : L)
+        for (Layer& l0 : L) {
+            if (away(l0.il) || (front_only && l0.mtp)) continue;
             for (int m = 0; m < l0.nm; ++m) {
                 Layer& l = member(l0, m);
                 Dev& d = devs[(size_t) l.dev];
@@ -17736,6 +17765,7 @@ struct Model::Impl {
                 if (l.c_kv) cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st);
                 if (l.c_score) cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st);
             }
+        }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
@@ -17765,6 +17795,7 @@ struct Model::Impl {
         tmp.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
+            if (away(l.il) || (front_only && l.mtp)) continue;
             Dev& d = devs[(size_t) l.dev];
             if (cudaSetDevice(d.id) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -17933,6 +17964,7 @@ struct Model::Impl {
         if (c.pos < 0 || (size_t) c.pos > toks.size() || c.win.size() != L.size() || c.comp.size() < L.size() * 2)
             return false;
         for (size_t i = 0; i < L.size(); ++i) {
+            if (away(L[i].il) || (front_only && L[i].mtp)) continue;
             if (c.win[i].size() != (size_t) g.win * win_rb()) return false;
             if (L[i].c_kv && (c.comp[2 * i].size() != (size_t) L[i].ratio * g.hd ||
                               c.comp[2 * i + 1].size() != (size_t) L[i].ratio * g.hd))
@@ -17946,7 +17978,8 @@ struct Model::Impl {
         chunk_logits.clear();
         slot_held = false;
         dtree.valid = false;
-        for (size_t i = 0; i < L.size(); ++i)
+        for (size_t i = 0; i < L.size(); ++i) {
+            if (away(L[i].il) || (front_only && L[i].mtp)) continue;
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
@@ -17965,6 +17998,7 @@ struct Model::Impl {
                     }
                 }
             }
+        }
         for (Dev& d : devs) {
             if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -18263,6 +18297,7 @@ struct Model::Impl {
         }
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
+            if (away(l.il) || (front_only && l.mtp)) continue;
             const Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
             uint64_t wb = 0, cn = 0;
@@ -18337,6 +18372,7 @@ struct Model::Impl {
             }
         }
         for (const Src& s : srcs) {
+            if (away(s.layer)) continue;
             uint64_t rows = 0;
             if (!room(8)) {
                 err = "the slot is cut short";
@@ -18405,6 +18441,7 @@ struct Model::Impl {
                 c.win.resize(L.size());
                 c.comp.resize(L.size() * 2);
                 for (size_t i = 0; i < L.size(); ++i) {
+                    if (away(L[i].il) || (front_only && L[i].mtp)) continue;
                     const size_t wb = (size_t) g.win * win_rb(), cb = L[i].c_kv ? (size_t) L[i].ratio * g.hd * 4 : 0;
                     if (!room(wb + 2 * cb)) {
                         err = "the slot is cut short";
@@ -18988,6 +19025,18 @@ struct Model::Impl {
     }
     // a chunk's image rows (route()'s bits); false: none
     bool vl_bits(int64_t p0, int T, VlBits& b) const {
+        if (part_srv && part_cur != nullptr && !part_cur->vl_words.empty()) {
+            std::memset(&b, 0, sizeof b);
+            const int64_t base = part_cur_chunk_p0;
+            bool any = false;
+            for (int t = 0; t < T && t < kVlRows; ++t) {
+                if (part::vl_word_bit(part_cur->vl_words, (int) (p0 + t - base))) {
+                    b.w[t >> 5] |= 1u << (t & 31);
+                    any = true;
+                }
+            }
+            return any;
+        }
         if (imgs.empty()) return false;
         std::memset(&b, 0, sizeof b);
         bool any = false;
@@ -30001,6 +30050,18 @@ struct Model::Impl {
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
+        if (part_link()) {
+            const int T = g.d_block;
+            if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > 2 * kWin ||
+                dump_d != nullptr || lend_broken)
+                return false;
+            for (int c = 0; c < n; ++c) {
+                if (sv[c] < 0 || sv[c] >= (int) sqs.size() || seq_pos(sv[c]) + T > o.max_context) return false;
+                for (int u = 0; u < c; ++u)
+                    if (sv[u] == sv[c]) return false;
+            }
+            return true;
+        }
         if (g.dsp2.active) {
             const int B_run = n > 0 ? std::min(g.d_block, kWin / n) : 0;
             if (sqs.empty() || n < 2 || n > dsp2::kMaxBlock || B_run < 1 || dump_d != nullptr || lend_broken)
@@ -30026,6 +30087,7 @@ struct Model::Impl {
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                      std::vector<std::vector<float>>& conf, std::string& err,
                      const Model::DraftSample* sample = nullptr) {
+        if (part_link()) return part_draft_multi(sv, ys, n, out, conf, err, sample);
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n)) {
@@ -35060,11 +35122,20 @@ struct Model::Impl {
                 for (int m = 0; m < L[(size_t) il].nm; ++m) back_runs = back_runs || member(L[(size_t) il], m).dev == di;
             }
             const bool part_in = part_srv && part_lo < g.nl && L[(size_t) part_lo].dev == di;
+            struct PartCurGuard {
+                const PartRows*& ptr;
+                bool active;
+                ~PartCurGuard() { if (active) ptr = nullptr; }
+            } part_cur_guard_{part_cur, part_in && !ragged.active};
             if (part_in) {   // (a part server: chunk k's rows from the front - the sources' first, before any layer)
-                c.at.store("waiting for the front's rows", std::memory_order_relaxed);
-                if (!part_chunk_in(k, err)) return err == kHalted ? halt_end(di, err) : false;
-                if (!part_src_h2d(*prx_hold[k % 2], di, s, err)) return false;
-                if (!prx_hold[k % 2]->taps.empty() && !part_taps_apply(*prx_hold[k % 2], di, s, true, err))
+                if (!ragged.active) {
+                    c.at.store("waiting for the front's rows", std::memory_order_relaxed);
+                    if (!part_chunk_in(k, err)) return err == kHalted ? halt_end(di, err) : false;
+                    part_cur = prx_hold[k % 2].get();
+                    part_cur_chunk_p0 = p0;
+                }
+                if (part_cur != nullptr && !part_src_h2d(*part_cur, di, s, err)) return false;
+                if (part_cur != nullptr && !part_cur->taps.empty() && !part_taps_apply(*part_cur, di, s, true, err))
                     return false;
             }
             for (int il = 0; il < g.nl; ++il) {
@@ -35091,7 +35162,8 @@ struct Model::Impl {
                     c.x_pre_valid = false;
                     if (part_in && il == part_lo) {
                         c.h_inv_valid = false;
-                        if (!part_hand_h2d(*prx_hold[k % 2], chunk_xfer(nullptr, c, T, false), T, s, err)) return false;
+                        if (part_cur == nullptr || !part_hand_h2d(*part_cur, chunk_xfer(nullptr, c, T, false), T, s, err))
+                            return false;
                     } else if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
                         if (ragged.active) {
@@ -35181,6 +35253,7 @@ struct Model::Impl {
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
                     if (sidx < 0 || got[(size_t) sidx]) continue;
                     got[(size_t) sidx] = 1;
+                    if (away(srcs[(size_t) sidx].layer)) continue;
                     if (L[(size_t) srcs[(size_t) sidx].layer].grp == L0.grp) continue;
                     if (in_back && !back_runs) {   // (a chunk the layers that went back leave out: its rows a chunk later)
                         late.push_back(sidx);
@@ -35386,7 +35459,8 @@ struct Model::Impl {
                 }
             }
             // (a front: chunk k's rows to the part, read back on this stream, sent by the sender thread)
-            if (part_link() && L[(size_t) part_hi - 1].dev == di && !part_chunk_out(d, di, c, run, k, last_k, s, err))
+            if (part_link() && !ragged.active && L[(size_t) part_hi - 1].dev == di &&
+                !part_chunk_out(d, di, c, run, k, last_k, s, err))
                 return false;
             if (trace && !c.flow && tr_ev.size() == 3 + 2 * (size_t) k) tr_rec(s);   // (DS4_RUN_TRACE: chunk k's end)
             if (eg_late && eg_src == di && nk == 1) {
@@ -38755,6 +38829,7 @@ struct Model::Impl {
         const SeqState& q = sqs[(size_t) s];
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
+            if (away(l.il) || (front_only && l.mtp)) continue;
             Dev& dv = devs[(size_t) l.dev];
             CK(cudaSetDevice(dv.id));
             const bool kept = !l.mtp && ix >= 0 && l.snap_win[ix] != nullptr;
@@ -38928,6 +39003,9 @@ struct Model::Impl {
                               : "DS4_CHECK_LEND: an expert part handed back to VRAM differs from the model file";
             return false;
         }
+        if (part_link()) {
+            // Front runs layers [0, K) locally via run_dev_chunks below, then ships the single ragged PartRows + metadata.
+        }
         struct LentRag {
             Impl* p;
             ~LentRag() { (void) p->borrow_end(); }
@@ -38958,6 +39036,7 @@ struct Model::Impl {
             }
         run_chunk_T = {T_total};
         for (int il = 0; il < g.nl && n_snaps > 0; ++il) {
+            if (away(il)) continue;
             Layer& l = L[(size_t) il];
             Dev& dv = devs[(size_t) l.dev];
             for (int i = 0; i < n_snaps; ++i) {
@@ -39103,8 +39182,18 @@ struct Model::Impl {
         const double th = now_ms();
         CK(cudaStreamSynchronize(hd.st));
         st.head_ms += now_ms() - th;
+        // Send ragged handoff to part server before retiring borrow/lend so failed RPC rolls back cleanly.
+        if (part_link()) {
+            const double t0_r = now_ms();
+            const bool r_ok = part_feed_ragged_send(slices, T_total, n_logits_rag, n_snaps, tap_total, err);
+            st.layer_ms += now_ms() - t0_r;
+            if (!r_ok) {
+                part_failed = true;
+                return false;
+            }
+        }
         // Seed DSpark drafter per finished slice (h_taps_rag -> h_taps, isolated from any yield rounds).
-        if (g.n_mtp > 0) {
+        if (g.n_mtp > 0 && !part_link()) {
             const size_t nt = g.d_targets.size();
             for (const RaggedSlice& sl : slices) {
                 if (!sl.want_logits || sl.tap_nr <= 0) continue;
@@ -39154,6 +39243,7 @@ struct Model::Impl {
         tmp.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
+            if (away(l.il) || (front_only && l.mtp)) continue;
             Dev& dv = devs[(size_t) l.dev];
             CK(cudaSetDevice(dv.id));
             const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
@@ -39188,6 +39278,7 @@ struct Model::Impl {
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
         wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
         wp.vl = 0;
+        if (part_srv && wp.nrow == 0 && part_cur_vl_win != 0) wp.vl = part_cur_vl_win;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
         for (int il = 0; il < g.nl; ++il) {
@@ -41191,6 +41282,7 @@ struct Model::Impl {
                 if (sidx < 0 || got[(size_t) sidx]) continue;
                 got[(size_t) sidx] = 1;
                 Src& sr = srcs[(size_t) sidx];
+                if (away(sr.layer)) continue;
                 if (L[(size_t) sr.layer].grp == L0.grp) continue;
                 if (wp.nrow > 0) {   // (--parallel: the rows' new groups in one piece, each to its conversation's rows)
                     if (!multi_get(sidx, di, wp, err)) return false;
@@ -42938,6 +43030,27 @@ struct Model::Impl {
         bool open = false;   // (its verdict not taken yet: verify_multi)
     };
     std::vector<MRun> mruns;
+    std::vector<MRun> mruns_slot[2];
+    std::vector<int> mrows_slot[2];
+    int bak_slot = 0;
+    void bak_point(int sl) {
+        sl &= 1;
+        if (sl == bak_slot) return;
+        mruns_slot[bak_slot] = std::move(mruns);
+        mrows_slot[bak_slot] = std::move(mrows);
+        bak_slot = sl;
+        mruns = std::move(mruns_slot[sl]);
+        mrows = std::move(mrows_slot[sl]);
+        for (Layer& l0 : L) {
+            if (l0.mtp || away(l0.il)) continue;
+            for (int m = 0; m < l0.nm; ++m) {
+                Layer& l = member(l0, m);
+                if (l.ring_bak_slot[sl] != nullptr) l.ring_bak = l.ring_bak_slot[sl];
+                if (l.c_snap_slot[sl] != nullptr) l.c_snap = l.c_snap_slot[sl];
+                if (l.c_rows_slot[sl] != nullptr) l.c_rows = l.c_rows_slot[sl];
+            }
+        }
+    }
 
     // ---- pipelined decode (MAYA_DS4_PIPE=1): a layer split's GPUs at once, two groups of conversations in flight.
     // A step's work is queued on each GPU's own stream and the split's hand-off ordered by an event, so a second
@@ -43145,6 +43258,7 @@ struct Model::Impl {
         for (int li = 0; li < pk.eg_layers; ++li) {
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);
+            if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
             eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
         }
         st.engram_ms += now_ms() - te;
@@ -43411,6 +43525,7 @@ struct Model::Impl {
         for (int li = 0; li < pk.eg_layers; ++li) {
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);
+            if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
             eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
         }
         st.engram_ms += now_ms() - te;
@@ -43457,14 +43572,26 @@ struct Model::Impl {
             }
         }
         if (ok) {
+            if (part_link() && !part_defer) {
+                if (!part_step_runs_out(sv, tk.data(), lens, n, T, spec, err)) {
+                    part_failed = true;
+                    ok = false;
+                }
+            }
+            if (ok && part_link() && part_defer) {
+                if (!part_step_runs_build(sv, tk.data(), lens, n, T, spec, part_w, err)) {
+                    part_failed = true;
+                    ok = false;
+                }
+            }
             prof_collect(false);
             // Stage batch positions until every row's drafter seeding succeeds so a seed failure leaves
             // no sequence advanced and no failed batch row sampleable.
-            for (int t = 0; ok && !spec && t < T && g.n_mtp > 0; ++t) {
+            for (int t = 0; ok && !spec && !part_link() && t < T && g.n_mtp > 0; ++t) {
                 seq_point(wp.rseq[t], true);
                 ok = seed_drafter(wp.rpos[t], 1, t, err);
             }
-            if (g.n_mtp > 0 && !spec) seq_point(sq_bound, true);
+            if (g.n_mtp > 0 && !spec && !part_link()) seq_point(sq_bound, true);
         }
         if (ok) {
             if (!spec) {
@@ -43520,6 +43647,7 @@ struct Model::Impl {
     // seeded with the kept rows' taps.  drafts: run i's tokens after y (its rows - 1 of them)
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
+        if (part_link()) return part_verify_multi(i, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         if (is_drain_broken()) {
             err = kDrainBroken;
             return false;
@@ -43714,7 +43842,8 @@ struct Model::Impl {
         if (keep < r.n) {
             std::vector<RingBatch> rb(devs.size());
             std::vector<CompBatch> cb(devs.size());
-            for (int il = 0; il < g.nl; ++il)
+            for (int il = 0; il < g.nl; ++il) {
+                if (away(il)) continue;
                 for (int mi = 0; mi < L[(size_t) il].nm; ++mi) {
                     Layer& l = member(L[(size_t) il], mi);
                     Dev& d = devs[(size_t) l.dev];
@@ -43749,6 +43878,7 @@ struct Model::Impl {
                     c.score[c.n] = rows + (size_t) kWin * g.hd;
                     c.ratio[c.n++] = R;
                 }
+            }
             for (size_t di = 0; di < devs.size(); ++di) {
                 CK(cudaSetDevice(devs[di].id));
                 if (rb[di].n > 0) ring_restore_batch(rb[di], r.p0, g.win, keep, r.n, g.hd, devs[di].st);
@@ -43758,6 +43888,7 @@ struct Model::Impl {
         return true;
     }
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+        if (part_link()) return part_sample_multi(row, temperature, top_p, top_k, min_p, seed, counter);
         if (is_drain_broken() || row < 0 || row >= (int) mrows.size() || row >= n_logits) return -1;
         const int sid = mrows[(size_t) row];
         if (sid == sq_bound ? state_dirty : sqs[(size_t) sid].state_dirty) return -1;
@@ -44499,6 +44630,12 @@ void Model::set_logprobs(int k, int force) {
     p_->lp_k = k < 0 ? -1 : std::min(k, kTopLogprobs);
     p_->lp_force = k < 0 ? -1 : force;
     if (k < 0) p_->lp_rows.clear();
+    if (p_->part_link()) {
+        part::Writer w;
+        w.put<int32_t>(p_->lp_k);
+        w.put<int32_t>(p_->lp_force);
+        p_->part_mirror(part::kLogprobs, w);
+    }
 }
 const std::vector<LogprobRow>& Model::logprobs() const { return p_->lp_rows; }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
@@ -44591,6 +44728,14 @@ void Model::pipe_tick() { p_->pipe_tick(); }
 int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->pipe_sample(slot, row, t, tp, tk, mp, seed, counter);
 }
+bool Model::pool_pipe_ready() const { return p_->pool_pipe_ready(); }
+bool Model::pool_pipe_submit(int slot, const std::vector<PoolBatchItem>& items, bool spec, std::string& err) {
+    return p_->pool_pipe_submit(slot, items, spec, err);
+}
+bool Model::pool_pipe_complete(int slot, std::vector<PoolBatchResult>& out, std::string& err) {
+    return p_->pool_pipe_complete(slot, out, err);
+}
+bool Model::pool_pipe_inflight() const { return p_->pool_pipe_inflight(); }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
                         std::vector<std::vector<float>>& c, std::string& err, const DraftSample* sample) {
@@ -44637,17 +44782,11 @@ size_t Model::check_bytes() const { return p_->check_bytes(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
 uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics) {
-    if (p_->part_link()) {   // (the pool: half of the state is on the other PC)
-        err = "no slots with a remote part";
-        return 0;
-    }
+    if (p_->part_link()) return p_->part_slot_save(out, err, pics);
     return p_->slot_save(out, err, pics);
 }
 bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
-    if (p_->part_link()) {
-        err = "no slots with a remote part";
-        return false;
-    }
+    if (p_->part_link()) return p_->part_slot_load(data, bytes, n_pos, err, pics);
     return p_->slot_load(data, bytes, n_pos, err, pics);
 }
 std::vector<std::vector<std::pair<uint64_t, uint64_t>>> Model::slot_pieces(const uint8_t* data, size_t bytes) const {

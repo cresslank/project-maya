@@ -382,6 +382,33 @@ public:
     void pipe_tick();
     int pipe_sample(int slot, int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
                     uint64_t counter);
+    /// Cross-host 2-micro-batch speculative pipelining (MAYA_POOL_PIPE=1, kStepBatch):
+    /// front runs micro-batch A's local layers while part runs micro-batch B's tail layers + verify/sample + predraft.
+    struct PoolBatchItem {
+        int seq = 0;
+        std::vector<int> tokens;
+        float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+        int top_k = 0;
+        uint64_t seed = 0, counter = 0;
+        int pen_n = 0;
+        float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+        std::vector<std::pair<int, float>> bias;
+        int lp_k = -1, lp_force = -1;
+        bool want_predraft = false;
+        float draft_conf_min = 0.0f, draft_cum_min = 0.0f;
+        int draft_max_n = 0, draft_min_n = 0;
+    };
+    struct PoolBatchResult {
+        int accepted = 0, next = -1;
+        std::vector<LogprobRow> lp;
+        bool has_predraft = false;
+        std::vector<int> predrafts;
+        std::vector<float> preconf;
+    };
+    bool pool_pipe_ready() const;
+    bool pool_pipe_submit(int slot, const std::vector<PoolBatchItem>& items, bool spec, std::string& err);
+    bool pool_pipe_complete(int slot, std::vector<PoolBatchResult>& out, std::string& err);
+    bool pool_pipe_inflight() const;
     /// The drafter for n conversations (2 or more, distinct) in one pass: draft()'s drafts and confidences for each
     /// conversation seqs[i] after its token ys[i] (the drafter's argmax), the blocks' rows through the DSpark blocks
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
