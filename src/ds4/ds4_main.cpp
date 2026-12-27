@@ -3978,7 +3978,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 for (size_t i = 0; i < read_line.size(); ++i) {
                     Act* a = read_line[i];
                     const size_t total = a->r.ids.size();
-                    const size_t upto = a->P.next_cut < a->P.cuts.size() ? (size_t) a->P.cuts[a->P.next_cut].pos : total;
+                    size_t upto = total;
+                    for (size_t ci = a->P.next_cut; ci < a->P.cuts.size(); ++ci) {
+                        if (a->P.cuts[ci].shared) {
+                            upto = (size_t) a->P.cuts[ci].pos;
+                            break;
+                        }
+                    }
                     const size_t seg = (upto > a->P.done) ? std::min(upto - a->P.done, total - a->P.done) : 0;
                     segs[i] = seg;
                     cands.push_back({(int) i, a->seq, seg, !a->P.pics.empty(), in.stopped(a->r.rid), a->done});
@@ -4072,6 +4078,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         std::printf("PP %lld %zu %zu %.1f %.1f %zu\n", a.r.rid, a.P.done, a.r.ids.size(), ms,
                                     ms > 0 ? 1000.0 * (double) (a.P.done - a.P.from) / ms : 0.0, a.P.from);
                         std::fflush(stdout);
+                        while (a.P.next_cut < a.P.cuts.size() && (size_t) a.P.cuts[a.P.next_cut].pos < a.P.done)
+                            ++a.P.next_cut;
                         if (a.P.next_cut < a.P.cuts.size() && a.P.done == (size_t) a.P.cuts[a.P.next_cut].pos) {
                             const bool sh = a.P.cuts[a.P.next_cut].shared;
                             bind(a.seq);
