@@ -28281,7 +28281,7 @@ struct Model::Impl {
         for (int b = 0; b < bs; ++b) {
             const int si = sv[b];
             dsp2_anc_ids_h[b] = ys[b];
-            dsp2_anc_pos_h[b] = sqs.empty() ? pos : sqs[(size_t) si].pos;
+            dsp2_anc_pos_h[b] = seq_pos(si);
             const dsp2::SeqState& ss = dsp2_seqs[(size_t) si];
             for (int st = 0; st < cfg.num_stages; ++st)
                 dsp2_swa_ptrs_h[st][b] = ss.swa_ring + (size_t) st * (size_t) g.win * (size_t) HD;
@@ -28358,9 +28358,6 @@ struct Model::Impl {
         p_mark(0);
         dsp2::launch_copy_sparse_batch(dsp2_sparse_ptrs_d, bs, cfg.sparse_topk, sc.sparse_batch, s);
         dsp2::launch_copy_prev_h_batch(dsp2_prevh_ptrs_d, bs, D, sc.prev_h_batch, s);
-        const uint8_t* ckv_base = srcs[(size_t) dsp2_src_glob].ckv[(size_t) head_dev];
-        if (bs == 1 && !sqs.empty() && sv[0] != sq_bound)
-            ckv_base = sqs[(size_t) sv[0]].ckv[(size_t) dsp2_src_glob][(size_t) head_dev];
         // For multi-seq with distinct ckv bases, dequant each seq separately into sc.glob_kv[b].
         for (int b = 0; b < bs; ++b) {
             const uint8_t* ckv_b = (!sqs.empty() && sv[b] != sq_bound)
@@ -28599,7 +28596,7 @@ struct Model::Impl {
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
         if (g.dsp2.active) {
-            const int si = sqs.empty() ? 0 : sq_bound;
+            const int si = sqs.empty() ? 0 : sq_pt;
             return dsp2_commit_rows(si, p0, row0, n, false, err);
         }
         if (g.n_mtp == 0 || n <= 0) return true;
