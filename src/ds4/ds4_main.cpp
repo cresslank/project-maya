@@ -1066,10 +1066,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         fault_why.clear();
         if (ending || !m.broken()) return;
         ending = true;
-        if (m.pool_lost()) {   // (MAYA_MIXED_FRONT: its second engine is gone - the server goes on without it)
+        if (m.pool_lost() && m.pool_front()) {   // the mixed-GPU launcher can restart on one GPU
             std::printf("END the second GPU's engine (--mixed-gpus) is gone - this engine ends (exit 4); the next "
                         "request starts the model on one GPU\n");
             std::fprintf(stderr, "maya ds4 serve: the second GPU's engine is gone - the engine ends (exit 4)\n");
+            return;
+        }
+        if (m.pool_lost()) {
+            std::printf("END the parallel pool lost its link - the engine ends (exit 3); the next request starts a fresh one\n");
             return;
         }
         std::printf("END a GPU's state is unknown after this request%s%s%s - the engine ends (exit 3); the next "
@@ -1081,7 +1085,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (!ending) return;
         std::fflush(stdout);
         std::fflush(stderr);
-        std::_Exit(m.pool_lost() ? 4 : 3);   // (not abort(): a core dump of the pinned expert tiers takes minutes)
+        std::_Exit(m.pool_lost() && m.pool_front() ? 4 : 3);   // no core dump of the pinned expert tiers
     };
     // (DS4_SERVE_DUMP=<prefix>, tests: request i's logits - the prompt's last row, then every decode step's rows - into
     //  <prefix>.<i>.f32, to compare a request's logits byte for byte across processes and histories)
@@ -1462,11 +1466,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         return best;
     };
-    const auto slot_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
-                               bool want_abl, bool& whole) -> size_t {
+    const auto slot_take = [&](const std::vector<int>& prompt, size_t best, size_t len, bool& whole) -> size_t {
         whole = false;
-        size_t len = 0;
-        const size_t best = slot_best(prompt, want, floor, want_abl, len);
         if (best == SIZE_MAX) return 0;
         const size_t whole_len = slots[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
@@ -1481,6 +1482,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
         }
         if (!back) {
+            if (m.pool_lost()) return 0;   // a failed link says nothing about the slot's bytes
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
                  ") - reading its prompt again");
             slot_drop(best);
@@ -1496,6 +1498,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         }
         if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
+            if (m.pool_lost()) return 0;
             note("going back to token " + std::to_string(len) + " of a kept conversation failed - reading its prompt again");
             m.reset();
             return 0;
@@ -1602,6 +1605,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<maya::ds4::PicMark> marks;
         if (!m.slot_load(p.data.data(), p.data.size(), (int64_t) p.tokens.size(), e, &marks) || !marks.empty() ||
             (size_t) m.pos() != p.tokens.size()) {
+            if (m.pool_lost()) return false;
             std::fprintf(stderr, "ds4: taking a shared start back failed (%s) - reading it again\n", e.c_str());
             prefixes.erase(prefixes.begin() + i);
             m.reset();
@@ -1821,6 +1825,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<Pic> pics;
         std::vector<maya::ds4::MarkAt> cuts;   // the restore points the read stops at (ds4_marks.hpp)
         size_t next_cut = 0;                     // (the next of them)
+        maya::ds4::FeedPlan shared_plan;   // --repeatable: the first shared stretch, from token zero
         // the tail point the read stops at (-1: none) and what the read spent before it and after it (TailCost)
         int64_t tail_at = -1;
         double ms_main = 0.0, ms_tail = 0.0;
@@ -1835,7 +1840,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     static const maya::ds4::FreeTokenConfig ft_cfg = maya::ds4::FreeTokenConfig::from_env();
     maya::ds4::TailCost tail_cost;
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P,
-                                  const std::vector<std::vector<Pic>>* all_held = nullptr) -> bool {
+                                  const std::vector<std::vector<Pic>>* all_held = nullptr,
+                                  const std::function<size_t(int)>& clone_limit = {}) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
         P.v0 = maya::core::vram_mark(g_vram_gpus);
@@ -2020,6 +2026,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // prompt does continue is taken back - if it goes further back than the checkpoints the state itself holds
             if (slot_max > 0 && !state_is_prefix) slot_put("");   // (a shared start is nobody's conversation)
             beat();
+            const auto reuse_failed = [&] {
+                std::printf("ERR%s engine failed during prompt reuse\n", tag.c_str());
+                end_note();
+                std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
+                std::fflush(stdout);
+                return false;
+            };
+            if (m.pool_lost()) return reuse_failed();
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
             const int64_t rs = m.restorable(limit);
             if (abl_flip) m.set_ablate(abl);   // match incoming ablation identity for slot_load / prefix_take
@@ -2028,40 +2042,66 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             //  only when it covers more than either)
             const int pi = r.cold ? -1 : prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0, abl);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
-            const size_t back =
-                r.cold ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), abl, whole);
-            beat();
+            const size_t local_best = std::max(rs > 0 ? (size_t) rs : 0, plen);
+            // Score after slot_put (which may evict or replace slots). Nothing changes the list during a copy.
+            size_t take_len = 0;
+            const size_t take = r.cold ? SIZE_MAX : slot_best(r.ids, pics, local_best, abl, take_len);
             static const bool prefix_share_on = [] {
                 const char* e = ds4_env("DS4_PREFIX_SHARE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
             int clone_src = -1;
             int64_t clone_len = 0;
-            const size_t local_best = std::max<size_t>(back, std::max<size_t>(plen, rs > 0 ? (size_t) rs : 0));
-            if (prefix_share_on && !abl && !r.cold && pics.empty() && m.seq_count() > 1 && r.ids.size() > 1) {
+            // The incoming ablation flag says nothing about a live donor's checkpoints.
+            if (prefix_share_on && !m.ablate_loaded() && !r.cold && pics.empty() && m.seq_count() > 1 && r.ids.size() > 1) {
                 for (int s = 0; s < m.seq_count(); ++s) {
                     if (s == m.seq_bound()) continue;
                     if (all_held != nullptr && (size_t) s < all_held->size() && !(*all_held)[(size_t) s].empty()) continue;
                     const auto& ot = m.seq_tokens(s);
+                    const size_t end = std::min({ot.size(), r.ids.size() - 1, clone_limit ? clone_limit(s) : SIZE_MAX});
                     size_t k = 0;
-                    while (k < ot.size() && k < r.ids.size() - 1 && ot[k] == r.ids[k]) ++k;
+                    while (k < end && ot[k] == r.ids[k]) ++k;
                     if (k <= local_best || k < 16) continue;
                     const int64_t cl = m.seq_clonable_prefix(s, (int64_t) k);
                     if (cl > (int64_t) local_best && cl > clone_len) { clone_src = s; clone_len = cl; }
                 }
             }
+            // A tie still belongs to the slot. Keep the shorter peer as a fallback if the slot cannot load.
+            const bool defer_disk = take != SIZE_MAX && clone_len > (int64_t) take_len &&
+                                    !slots[take].data && slots[take].pics.empty() && !geni && held.empty() &&
+                                    all_held != nullptr && (size_t) clone_src < all_held->size();
+            size_t back = defer_disk ? 0 : slot_take(r.ids, take, take_len, whole);
+            beat();
+            if (m.pool_lost()) return reuse_failed();
             std::string clone_err;
             int64_t cloned = 0;
-            if (clone_src >= 0) {
+            if (clone_src >= 0 && clone_len > (int64_t) back) {
                 const double tc0 = now_ms();
                 cloned = m.seq_copy_prefix(clone_src, clone_len, clone_err);
                 if (cloned > 0) {
+                    if (defer_disk && rc_on)
+                        std::fprintf(stderr, "ds4: prefix share rid=%lld skipped_disk_tokens=%zu slot_tokens=%zu "
+                                             "slot_bytes=%llu cloned=%lld\n", r.rid, take_len, slots[take].tokens.size(),
+                                     (unsigned long long) slots[take].bytes, (long long) cloned);
                     static int clone_logs = 0;
                     if (clone_logs < 16) {
                         ++clone_logs;
                         std::fprintf(stderr,
                                      "ds4: prefix share (DS4_PREFIX_SHARE=1): cloned %lld tok from seq %d -> seq %d in %.2f ms\n",
                                      (long long) cloned, clone_src, m.seq_bound(), now_ms() - tc0);
+                    }
+                } else {
+                    // A partial model or parallel pool cannot reload locally after losing the part.
+                    if (m.broken()) return reuse_failed();
+                    // A failed copy can already have overwritten the destination's compressed rows.
+                    // A checkpoint alone cannot repair them. Never trust a previous `back` after that.
+                    m.reset();
+                    held.clear();
+                    if (m.pool_lost()) return reuse_failed();
+                    if (defer_disk || back > 0) {
+                        back = slot_take(r.ids, take, take_len, whole);
+                        beat();
+                        if (m.pool_lost()) return reuse_failed();
                     }
                 }
             }
@@ -2077,10 +2117,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 from = plen;
                 held.clear();
                 rc_from = "prefix";
-            } else if (!r.cold && rs >= 0 && m.restore(limit)) {
+            } else if (!m.pool_lost() && !r.cold && rs >= 0 && m.restore(limit)) {
                 from = (size_t) m.pos();
                 rc_from = from > 0 ? "restore" : "none";
-            } else m.reset();
+            } else if (!m.pool_lost()) m.reset();
+            if (m.pool_lost()) return reuse_failed();
         }
         if (reuse_check_on()) {   // (DS4_REUSE_CHECK: counts only)
             char rcb[320];
@@ -2311,6 +2352,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             //  state kept at the point is the one a whole read up to it leaves)
             const size_t upto = P.next_cut < P.cuts.size() ? (size_t) P.cuts[P.next_cut].pos : total;
             size_t n = std::min<size_t>({(size_t) m.feed_unit(), upto - P.done, piece - (P.done - start)});
+            // A solo read balances the chunks over the whole shared start. Replanning a piece at a
+            // time changes their widths (and rounding), so a cold follower can disagree with a clone.
+            // Keep the solo plan through yields; the scheduler still owns the size of each turn.
+            if (repeatable && last_window && P.done == 0 && P.pics.empty() && P.next_cut == 0 && !P.cuts.empty() &&
+                P.cuts.front().shared && m.prompt_chunk() > 0 && upto > (size_t) m.prompt_chunk() &&
+                upto <= (size_t) m.feed_unit())
+                m.feed_plan((int) upto, 0, -1, P.shared_plan);
+            const auto& ends = P.shared_plan.ends;
             // (the rest of the prompt in one read that keeps the restore points left on the way, where that costs
             //  at most a chunk's rows more than stopping at each - a run of chunks has a fixed cost of its own, the
             //  CPU lane's experts streamed for it: a point near the prompt's tail read alone cost as much as the rest)
@@ -2320,7 +2369,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             //  apart for new conversations - prefix_keep keeps the state the model holds then)
             const bool start_kept = prefix_max > 0 && P.from == 0 && P.next_cut == 0 && P.next_cut < P.cuts.size() &&
                                     P.cuts[0].shared && (size_t) P.cuts[0].pos >= prefix_min;
-            if (P.next_cut < P.cuts.size() && !start_kept && rest <= (size_t) m.feed_unit() &&
+            if (ends.empty() && P.next_cut < P.cuts.size() && !start_kept && rest <= (size_t) m.feed_unit() &&
                 rest <= piece - (P.done - start)) {
                 const size_t span = last_window ? (rest > 1 ? rest - 1 : 0) : rest;
                 if (span >= 2 && P.cuts.back().pos < (int64_t) (P.done + span - 1)) {
@@ -2349,7 +2398,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool fin = P.done + n == total;
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             const double f0 = P.tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
-            if (!inner.empty()) {
+            if (!ends.empty()) {
+                const auto first = std::upper_bound(ends.begin(), ends.end(), (int) P.done);
+                const auto last = std::upper_bound(first, ends.end(), (int) (P.done + n));
+                ok = m.feed_part(P.shared_plan, r.ids.data(), (int) (first - ends.begin()),
+                                 (int) (last - ends.begin()), err);
+                if (ok) {
+                    took = (size_t) m.fed();
+                    if (P.done + took == upto) P.shared_plan = {};
+                }
+            } else if (!inner.empty()) {
                 if (fin && last_window) {
                     ok = m.feed_marks(r.ids.data() + P.done, (int) n - 1, 0, -1, inner, err);
                     if (ok && (size_t) m.fed() < n - 1) took = (size_t) m.fed();
@@ -2422,6 +2480,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         m.set_cancel(nullptr);
         m.set_progress(nullptr);
+        if ((stopped || !ok) && !P.shared_plan.ends.empty() && !m.feed_release(err)) ok = false;
         if (stopped || (!ok && m.cancelled())) {
             m.set_images({});
             // STOP_KEEP (MAYA_DS4_STOP_KEEP, off unless set): a read stopped part way keeps what it read - to its
@@ -2550,9 +2609,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_penalties(r.pen_n < 0 ? INT_MAX : r.pen_n,
                         std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f ? r.pen_repeat : 1.0f,
                         std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f, std::isfinite(r.pen_present) ? r.pen_present : 0.0f);
-        m.set_logit_bias(r.bias);
+        const bool bias_ok = m.set_logit_bias(r.bias);
         m.set_logprobs(r.logprobs);   // (logprobs=<k>: each token's row, kept as its token is: tok_lp, got_lp)
-        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
+        int tok = bias_ok ? m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++) : -1;
         std::vector<int> got;
         maya::ds4::LogprobRow tok_lp;
         std::vector<maya::ds4::LogprobRow> got_lp;
@@ -2757,6 +2816,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::LogprobRow tok_lp;   // (logprobs=<k>: tok's row, and got's rows as got)
             std::vector<maya::ds4::LogprobRow> got_lp;
             int pool_pre_tok = -1;          // cross-host pipelined predrafts for next round (MAYA_POOL_PIPE=1)
+            unsigned long long pool_pre_counter = 0;
             std::vector<int> pool_pre_d;
             std::vector<float> pool_pre_c;
         };
@@ -2766,6 +2826,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
+        // A reader can have tokens past its last complete window: YOCO skips later layers
+        // until the end of the stretch. Only offer the state it started with or a passed mark.
+        const std::function<size_t(int)> clone_limit = [&](int seq) -> size_t {
+            for (const auto& a : acts) {
+                if (a->seq != seq || !a->reading) continue;
+                const Prompt& p = a->P;
+                return p.next_cut ? (size_t) p.cuts[p.next_cut - 1].pos : p.from;
+            }
+            return SIZE_MAX;
+        };
         std::deque<Lines::Cmd> waiting;   // GEN/BGEN commands no conversation is free for yet
         // SERIALIZATION (MAYA_DS4_SERIAL_MIN, unset: off): GEN/BGEN commands held for a request already reading a prompt
         // this one shares that much of - both reading the same start halves each, and this one then continues the
@@ -2929,7 +2999,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f ? r.pen_repeat : 1.0f,
                             std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f,
                             std::isfinite(r.pen_present) ? r.pen_present : 0.0f);
-            m.set_logit_bias(r.bias);
+            return m.set_logit_bias(r.bias);
         };
         // a request's next token: the thinking budget closes its reasoning (as one conversation's round at the budget)
         const auto close_think = [](const Act& a) {
@@ -3017,7 +3087,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             a.sd = m.stats();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
             a.in_think = a.r.think_budget > 0 && a.r.think_end >= 0;
-            penalties(a.r);
+            if (!penalties(a.r)) {
+                a.tok = -1;
+                return;
+            }
             m.set_logprobs(a.r.logprobs);
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
@@ -3214,7 +3287,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             seq_used[(size_t) best] = ++use_clock;
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
-            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, &held_of)) {
+            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, &held_of, clone_limit)) {
                 in.forget(rid);
                 end_if_broken();
                 return true;
@@ -3352,10 +3425,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     a.done = true;
                     continue;
                 }
-                penalties(a.r);
+                const bool bias_ok = penalties(a.r);
                 m.set_logprobs(a.r.logprobs, pg.closing[i] ? a.r.think_end : -1);
-                a.tok = m.pipe_sample(pg.slot, (int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
-                                      a.counter++);
+                a.tok = bias_ok ? m.pipe_sample(pg.slot, (int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p,
+                                                a.r.seed, a.counter++) : -1;
                 if (a.tok < 0) {
                     sample_failed = true;
                     if (fault_why.empty()) fault_why = "pipelined sampling failed";
@@ -3414,7 +3487,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
                 const bool spec_cfg = (a.r.spec < 0 ? spec : a.r.spec != 0) && m.draft_block() > 0;
                 const bool spec_on = spec_cfg && !a.cool && room > 1;
-                if (spec_on && a.pool_pre_tok == a.tok && !a.pool_pre_d.empty()) {
+                if (spec_on && a.pool_pre_tok == a.tok && a.pool_pre_counter == a.counter && !a.pool_pre_d.empty()) {
                     const float raw_cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
                     const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.5f;
                     const float cum_min = a.r.cum >= 0 ? a.r.cum : dspark_cum_default();
@@ -3531,6 +3604,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
                 if (ri.has_predraft && !ri.predrafts.empty() && !pg.closing[i]) {
                     a.pool_pre_tok = ri.next;
+                    // A non-pipelined round can intervene and produce the same token again.
+                    a.pool_pre_counter = a.counter;
                     a.pool_pre_d = std::move(ri.predrafts);
                     a.pool_pre_c = std::move(ri.preconf);
                 }
@@ -3687,7 +3762,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 else if (a.in_think)
                     room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
                 Lookup* L = get_slot_lk(a);
-                penalties(a.r);
+                if (!penalties(a.r)) {
+                    a.finish = "cancel";
+                    a.done = true;
+                    fault_why = "logit_bias failed";
+                    return;
+                }
                 m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
                 int off = 0, acc = 0;
                 const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
@@ -4065,10 +4145,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     else {
                         for (int i = 0; i < nn; ++i) {
                             Act& a = *need[(size_t) i];
-                            penalties(a.r);
+                            if (!penalties(a.r)) {
+                                err = "multi-sequence logit_bias failed";
+                                cancel_all();
+                                return;
+                            }
                             m.set_logprobs(a.r.logprobs, closing[(size_t) i] ? a.r.think_end : -1);
                             a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                                    a.counter++);
+                            if (a.tok < 0) {
+                                err = "multi-sequence sampling failed";
+                                cancel_all();
+                                return;
+                            }
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
                             a.cool = tried[(size_t) i] != 0 && (dc == nullptr || a.r.cum >= 0 || made_none[(size_t) i]);
@@ -4092,7 +4181,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         for (int i = 0; i < nn; ++i) {
                             Act& a = *need[(size_t) i];
                             const std::vector<int>& d = drafts[(size_t) i];
-                            penalties(a.r);
+                            if (!penalties(a.r)) {
+                                err = "multi-sequence logit_bias failed";
+                                cancel_all();
+                                break;
+                            }
                             m.set_logprobs(a.r.logprobs, closing[(size_t) i] ? a.r.think_end : -1);
                             int acc = 0, next = -1;
                             if (!m.verify_multi(i, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
@@ -4210,6 +4303,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         items[j].want_logits = fin;
                         items[j].snap_slot = fin ? 1 : -1;
                     }
+                    // This path does not bind a sequence. Drain here before reusing the model or
+                    // receiving a ragged reply on the same FIFO as pipelined decode.
+                    pipe_drain_fn();
+                    if (m.pool_lost()) {
+                        end_note();
+                        end_if_broken();
+                    }
                     const size_t beside = answering_n();
                     const double tp = now_ms();
                     const int saved_seq = m.seq_bound();
@@ -4225,9 +4325,30 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                           between_round();
                                           bind(saved_seq);
                                       });
-                    const bool ok = m.feed_ragged(items.data(), (int) items.size(), err);
+                    bool ok = m.feed_ragged(items.data(), (int) items.size(), err);
                     m.set_between(nullptr, nullptr);
                     const double dt = now_ms() - tp;
+                    // Sample all finished items BEFORE any bind() / prompt_end() / checkpoint(0).
+                    std::vector<int> ftok(nb, -1);
+                    std::vector<maya::ds4::LogprobRow> flp(nb);
+                    for (size_t j = 0; ok && j < nb; ++j) {
+                        if (!bfin[j]) continue;
+                        Act& a = *batch[j];
+                        if (!penalties(a.r)) {
+                            ok = false;
+                            err = "ragged logit_bias failed";
+                            break;
+                        }
+                        m.set_logprobs(a.r.logprobs);
+                        ftok[j] = m.sample_multi(blogit[j], a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p,
+                                                 a.r.seed, a.counter++);
+                        if (ftok[j] < 0) {
+                            ok = false;
+                            err = "ragged sampling failed";
+                            break;
+                        }
+                        if (a.r.logprobs >= 0) flp[j] = lp_take(m, 1).back();
+                    }
                     if (!ok) {
                         std::fprintf(stderr, "ds4: ragged prefill failed: %s\n", err.c_str());
                         for (Act* a : batch) {
@@ -4251,18 +4372,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     }
                     pp_ms[beside] += dt;
                     pp_tok[beside] += (long long) bp.total_tokens;
-                    // Sample all finished items BEFORE any bind() / prompt_end() / checkpoint(0).
-                    std::vector<int> ftok(nb, -1);
-                    std::vector<maya::ds4::LogprobRow> flp(nb);
-                    for (size_t j = 0; j < nb; ++j) {
-                        if (!bfin[j]) continue;
-                        Act& a = *batch[j];
-                        penalties(a.r);
-                        m.set_logprobs(a.r.logprobs);
-                        ftok[j] = m.sample_multi(blogit[j], a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p,
-                                                 a.r.seed, a.counter++);
-                        if (a.r.logprobs >= 0) flp[j] = lp_take(m, 1).back();
-                    }
                     std::vector<char> picked_flag(read_line.size(), 0);
                     for (int idx : bp.picked) picked_flag[(size_t) idx] = 1;
                     std::deque<Act*> next_line;
@@ -4455,7 +4564,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         reader.join();
         // Each idle sequence still owns its conversation when the parallel scheduler exits.
         if (slot_max > 0) {
-            for (int s = 0; s < nseq; ++s) {
+            for (int s = 0; s < nseq && !m.pool_lost(); ++s) {
                 bind(s);
                 slot_put(" as the parallel engine ended");
             }
@@ -5953,7 +6062,8 @@ int main(int argc, char** argv) {
     }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
     if (o.repeatable)
-        std::fprintf(stderr, "ds4: --repeatable: last-token decode window on, expert placement pinned (no cache swaps or PCIe lane split, profile read-only)\n");
+        std::fprintf(stderr, "ds4: --repeatable: expert placement pinned (no cache swaps or PCIe lane split, "
+                             "profile read-only), fixed decode reductions, ordered prompt expert sums\n");
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {
             usage();

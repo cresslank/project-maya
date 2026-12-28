@@ -508,9 +508,9 @@ members' bands against the device's kernels bit for bit.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_LANE_PARITY` | off | `1`: as above (with `DS4_IQ_Q8K` on, the default); also turns on `MAYA_DS4_LAST_WINDOW` unless set to `0` |
-| `MAYA_DS4_LAST_WINDOW` | off | `1` (or `DS4_LAST_WINDOW=1`): evaluates a cold prompt's last token in its own 1-token decode window after checkpoint 1, matching prefix-reused runs bit for bit (`reasoning_content` included) instead of mixing chunked FP16 prefill with 1-token decode; auto-on under `--repeatable` or `MAYA_DS4_LANE_PARITY=1` (`0` forces off) |
-| `--repeatable` (CLI flag) | off | deterministic solo and concurrent parity across all GPUs and quant types: turns on `MAYA_DS4_LAST_WINDOW`, pins expert placement (`--no-expert-cache`, no PCIe lane split), and keeps `expert-profile.bin` read-only |
+| `MAYA_DS4_LANE_PARITY` | off | `1`: as above (with `DS4_IQ_Q8K` on, the default); keeps the solo normalization order for packed GGUF decode and turns on `MAYA_DS4_LAST_WINDOW` unless set to `0`. Expert placement can still change. |
+| `MAYA_DS4_LAST_WINDOW` | off | `1` (or `DS4_LAST_WINDOW=1`): evaluates a cold prompt's last token in its own one-token decode window after checkpoint 1, as on prefix reuse. This avoids mixing chunked FP16 prefill with one-token decode but does not pin expert placement. Auto-on under `--repeatable` or `MAYA_DS4_LANE_PARITY=1` (`0` forces off). |
+| `--repeatable` (CLI flag) | off | Turns on `MAYA_DS4_LAST_WINDOW`, pins expert placement (`--no-expert-cache`, no PCIe lane split), keeps `expert-profile.bin` read-only, uses the solo normalization order and CUDA EXL3 gate/up split for packed decode, and disables unordered fused EXL3 accumulation even with `DS4_FUSED_MOE_ACC=1`. With the last window on, a cold text prompt split into turns keeps the solo chunk boundaries up to its first restore point if that point is a multi-chunk shared prefix. Compare the same prompt boundaries, sampler and model settings; this is not a guarantee of identical results across GPUs or quantizations. |
 | `MAYA_DS4_LANE_PARITY_SCALAR` | off | `1` (tests): the CPU lane's parity rows in their scalar form - the same bits, slower |
 | `DS4_LANE_PARITY_DEBUG` | off | set (debugging): the log names the first two layers that do not take the parity path, and why |
 | `DS4_DUMP_ACC` | off | `<file>` (debugging): every layer's output written to the file, a record a pass `[layer, T, dim]` then T x dim floats - to see where two placements' hidden states part. Large; never for normal use |
@@ -1150,6 +1150,10 @@ that. It applies to prompts of ~3,700 new tokens or more, on one GPU (several GP
 
 With `--mixed-gpus split` both engines run on the same PC. The launcher keeps their TCP link on `127.0.0.1`.
 For a split across PCs, set both addresses on the engine running `--part-serve`, or leave both unset.
+Use matching engines on both ends. Pool protocol 5 sends each conversation's sampling settings separately;
+it does not connect to older versions. Match the drafter, DICE settings and `--parallel` count.
+If a connected pool loses its link, a single conversation on a full-model front can replay locally.
+A partial-model or parallel front ends instead of continuing with incomplete conversation state.
 
 | Setting | Default | |
 | --- | --- | --- |
@@ -2484,7 +2488,7 @@ unit cannot fit the estimate, the ordinary read path is used instead.
 | `DS4_ENGRAM_PREFETCH_CHUNKS` | `-1` | `-1`: automatic cache-budgeted whole/bounded planning; `0`: explicit whole-prompt look-ahead, allowed up to actual row capacity; a positive value fixes look-ahead to that many compute chunks |
 | `DS4_ENGRAM_ODIRECT` | `0` (Linux only) | `1`: read missed Engram rows via 4096-byte aligned Linux `O_DIRECT` unbuffered I/O and unmap Engram-only files to avoid OS page-cache growth and zram swap pressure (falls back automatically to buffered/mmap reads if refused; ignored when `DS4_ENGRAM_RAM=1`) |
 | `DS4_ENGRAM_IOURING` | `1` when `DS4_ENGRAM_ODIRECT=1` (Linux only) | `1`: submit `O_DIRECT` Engram row reads via a zero-dependency raw-syscall Linux `io_uring` ring (2048 entries, 8 KiB aligned slots, automatic fallback to the `pread` thread pool if unavailable or disabled); `0`: force `O_DIRECT` `pread` worker threads |
-| `DS4_ENGRAM_LRU_MB` | `0` (off) | bounded user-space 64-stripe 8-way set-associative exact LRU cache in MiB for Engram rows and scales (64-bit safe up to `262144` MiB, e.g. `49152` for 48 GiB); `0` allocates zero bytes and keeps the legacy `DS4_ENGRAM_CACHE_MB` clock cache unchanged |
+| `DS4_ENGRAM_LRU_MB` | `0` (off) | bounded user-space 64-stripe 8-way set-associative exact LRU cache in MiB for Engram rows and scales (up to `262144` MiB). By default the row data uses RAM as the cache fills; allow for the full budget on long runs. `DS4_ENGRAM_LRU_PREFAULT=1` touches the whole cache at startup. `0` for `DS4_ENGRAM_LRU_MB` keeps the legacy `DS4_ENGRAM_CACHE_MB` clock cache. |
 | `DS4_ENGRAM_PIN_SCALES` | `0` (off) | `1`: preload separate `F8_E8M0` (or FITQ) Engram scale tensors into anonymous RAM at load time via chunked `O_DIRECT` (or `DONTNEED`-advised `pread`), serving scales from RAM with zero NVMe IOPS and zero page-cache pollution (ignored when `DS4_ENGRAM_RAM=1`) |
 | `DS4_EG_THREADS` | platform default (`16..64`) | Engram reader worker thread count, clamped to `1..64` (takes precedence over `DS4_ENGRAM_THREADS`); e.g. `12` or `16` to avoid contention with CPU-lane expert workers |
 | `MAYA_DS4_EG_RANDOM` | off (0) | Linux: `1` turns the kernel's readahead off on the Engram reader's files (its rows are small reads at hashed offsets, so a readahead window is mostly bytes no one asked for, which can push the CPU lane's experts out of the page cache on a PC short of RAM). Off by default: where the page cache has room it made prompts a few percent slower |
@@ -2616,7 +2620,7 @@ conversation was answering.
 | `MAYA_DS4_PREFIX_KEEP` | 2 | how many system-prompt starts are kept, the least recently used giving way; `0`: none |
 | `MAYA_DS4_PREFIX_GB` | 2 | their RAM at most (a start bigger than this is not kept) |
 | `MAYA_DS4_PREFIX_MIN` | 1024 | the shortest start kept, in tokens |
-| `MAYA_DS4_PREFIX_SHARE` / `DS4_PREFIX_SHARE` | `0` (off) | `--parallel` > 1: `1` clones the longest matching shared prompt prefix directly on-device (`cudaMemcpyAsync` D2D KV, indexer, sliding window, and compressor state) from any already-populated parallel conversation slot into an incoming conversation, skipping redundant prefill of shared system prompts or documents while preserving greedy parity; `0` keeps existing behaviour unchanged |
+| `MAYA_DS4_PREFIX_SHARE` / `DS4_PREFIX_SHARE` | `0` (off) | `--parallel` > 1: `1` lets a text prompt reuse a live conversation's matching state or checkpoint, including across a pool. While a prompt is being read, only its starting state and completed restore points are eligible. A longer match can skip loading a shorter conversation from disk; the disk copy wins a tie. Disabled for models with ablation directions loaded. Reusing a state instead of rereading with different prompt boundaries can change the last bits of scores and the answer. |
 
 ### Where a prompt leaves the states held (`MAYA_DS4_REUSE_CHECK`)
 
@@ -2861,7 +2865,7 @@ has its own kernel for its `_gfx12` WMMA, opt-in (`DS4_INDEX_TC_GFX12=1`; a 2 x 
 | `DS4_INDEX_SM120A` | off (0) | opt-in, CUDA `sm_120`/`sm_121` (Blackwell, CUDA 12.8+): native `sm_120a` MXFP4 `m16n8k64` indexer for `kKvFp4p` keys (`T >= 32` or `n >= 2048`). Falls back to portable kernel on older GPUs or when `DS4_INDEX_TC=0`; multi-conversation batching falls back to per-run dispatch when active |
 | `DS4_UNPACK_SM120A` | off (0) | opt-in, CUDA `sm_120`/`sm_121`: hardware FP4 KV unpack (`cvt.rn.f16x2.e2m1x2`) for `kKvFp4` attention rows; falls back cleanly to portable unpack on unsupported GPUs |
 | `DS4_ATTN_SM120A` | off (0) | opt-in, CUDA `sm_120`/`sm_121`: fused hardware-FP4 sparse decode attention (`d == 512`, `kKvFp4`) with 4-way split-KV at `T == 1` (changes summation order); falls back to portable attention when declined or unsupported |
-| `DS4_FUSED_MOE_ACC` | off (0) | opt-in, CUDA `sm_80+` EXL3 (`fmt == 0`) non-mixed prompt batches: fuses weighted MoE scatter-add (`atomicAdd`, non-deterministic expert order) into `set_down` and reuses `c.y` for larger groups. FITQ (`fmt == 5`) and GGUF always stay on C-row batches with standard combine; explicit `0` also disables `DS4_MOE_SLAB_AR` |
+| `DS4_FUSED_MOE_ACC` | off (0) | opt-in, CUDA `sm_80+` EXL3 (`fmt == 0`) non-mixed prompt batches: fuses weighted MoE scatter-add (`atomicAdd`, non-deterministic expert order) into `set_down` and reuses `c.y` for larger groups. FITQ (`fmt == 5`) and GGUF always stay on C-row batches with standard combine; explicit `0` or `--repeatable` also disables `DS4_MOE_SLAB_AR` |
 | `DS4_PREROT_DOWN` | off (0) | opt-in (with `DS4_FUSED_MOE_ACC=1`): pre-rotates EXL3 `set_down` inputs (`k2 <= 8`, aligned `h16`) |
 | `DS4_MOE_SLAB_AR` | off (0) | opt-in (`2..4`), CUDA EXL3 (`fmt == 0`, `nm > 2`, `T >= 3072`): splits MoE prompt work into slabs to overlap all-reduce; requires fused EXL3 accumulation and respects `DS4_FUSED_MOE_ACC=0` |
 | `DS4_EG_Q8` | off (0) | opt-in: quantises F16 `engram.wkv` projection weights to `Q8_0` at load instead of converting to BF16 (changes precision) |

@@ -6564,6 +6564,28 @@ static bool xsplit_set(int rows, int n_embd, int n_ff, float* xp, float*& dst, i
     }
     return true;
 }
+#else
+// The token path budgets partials for a full window. Changing the split changes the
+// order of accumulation before SwiGLU, even for rows whose inputs are identical.
+constexpr int kFullWindowPicks = 32 * 8;
+static void gate_up_split(int k, int dim, int ff, int picks, int& splits, int& span) {
+    static const int env_s = [] {
+        const char* v = std::getenv("MAYA_EXL3_GU_SPLIT");
+        return v == nullptr ? -1 : std::atoi(v);
+    }();
+    if (env_s == 0 || env_s == 1 || dim < 2048) return;
+    int want = env_s;
+    if (want < 0) {
+        const int blocks = (ff / kCols) * k * 2, target = 4 * sm_count();
+        if (blocks >= target) return;
+        want = blocks * 2 < target && dim >= 4096 ? 4 : 2;
+    }
+    while (want > 1 && (size_t) picks * 2 * want * ff > kPartFloats) want >>= 1;
+    if (want > 1) {
+        span = ((dim + want - 1) / want + kCols - 1) / kCols * kCols;
+        splits = (dim + span - 1) / span;
+    }
+}
 #endif
 
 static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
@@ -6613,24 +6635,7 @@ static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
                       a.lay.cb == 2 && mma_supported() && (a.n_embd % 512) == 0 && (a.n_ff % 512) == 0 && a.k <= 8 &&
                       (size_t) a.k * 2 * gs_k6 * a.n_ff + (size_t) a.k * 2 * a.n_embd <= kPartFloats &&
                       (size_t) a.k * ds_k6 * a.n_embd <= kPartFloats) ? 1 : 0;
-    if (a.mix.n == 0) {
-        static const int env_s = [] {
-            const char* v = std::getenv("MAYA_EXL3_GU_SPLIT");
-            return v == nullptr ? -1 : std::atoi(v);
-        }();
-        if (env_s != 0 && env_s != 1 && a.n_embd >= 2048 && (a.n_embd % kCols) == 0) {
-            const int sms = sm_count();
-            const int base_blocks = (a.n_ff / kCols) * a.k * 2;
-            int want = 1;
-            if (env_s > 1) want = env_s;
-            else if (base_blocks < 4 * sms) want = (base_blocks * 2 < 4 * sms && a.n_embd >= 4096) ? 4 : 2;
-            while (want > 1 && (size_t) 256 * 2 * (size_t) want * (size_t) a.n_ff > kPartFloats) want >>= 1;
-            if (want > 1) {
-                m.gkr = ((a.n_embd + want - 1) / want + kCols - 1) / kCols * kCols;
-                m.gS = (a.n_embd + m.gkr - 1) / m.gkr;
-            }
-        }
-    }
+    if (a.mix.n == 0) gate_up_split(a.k, a.n_embd, a.n_ff, kFullWindowPicks, m.gS, m.gkr);
     return true;
 #endif
 }
@@ -6768,24 +6773,8 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.xp = sc->part;
     w.gS = 1;
     w.gkr = a.n_embd;
-    if (a.mix.n == 0) {
-        static const int env_s = [] {
-            const char* v = std::getenv("MAYA_EXL3_GU_SPLIT");
-            return v == nullptr ? -1 : std::atoi(v);
-        }();
-        if (env_s != 0 && env_s != 1 && a.n_embd >= 2048 && (a.n_embd % kCols) == 0) {
-            const int sms = sm_count();
-            const int base_blocks = (a.n_ff / kCols) * a.k * 2;
-            int want = 1;
-            if (env_s > 1) want = env_s;
-            else if (base_blocks < 4 * sms) want = (base_blocks * 2 < 4 * sms && a.n_embd >= 4096) ? 4 : 2;
-            while (want > 1 && (size_t) a.T * 8 * 2 * (size_t) want * (size_t) a.n_ff > kPartFloats) want >>= 1;
-            if (want > 1) {
-                w.gkr = ((a.n_embd + want - 1) / want + kCols - 1) / kCols * kCols;
-                w.gS = (a.n_embd + w.gkr - 1) / w.gkr;
-            }
-        }
-    }
+    if (a.mix.n == 0)
+        gate_up_split(a.k, a.n_embd, a.n_ff, a.repeatable ? kFullWindowPicks : a.T * 8, w.gS, w.gkr);
 #endif
     if (a.do_experts) {
         if (a.mix.n > 0) {

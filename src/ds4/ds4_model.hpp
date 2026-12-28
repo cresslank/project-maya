@@ -216,8 +216,8 @@ public:
     /// The request's logit_bias (GEN logit_bias=<id>:<bias>,...) for every pick after this - sample(), sample_multi(),
     /// verify() and verify_multi() alike: each bias is added to its token's logit before the penalties and the
     /// request's sampling (-100 bans the token).  The drafter's own proposals are not biased; the verify judges them
-    /// by the biased logits.  Empty: none, the picks exactly as without.
-    void set_logit_bias(const std::vector<std::pair<int, float>>& entries);
+    /// by the biased logits. Empty: no bias. On failure, cancel rather than sampling without it.
+    bool set_logit_bias(const std::vector<std::pair<int, float>>& entries);
     /// Abliteration per conversation (Options::ablate): ablate_loaded() whether a direction is loaded; set_ablate(on)
     /// whether the bound conversation's passes project it out from here (a multi step's rows each by their own
     /// conversation's); ablating() as set (at load: Options::ablate_default).  The state a conversation holds was read
@@ -284,7 +284,8 @@ public:
     /// chunk takes the logits and keeps the checkpoint before the last token.  The parts in order leave the state one
     /// call leaves.  Between two parts other conversations may be bound, stepped and fed; a Stop in a part, or between
     /// two, leaves the state past the run's start unusable, as a stopped feed does.  Where the GPUs lend the prompt
-    /// path their expert slots (a GGUF's), the room stays lent from one part to the next: between them those experts
+    /// path their expert slots (a GGUF's), the room stays lent from one part to the next unless --repeatable
+    /// returns it for pinned decode. While the room stays lent, the displaced experts
     /// are computed on the CPU lane, and the next part of the plan needs no new lend; anything else that needs the room
     /// (another run of chunks, a picture) hands it back first.  feed_release(): a read in parts that ends before its
     /// last part (a Stop or a failure between two parts) hands its room back (false: it could not - every later
@@ -508,10 +509,9 @@ public:
     bool rhelper_serve(std::string& err);
     /// The pool's line for the logs ("" when not a front).
     std::string pool_line() const;
-    /// MAYA_MIXED_FRONT: this engine holds only the trunk's first layers, a second engine the rest (two GPUs of one
-    /// PC): no pictures, log-probabilities or --parallel through it.
+    /// MAYA_MIXED_FRONT: this engine holds only the trunk's first layers, a second engine the rest.
     bool pool_front() const;
-    /// The front's link failed (MAYA_MIXED_FRONT): the engine ends after the request (broken() is true).
+    /// The front lost a link it cannot replay locally (partial model or parallel state); broken() is true.
     bool pool_lost() const;
     /// --mixed-plan: how many of the trunk's first layers (weights and every expert) fit the free VRAM of the first
     /// visible GPU, beside the model's shared weights, reserve_mib and margin_gb (a long prompt's room); 0: none. msg

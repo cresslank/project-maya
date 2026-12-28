@@ -1,6 +1,7 @@
 // Linux loopback checks for the DeepSeek part server. No GPU or model needed.
 #include "../src/ds4/ds4_part_net.hpp"
 #include "../src/ds4/ds4_part_rdma.hpp"
+#include "../src/ds4/ds4_model.hpp"
 
 #include <arpa/inet.h>
 #include <cstdio>
@@ -101,16 +102,47 @@ int main() {
         }
     }
 
-    // Protocol v4 helpers: hello version/parallel check, hand_mask trimming, batch wire roundtrips, vl_words bitpack, split_micro_batches.
+    // Hello compatibility, per-conversation draft sampling and batch wire round trips.
     {
         std::string herr;
-        CHECK(!validate_hello_v3(2, 1, 1, herr));
-        CHECK(!validate_hello_v3(3, 1, 1, herr));
-        CHECK(validate_hello_v3(kProtocolVersion, 1, 1, herr));
-        CHECK(validate_hello_v3(kProtocolVersion, 4, 8, herr));
-        CHECK(validate_hello_v3(kProtocolVersion, 8, 8, herr));
-        CHECK(!validate_hello_v3(kProtocolVersion, 0, 8, herr));
-        CHECK(!validate_hello_v3(kProtocolVersion, 9, 8, herr));
+        CHECK(!validate_hello(2, 1, 1, herr));
+        CHECK(!validate_hello(3, 1, 1, herr));
+        CHECK(!validate_hello(4, 1, 1, herr));
+        CHECK(validate_hello(kProtocolVersion, 1, 1, herr));
+        CHECK(validate_hello(kProtocolVersion, 4, 8, herr));
+        CHECK(validate_hello(kProtocolVersion, 8, 8, herr));
+        CHECK(!validate_hello(kProtocolVersion, 0, 8, herr));
+        CHECK(!validate_hello(kProtocolVersion, 9, 8, herr));
+    }
+    {
+        using Sample = maya::ds4::Model::DraftSample;
+        Sample in[] = {{0.f, 1.f, 0.f, 0, 12, 0}, {.7f, .8f, .1f, 32, 0xffffffff00000001ull, 257}};
+        Sample out[2];
+        bool present = false;
+        Writer w;
+        write_draft_samples(w, in, 2);
+        Reader r(w.b);
+        CHECK(read_draft_samples(r, out, 2, present) && present);
+        CHECK(out[0].temperature == 0.f && out[0].seed == 12 && out[0].counter == 0);
+        CHECK(out[1].seed == in[1].seed && out[1].counter == 257 && out[1].temperature == .7f);
+        CHECK(out[1].top_k == 32 && out[1].top_p == .8f && out[1].min_p == .1f);
+        Reader missing(w.b.data(), w.b.size() - 32);
+        CHECK(!read_draft_samples(missing, out, 2, present));
+        Reader wrong_count(w.b);
+        CHECK(!read_draft_samples(wrong_count, out, 1, present));
+        // Protocol 4 sent a one-byte flag and only the first sampler, even at width two.
+        Writer old;
+        old.put<uint8_t>(1);
+        old.put_bytes(w.b.data() + sizeof(int32_t), 32);
+        Reader legacy(old.b);
+        CHECK(!read_draft_samples(legacy, out, 2, present));
+        Writer greedy;
+        write_draft_samples<Sample>(greedy, nullptr, 2);
+        Reader g(greedy.b);
+        CHECK(read_draft_samples(g, out, 2, present) && !present);
+        greedy.put<uint8_t>(1);
+        Reader extra(greedy.b);
+        CHECK(!read_draft_samples(extra, out, 2, present));
     }
     {
         // K=28 (first_is_ix_src=true, tail_uses_cand=true, ratio=1, cand_blk=8, cand_topk=2048):
@@ -169,6 +201,8 @@ int main() {
         b.seq = 3;
         b.p0 = 100;
         b.tokens = {7};
+        b.counter = 0x100000011ull;
+        b.pen_present = -0.25f;
         b.want_predraft = 0;
         items.push_back(b);
 
@@ -188,6 +222,7 @@ int main() {
         CHECK(got[0].draft_conf_min == 0.5f && got[0].draft_cum_min == 0.2f && got[0].draft_max_n == 6 &&
               got[0].draft_min_n == 1);
         CHECK(got[1].seq == 3 && got[1].p0 == 100 && got[1].tokens == b.tokens && got[1].want_predraft == 0);
+        CHECK(got[1].counter == b.counter && got[1].pen_present == b.pen_present && got[1].bias.empty());
 
         // Empty and truncated rejections
         Writer ew;

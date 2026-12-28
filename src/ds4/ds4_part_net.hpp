@@ -305,7 +305,39 @@ inline bool parse_and_validate_pool_chunk_reply(const std::vector<uint8_t>& wire
     return validate_pool_chunk_reply(ok_here, their, r.bad, err, r.at != r.n);
 }
 
-inline constexpr uint32_t kProtocolVersion = 4;
+inline constexpr uint32_t kProtocolVersion = 5;
+
+// kDraftMulti has either no sampling parameters, or one record per conversation.
+// Keep the in-memory layout (notably min_p before top_k) independent of the wire order.
+template <class Sample>
+void write_draft_samples(Writer& w, const Sample* sample, int n) {
+    w.put<int32_t>(sample ? n : 0);
+    if (!sample) return;
+    for (int i = 0; i < n; ++i) {
+        w.put<float>(sample[i].temperature);
+        w.put<float>(sample[i].top_p);
+        w.put<int32_t>(sample[i].top_k);
+        w.put<float>(sample[i].min_p);
+        w.put<uint64_t>(sample[i].seed);
+        w.put<uint64_t>(sample[i].counter);
+    }
+}
+
+template <class Sample>
+bool read_draft_samples(Reader& r, Sample* samples, int n, bool& present) {
+    const int count = r.get<int32_t>();
+    if (r.bad || (count != 0 && count != n)) return false;
+    present = count != 0;
+    for (int i = 0; i < count; ++i) {
+        samples[i].temperature = r.get<float>();
+        samples[i].top_p = r.get<float>();
+        samples[i].top_k = r.get<int32_t>();
+        samples[i].min_p = r.get<float>();
+        samples[i].seed = r.get<uint64_t>();
+        samples[i].counter = r.get<uint64_t>();
+    }
+    return !r.bad && r.at == r.n;
+}
 
 inline constexpr uint8_t kHandH    = 1u << 0;
 inline constexpr uint8_t kHandPre  = 1u << 1;
@@ -538,7 +570,7 @@ inline bool read_batch_results(Reader& r, std::vector<PoolBatchResultWire>& resu
     return true;
 }
 
-inline bool validate_hello_v3(uint32_t ver, int seqs_front, int seqs_part, std::string& err) {
+inline bool validate_hello(uint32_t ver, int seqs_front, int seqs_part, std::string& err) {
     if (ver != kProtocolVersion) {
         err = "pool protocol version mismatch (got " + std::to_string(ver) + ", need " +
               std::to_string(kProtocolVersion) + ")";

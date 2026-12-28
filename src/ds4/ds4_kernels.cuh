@@ -98,8 +98,9 @@ void hc_mix_split_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mi
                        unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
                        float* pre, float* post, float* comb, cudaStream_t s);
 /// x[t][e] = sum_s mix[t][s] h[t][s][e], then x = rmsnorm(x) * w (w null: no norm); x16 set: also writes FP16 x.
+/// A repeatable decode window uses the one-row RMS reduction order at every packed width.
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
-                 cudaStream_t s, uint16_t* x16 = nullptr);
+                 cudaStream_t s, uint16_t* x16 = nullptr, bool repeatable = false);
 /// out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]  (out must not alias res).
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s);

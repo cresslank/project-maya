@@ -4,6 +4,16 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## Unreleased
+
+### DeepSeek (`maya-ds4`)
+
+- `--repeatable` keeps the same reduction order when other conversations join a decode batch and avoids unordered CUDA EXL3 prompt sums. On supported x86 CPUs, lane parity computes MXFP4 experts faster.
+- Large Engram row caches use less RAM while filling, without reducing how many rows they can hold.
+- A newly requested token bias takes effect on the first pick, including when the second engine samples for a pool.
+- Two-engine pools keep each conversation's sampling settings separate. Upgrade both ends together (protocol 5). Parallel pools stop on link loss rather than reusing incomplete state.
+- Shared text prompts can reuse checkpoints from the other conversations in a pool and skip loading a shorter match from disk. `--repeatable` keeps the same chunk sizes when a long shared start is read in turns.
+
 ## v1.2.43 - 2026-12-26
 
 **Hy4.1-Flash** now serves parallel chats from one model split across GPUs. Four chats on three NVIDIA V100s generated **195.87 tok/s combined**. In a single chat, DFly2.1 reached **169.65 tok/s** generating JSON on two AMD GPUs and **149.62 tok/s** editing code on three V100s. This release also improves streaming in Open WebUI and includes **25 community pull requests**.

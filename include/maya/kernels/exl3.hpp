@@ -141,8 +141,8 @@ void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out,
 /// fused MoE, which runs the slots that picked one expert as the rows of one tile): T tokens' plans [T][8] grouped by
 /// expert (glmf::moe_win_group: group g's blob at grp_ptr[g], its entries e = t * 8 + i at grp_ent[grp_start[g] ..
 /// grp_start[g + 1])), token t's F32 input at x + t x_stride, its output at out + t out_stride (plus the CPU lane's
-/// part when cpu_flag[t], plus sh_out's row t) - every token's output is moe_gate_up + moe_down's for it alone, bit for
-/// bit.  h [T * 8][n_ff] and part [T * 8][n_embd] are the caller's scratch.
+/// part when cpu_flag[t], plus sh_out's row t). Use repeatable to keep the token path's gate/up split when a
+/// shorter window has more scratch per pick. h [T * 8][n_ff] and part [T * 8][n_embd] are the caller's scratch.
 struct WinArgs {
     const unsigned long long* grp_ptr = nullptr;
     const int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
@@ -172,6 +172,7 @@ struct WinArgs {
     int max_groups = 0;
     bool do_experts = true;
     bool do_combine = true;
+    bool repeatable = false;
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does
