@@ -1163,6 +1163,10 @@ A partial-model or parallel front ends instead of continuing with incomplete con
 Use numeric addresses, not host names, `0.0.0.0` or `255.255.255.255`. An incomplete or invalid pair stops the
 listener from starting. The address check neither authenticates the front nor encrypts the link; use a trusted network.
 
+If a request ends with **the link to the other engine was lost**, check the other engine's log and the connection
+before retrying. A front that holds only part of the model cannot continue by itself. With a manual `--remote-part`
+split, restore the connection first; the `--mixed-gpus` launcher can switch to one GPU automatically.
+
 ## DeepSeek: which way a prompt goes, and its buffers
 
 With every layer's experts on the flow (a GGUF's, read in place), a prompt goes through the chunked pass or through

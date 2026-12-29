@@ -1854,11 +1854,18 @@ class StrataEngine:
             if line.startswith("VRAM "):
                 self._vram_line(line)
                 continue
-            # END (maya-ds4, ahead of a request's DONE): a GPU's state is unknown and the engine ends once that DONE
-            # is out - taken as ended now, so the next request, even one already waiting, starts a fresh engine
-            # instead of writing to this one while it exits
+            # END precedes DONE. Retire this process before another request writes to it.
             if line.startswith("END "):
-                print("[maya] " + line[4:].strip(), flush=True)
+                pool_lost = line.startswith(("END the second GPU's engine (--mixed-gpus) is gone -",
+                                             "END the parallel pool lost its link -"))
+                # A routed generator can resume after restart() replaced self.proc. Keep the
+                # diagnosis on the child that sent END, alongside its actual exit code.
+                proc._maya_pool_error = "the link to the other engine was lost" if pool_lost else ""
+                if pool_lost and not getattr(self, "mixed_on", False):
+                    # Only the mixed-GPU launcher can promise a fallback to one GPU.
+                    print(f"[maya] {proc._maya_pool_error}; the engine must restart", flush=True)
+                else:
+                    print("[maya] " + line[4:].strip(), flush=True)
                 m = END_REASON.search(line)             # (its reason goes into the request's error: EngineFault)
                 self.end_reason = m.group(1).strip() if m else ""
                 self.ended = True
@@ -1931,8 +1938,9 @@ class StrataEngine:
             print(f"[maya] reuse-check: the engine's line was not read ({type(e).__name__})", flush=True)
 
     def death_note(self) -> str:
-        """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it
-        caught after a request (exit 3), a signal from outside, an abort (a failed check, its log line), else RAM."""
+        """Prefer the engine's explicit pool disconnect over diagnoses inferred from its log tail."""
+        if getattr(self.proc, "_maya_pool_error", ""):
+            return "Check the link to the other engine and its log."
         tail = ""
         try:
             with open(self.log_path, "rb") as f:
@@ -2045,10 +2053,19 @@ class StrataEngine:
             pass
 
     def exit_code(self):
+        return self._exit_code(self.proc)
+
+    @staticmethod
+    def _exit_code(proc):
         try:
-            return self.proc.wait(timeout=5)
+            return proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             return None
+
+    def _unexpected_exit(self, proc) -> EngineDied:
+        message = f"the engine stopped unexpectedly (exit code {self._exit_code(proc)})"
+        cause = getattr(proc, "_maya_pool_error", "")
+        return EngineDied(f"{message}: {cause}" if cause else message)
 
     def restart(self):
         """Start the engine again (the same command) after it died; the new process has its own line queue."""
@@ -2178,7 +2195,7 @@ class StrataEngine:
     def _ask_end(self):
         self.__dict__["_ends"] = self._asked_end() + 1
 
-    def _ended_itself(self, cancel, ends0: int, rid=None) -> None:
+    def _ended_itself(self, proc, cancel, ends0: int, rid=None) -> None:
         """A DONE read as the request's own end that says "cancel" while nothing asked for it - no STOP or PAUSE
         for this request, no cut for all, no cancel - is the engine's own stop on an error (maya-ds4: a decode step
         or a sample that failed, a GPU's fault; the reason goes to the engine's log).  It used to be reported as
@@ -2187,12 +2204,14 @@ class StrataEngine:
         if (self.last or {}).get("finish") != "cancel" or cancel.is_set() or self._asked_end() != ends0 or \
                 rid in self.__dict__.get("_paused", ()):
             return
-        gone = bool(getattr(self, "ended", False))       # (its END line: a GPU's state is unknown, it ends now)
-        why = (getattr(self, "end_reason", "") or "") if gone else ""   # (the END line's reason, #827)
+        pool_error = getattr(proc, "_maya_pool_error", "")
+        gone = bool(pool_error or (proc is self.proc and getattr(self, "ended", False)))
+        cause = pool_error or "a GPU's state is unknown after it"
+        why = getattr(self, "end_reason", "") if gone and not pool_error else ""
         log = getattr(self, "log_path", None)
         raise EngineFault(f"the engine stopped this answer itself because of an error after "
                           f"{self.last.get('generated', 0)} tokens (not the token limit)"
-                          + (": a GPU's state is unknown after it" if gone else "")
+                          + (f": {cause}" if gone else "")
                           + (f" - {why}" if why else "")
                           + ((f"; more in the engine's log ({log})" if why else
                               f"; the reason is in the engine's log ({log})") if log else ""), restarts=gone)
@@ -2396,7 +2415,7 @@ class StrataEngine:
             self.proc.stdin.flush()
             turn_mark("gen_flushed")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
-            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+            raise self._unexpected_exit(self.proc) from None
         done = False
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
         # logprobs: a token is held until its LP line, which the engine writes right after its T line (an engine that
@@ -2422,7 +2441,7 @@ class StrataEngine:
                     continue
                 if line is None:
                     done = True
-                    raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                    raise self._unexpected_exit(self.proc)
                 heard = time.monotonic()
                 stall.clear()
                 if lp_wait is not None and not line.startswith("LP "):
@@ -2468,7 +2487,7 @@ class StrataEngine:
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
-                    self._ended_itself(cancel, ends0)
+                    self._ended_itself(self.proc, cancel, ends0)
                     return
                 elif line.startswith("ERR"):
                     done = True
@@ -2560,7 +2579,7 @@ class StrataEngine:
             self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
         except OSError:
-            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+            raise self._unexpected_exit(self.proc) from None
         end = time.time() + timeout
         while True:
             try:
@@ -2568,7 +2587,7 @@ class StrataEngine:
             except queue.Empty:
                 raise ValueError(f"the engine did not answer {line.split()[0]}") from None
             if got is None:
-                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                raise self._unexpected_exit(self.proc)
             if got.startswith(expect):
                 return got.strip()
             if got.startswith("ERR"):
@@ -2593,6 +2612,7 @@ class StrataEngine:
         if turns is not None:
             self.__dict__.setdefault("_reuse_turns", {})[rid] = turns
         with self._routes_lock:
+            proc = self.proc
             self._routes[rid] = q
         self._tls.rid = rid
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
@@ -2607,10 +2627,10 @@ class StrataEngine:
         done = False
         try:
             try:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-                self.proc.stdin.flush()
+                proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                proc.stdin.flush()
             except OSError:
-                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+                raise self._unexpected_exit(proc) from None
             heard, stall = time.monotonic(), {}
             # how long a wait before the checks (the engine-wide stall watchdog, this request's own quiet): 10 s, or
             # less when MAYA_REQUEST_QUIET_S is set low (so a test - or a tuned server - sees it in its own time)
@@ -2658,7 +2678,7 @@ class StrataEngine:
                     continue
                 if line is None:
                     done = True
-                    raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                    raise self._unexpected_exit(proc)
                 heard = waited_from = time.monotonic()
                 stall.clear()
                 f = line.split()
@@ -2690,7 +2710,7 @@ class StrataEngine:
                 elif line.startswith("DONE "):
                     self._parse_done("DONE " + line.split(None, 2)[2])
                     done = True
-                    self._ended_itself(cancel, ends0, rid)
+                    self._ended_itself(proc, cancel, ends0, rid)
                     return
                 elif line.startswith("ERR "):
                     done = True
@@ -2698,8 +2718,8 @@ class StrataEngine:
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:
-                    self.proc.stdin.write(f"STOP {rid}\n")
-                    self.proc.stdin.flush()
+                    proc.stdin.write(f"STOP {rid}\n")
+                    proc.stdin.flush()
                 except OSError:
                     pass
                 # The drain is bounded: an engine that does not honour the STOP (or whose DONE for this rid was

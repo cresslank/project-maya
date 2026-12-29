@@ -1442,6 +1442,80 @@ class EngineEndsItself(unittest.TestCase):
         self.assertIn("a GPU's state is unknown", str(err))
         self.assertTrue(died_text(err).endswith("the next request restarts it"))
 
+    def test_pool_disconnect_reaches_both_cancelled_and_interrupted_answers(self):
+        import io
+        from contextlib import redirect_stdout
+        for code, end in ((4, "the second GPU's engine (--mixed-gpus) is gone - this engine ends (exit 4); "
+                              "the next request starts the model on one GPU"),
+                          (3, "the parallel pool lost its link - the engine ends (exit 3); "
+                              "the next request starts a fresh one")):
+            with self.subTest(code=code):
+                eng = self.engine([])
+                eng.proc.stdout = io.StringIO(f"END {end}\nDONE 7 3 1.0 1.0 cancel 0 0 0 0 0\n")
+                eng.proc.wait = lambda timeout: code
+                eng._routes, eng._routes_lock = {}, threading.Lock()
+                eng.log_path = None
+                with redirect_stdout(io.StringIO()) as log:
+                    eng._pump()
+                self.assertNotIn("on one GPU", log.getvalue())
+                self.assertIn("link", eng.death_note())
+                for kind in (EngineFault, EngineDied):   # DONE cancel, then EOF for another in-flight request
+                    with self.assertRaises(kind) as cm:
+                        list(eng.generate([1, 2, 3], 16, {}, threading.Event()))
+                    text = died_text(cm.exception)
+                    self.assertIn("link to the other engine", text)
+                    self.assertNotIn("GPU's state", text)
+                    self.assertIn("the next request restarts it", text)
+                self.assertIn(f"exit code {code}", text)
+
+    @unittest.skipUnless(os.name == "posix", "the fake engine uses a script with a shebang")
+    def test_pool_disconnect_stays_with_its_requests_across_restart(self):
+        import tempfile
+        script = r'''
+import sys
+print("READY 4096 stop multi=2", flush=True)
+for line in sys.stdin:
+    rid = int(line.split(" rid=")[1].split()[0])
+    if "seed=3" in line:
+        print("T", rid, 67)
+        print("DONE", rid, "1 3 1.0 1.0 stop 0 0 0 0 0", flush=True)
+        continue
+    print("T", rid, 64 + rid, flush=True)
+    if rid == 2:
+        print("END the parallel pool lost its link - the engine ends (exit 3); the next request starts a fresh one")
+        print("DONE 1 1 3 1.0 1.0 cancel 0 0 0 0 0", flush=True)
+        sys.exit(3)
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / "engine"
+            exe.write_text(f"#!{sys.executable}\n" + script)
+            exe.chmod(0o755)
+            eng = StrataEngine(str(exe), [])
+            try:
+                def answer(seed):
+                    return eng.generate([1, 2, 3], 16, {"seed": seed}, threading.Event())
+
+                first, second = answer(1), answer(2)
+                self.assertEqual((next(first), next(second)), (65, 66))
+                # Both consumers are paused at T. Wait for the pump to route DONE and see EOF.
+                self.assertIsNone(eng.lines.get(timeout=5))
+                self.assertEqual(eng.proc.wait(timeout=5), 3)
+                # The executable is CPU-only: NVML has no allocation to wait for.
+                with unittest.mock.patch("serve.telemetry.gpu_pids", return_value=set()):
+                    eng.restart()
+                with self.assertRaises(EngineFault) as cancelled:
+                    next(first)
+                self.assertIn("link to the other engine", died_text(cancelled.exception))
+                with self.assertRaises(EngineDied) as interrupted:
+                    next(second)
+                self.assertIn("exit code 3", died_text(interrupted.exception))
+                self.assertIn("link to the other engine", died_text(interrupted.exception))
+                self.assertEqual(list(answer(3)), [67])
+                self.assertEqual(eng.last["finish"], "stop")
+            finally:
+                eng.proc.kill()
+                eng.proc.wait()
+
     WHY = ("cudaMemcpyAsync(d, s, n, kind, stream): an illegal memory access was encountered - after 7 tokens, at "
            "position 1031 of a 65536-token context, a round of up to 4 tokens with drafts")
 
