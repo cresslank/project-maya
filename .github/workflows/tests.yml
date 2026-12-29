@@ -101,7 +101,7 @@ jobs:
           "$RUNNER_TEMP/glm_verify_commit_test"
       - name: DeepSeek part server (loopback, CPU only)
         run: |
-          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_part_net_test.cpp src/ds4/ds4_part_net.cpp -o "$RUNNER_TEMP/ds4_part_net_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/ds4_part_net_test.cpp src/ds4/ds4_part_net.cpp src/ds4/ds4_part_rdma.cpp -ldl -o "$RUNNER_TEMP/ds4_part_net_test"
           "$RUNNER_TEMP/ds4_part_net_test"
       - name: DeepSeek Engram RAM pin read-ahead (CPU only)
         run: |
