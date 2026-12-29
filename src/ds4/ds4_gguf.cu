@@ -1151,14 +1151,42 @@ __device__ __forceinline__ bool mx_group(const MxArgs& a, int grp, const uint8_t
     return true;
 }
 
+// Every block works on one expert. For a one-entry group in a wide window,
+// keep its index in registers and instantiate the same arithmetic at width 1.
+// The group bounds are block-uniform; no thread can skip a shared-path barrier.
+template <int Capacity, bool Gate, class Apply>
+__device__ __forceinline__ void mx_entries(const MxArgs& a, int m0, int m1, Apply apply) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    if constexpr (Capacity >= 4) {
+        if (m1 == m0 + 1) {
+            const int entry[1] = {a.grp_ent[m0]};
+            const int row[1] = {entry[0] >> 3};
+            apply(entry, row, 1);
+            return;
+        }
+    }
+#endif
+    __shared__ int es[Capacity], xr[Gate ? Capacity : 1];
+    for (int mm = m0; mm < m1; mm += Capacity) {
+        const int ne = min(Capacity, m1 - mm);
+        __syncthreads();
+        if ((int) threadIdx.x < ne) {
+            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
+            es[threadIdx.x] = e;
+            if constexpr (Gate) xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
+        }
+        __syncthreads();
+        apply(es, xr, ne);
+    }
+}
+
 // grid (n_ff / 8, groups): a warp a row of the gate and of the up, for NE of the group's entries a pass (each weight
 // block decoded once for them) against the entries' int8 x -> h = the clamped swiglu
-template <int NE, bool ST>
+template <int Capacity, bool ST>
 __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
     pdl_wait();
     pdl_trigger();
     __shared__ __align__(16) uint32_t stage[kWarps][2][32 * kMxBytes / 4];
-    __shared__ int es[NE], xr[NE];
     const uint8_t* blob;
     int m0, m1;
     if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;   // (uniform)
@@ -1167,16 +1195,9 @@ __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
     const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
     const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
     const int nb = a.n_embd / kMxBlock;
-    for (int mm = m0; mm < m1; mm += NE) {
-        const int ne = min(NE, m1 - mm);
-        __syncthreads();
-        if ((int) threadIdx.x < ne) {
-            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
-            es[threadIdx.x] = e;
-            xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
-        }
-        __syncthreads();
-        if (row >= a.n_ff) continue;
+    mx_entries<Capacity, true>(a, m0, m1, [&](const auto& es, const int* xr, int ne) {
+        constexpr int NE = sizeof(es) / sizeof(es[0]);
+        if (row >= a.n_ff) return;
         float ag[NE], au[NE];
 #pragma unroll
         for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
@@ -1218,28 +1239,24 @@ __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
                     a.h[(size_t) es[i] * a.n_ff + row] =
                         a.pexp ? maya::ds4::par::swiglu_portable(gv, uv, a.limit) : swiglu(gv, uv, a.limit);
             }
-    }
+    });
 }
 
 // grid (n_embd / 8, groups): a warp a row of the down for NE entries a pass, against their int8 h -> part
-template <int NE, bool ST>
+template <int Capacity, bool ST>
 __global__ void __launch_bounds__(kThreads) mx_down_kernel(const MxArgs a) {
     pdl_wait();
     pdl_trigger();
     __shared__ __align__(16) uint32_t stage[kWarps][32 * kMxBytes / 4];
-    __shared__ int es[NE];
     const uint8_t* blob;
     int m0, m1;
     if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
     const uint8_t* d = blob + a.tr[2] + (size_t) row * mx_row_bytes(a.n_ff);
     const int nb = a.n_ff / kMxBlock;
-    for (int mm = m0; mm < m1; mm += NE) {
-        const int ne = min(NE, m1 - mm);
-        __syncthreads();
-        if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
-        __syncthreads();
-        if (row >= a.n_embd) continue;
+    mx_entries<Capacity, false>(a, m0, m1, [&](const auto& es, const int*, int ne) {
+        constexpr int NE = sizeof(es) / sizeof(es[0]);
+        if (row >= a.n_embd) return;
         float ad[NE];
 #pragma unroll
         for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
@@ -1268,7 +1285,7 @@ __global__ void __launch_bounds__(kThreads) mx_down_kernel(const MxArgs a) {
                 const float v = warp_sum(ad[i]);
                 if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
             }
-    }
+    });
 }
 
 struct CombArgs {
@@ -2724,12 +2741,11 @@ struct GateUpK {
     }
 };
 // 2-rows-per-warp variant of mx_down_kernel: loads hq/hd once per row pair, bit-exact 32-lane warp_sum order
-template <int NE, bool ST>
+template <int Capacity, bool ST>
 __global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a) {
     pdl_wait();
     pdl_trigger();
     __shared__ __align__(16) uint32_t stage[kWarps][2][32 * kMxBytes / 4];
-    __shared__ int es[NE];
     const uint8_t* blob;
     int m0, m1;
     if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;
@@ -2740,12 +2756,9 @@ __global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a)
     const uint8_t* d0 = blob + a.tr[2] + (size_t) row0 * rb;
     const uint8_t* d1 = d0 + rb;
     const int nb = a.n_ff / kMxBlock;
-    for (int mm = m0; mm < m1; mm += NE) {
-        const int ne = min(NE, m1 - mm);
-        __syncthreads();
-        if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
-        __syncthreads();
-        if (row0 >= a.n_embd) continue;
+    mx_entries<Capacity, false>(a, m0, m1, [&](const auto& es, const int*, int ne) {
+        constexpr int NE = sizeof(es) / sizeof(es[0]);
+        if (row0 >= a.n_embd) return;
         const bool has1 = row1 < a.n_embd;
         float ad0[NE], ad1[NE];
 #pragma unroll
@@ -2789,7 +2802,7 @@ __global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a)
                     if (has1) a.part[(size_t) es[i] * a.n_embd + row1] = v1;
                 }
             }
-    }
+    });
 }
 template <int NE>
 struct DownK {
@@ -2819,6 +2832,8 @@ void launch_groups(const MxArgs& m, int rows, int groups, int ne_max, cudaStream
     const dim3 grid((unsigned) ((rows + kWarps - 1) / kWarps), (unsigned) groups);
     if (ne_max <= 1) Kern<1>::run(m, grid, s);
     else if (ne_max <= 2) Kern<2>::run(m, grid, s);
+    // Don't make three-row windows pay for the wide-window singleton path.
+    else if (ne_max == 3) Kern<3>::run(m, grid, s);
     else if (ne_max <= 4) Kern<4>::run(m, grid, s);
     else if (ne_max <= 8) Kern<8>::run(m, grid, s);
     else Kern<16>::run(m, grid, s);
