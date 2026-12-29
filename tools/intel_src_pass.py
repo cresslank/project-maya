@@ -489,7 +489,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
-            "src/kernels/cuda/exl3.cu": (101, 112, 138, 174, 193, 498, 4794, 4934, 6301, 6790, 6818, 7118),
+            "src/kernels/cuda/exl3.cu": (101, 112, 138, 174, 193, 498, 4794, 4934, 6301, 6790, 6807, 7107),
             "src/ds4/ds4_gguf.cu": (37, 1461, 1601),
             "src/ds4/ds4_model.cu": (2525, 3296, 5598, 5730, 5763, 5777, 5870, 7746, 7753, 7859, 8047, 8960, 9000,
                                      9059, 9092, 10568, 13020, 13335, 22239, 27126, 27200, 28155, 28244, 32847)}

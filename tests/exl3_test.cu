@@ -1067,9 +1067,10 @@ void test_mv_n(int k, int n, int k2, int cb, bool q8, int ncol) {
 // moe_gate_up + moe_down: the same bits.  T tokens, k plan entries each over a few experts (shared ones, a skipped
 // entry, a token whose CPU-lane flag is off)
 // mixed: a mixed-precision layer instead - each expert its own class, its gate / up / down at K 1-4 by expert and part
-void test_win(int k2, int cb, int T, int kd = 0, bool mixed = false) {
+void test_win(int k2, int cb, int T, int kd = 0, bool mixed = false, bool repeatable_flash = false) {
     if (kd <= 0) kd = k2;
-    const int E = 512, F = 384, k = 4, NX = 5;
+    const int E = repeatable_flash ? 5120 : 512, F = repeatable_flash ? 2304 : 384;
+    const int k = repeatable_flash ? 6 : 4, NX = k + 1;
     const float limit = 1.5f;
     ex::ExpertLayout lay;
     lay.cb = cb;
@@ -1180,6 +1181,7 @@ void test_win(int k2, int cb, int T, int kd = 0, bool mixed = false) {
     w.lay = lay;
     w.mix = mix;
     w.T = T;
+    w.repeatable = repeatable_flash;
     w.k = k;
     w.n_embd = E;
     w.n_ff = F;
@@ -2732,6 +2734,8 @@ int main(int argc, char** argv) {
     for (int k2 : {3, 5, 7}) test_win(k2, 2, 7);
     test_win(7, 2, 16, 10);
     test_win(3, 2, 7, 6);
+    // At Flash geometry a four-way split fits 28 rows, but not the token path's full-window budget.
+    test_win(5, 2, 2, 0, false, true);
     if (cpu_lane) {
         for (int k2 : {3, 5, 7}) test_cpu_n(512, 256, k2);
         for (int k2 : {3, 5, 7}) test_cpu_rows(512, 384, k2);

@@ -1585,6 +1585,41 @@ void test_mxfp4p2(cudaStream_t s) {
     cudaFree(d_p2);
 }
 
+// A second request crossing the packed-width threshold must not change a
+// repeated request's logits. Compare every row to its own solo invocation.
+void test_repeatable_norm(cudaStream_t s) {
+    constexpr int dim = 5120, hc = 4, rows = maya::ds4::kWin;
+    std::mt19937 gen(1214);
+    auto input = [&](size_t n) {
+        std::vector<float> x(n);
+        for (float& v : x) v = (float) ((int) (gen() % 20001) - 10000) / 4096.0f;
+        return dev(x);
+    };
+    float* h = input(rows * hc * dim);
+    float* pre = input(rows * 8);
+    float* w = input(dim);
+    float *solo, *packed;
+    CU(cudaMalloc(&solo, rows * dim * sizeof(float)));
+    CU(cudaMalloc(&packed, rows * dim * sizeof(float)));
+    for (int i = 0; i < rows; ++i)
+        maya::ds4::hc_pre_norm(h + i * hc * dim, pre + i * 8, w, dim, hc, 1, 1e-6f, solo + i * dim, s);
+    CU(cudaStreamSynchronize(s));
+    const auto ref = host(solo, rows * dim);
+    for (int n : {16, 17, rows}) {
+        maya::ds4::hc_pre_norm(h, pre, w, dim, hc, n, 1e-6f, packed, s, nullptr, true);
+        CU(cudaStreamSynchronize(s));
+        const auto got = host(packed, n * dim);
+        const bool same = std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0;
+        if (!same) ++g_fail;
+        std::printf("repeatable HC normalization (%d rows) vs solo: %s\n", n, same ? "ok" : "FAIL");
+    }
+    CU(cudaFree(packed));
+    CU(cudaFree(solo));
+    CU(cudaFree(w));
+    CU(cudaFree(pre));
+    CU(cudaFree(h));
+}
+
 void test_lane_parity_all(cudaStream_t s) {   // (on for these, whatever MAYA_DS4_LANE_PARITY says)
 #if defined(MAYA_USE_HIP)
     std::printf("%-52s skip  (an AMD build: the setting is ignored there)\n", "lane parity");
@@ -4927,6 +4962,7 @@ int main(int argc, char** argv) {
         test_mx_set_sm120a(s);
 #endif
         test_lane_parity_all(s);
+        test_repeatable_norm(s);
         if (gg::launch_errors() != 0) ++g_fail;
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;

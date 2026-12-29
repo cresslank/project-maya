@@ -444,7 +444,7 @@ public:
     static constexpr uint64_t kMaxLruMb = 262144ULL;  // 256 GiB ceiling (supports 49152 MiB / 48 GiB and beyond)
 
     struct SetMeta {
-        uint64_t key[kWays];
+        uint64_t key[kWays];   // mixed key, with the stripe-local payload row in the low slot_mask_ bits
         uint8_t order[kWays];  // order[0] = MRU way, order[kWays - 1] = LRU (or empty) way
         uint8_t valid;         // bitmask of valid ways (bit w = way w occupied)
         uint8_t pad[7];
@@ -568,8 +568,22 @@ public:
         entry_bytes_ = entry_bytes;
         budget_bytes_ = s.total_bytes;
 
+        // Write new rows consecutively in each stripe. Scattering the first insert in every set
+        // across the payload faults in almost every huge page long before the cache fills.
+        // mix64 is a permutation (odd multipliers and reversible xor shifts). Within one set,
+        // distinct mixed keys differ by at least n_sets_, so an aligned power-of-two interval
+        // of at most n_sets_ values contains at most one. Its low bits are free for the row
+        // number: a stripe has at most 8 * ceil(n_sets_ / 64) rows. For one set per stripe
+        // or less, use the way directly. Neither the set count nor the metadata size changes.
+        slot_mask_ = 0;
+        if (n_sets_ > kStripes) {
+            for (uint64_t n = n_sets_; n > 1; n >>= 1) slot_mask_ = (slot_mask_ << 1) | 1;
+        }
+        uint64_t first_set = 0;
         for (size_t i = 0; i < kStripes; ++i) {
             std::lock_guard<std::mutex> lk(stripes_[i].mu);
+            stripes_[i].offset = slot_byte_offset(first_set, 0, entry_bytes_);
+            first_set += n_sets_ / kStripes + (i < n_sets_ % kStripes);
             stripes_[i].lookups = 0;
             stripes_[i].hits = 0;
             stripes_[i].evictions = 0;
@@ -616,17 +630,18 @@ public:
 
     bool lookup_split(uint64_t key, uint8_t* codes_dst, size_t code_bytes, uint8_t* scales_dst, size_t scale_bytes) {
         if (!enabled() || code_bytes > entry_bytes_ || scale_bytes > entry_bytes_ - code_bytes) return false;
-        const uint64_t set_idx = mix64(key) % n_sets_;
+        const uint64_t hash = mix64(key);
+        const uint64_t set_idx = hash % n_sets_;
         Stripe& st = stripes_[static_cast<size_t>(set_idx & (static_cast<uint64_t>(kStripes) - 1ULL))];
         std::lock_guard<std::mutex> lk(st.mu);
         ++st.lookups;
         SetMeta& m = sets_[static_cast<size_t>(set_idx)];
         if (m.valid == 0u) return false;
         for (size_t w = 0; w < kWays; ++w) {
-            if (((m.valid & static_cast<uint8_t>(1u << w)) != 0u) && m.key[w] == key) {
+            if (matches(m, w, hash)) {
                 ++st.hits;
                 touch_lru(m, static_cast<uint8_t>(w));
-                const uint8_t* src = slot_ptr(set_idx, w);
+                const uint8_t* src = slot_ptr(st, m, w);
                 if (codes_dst != nullptr && code_bytes > 0) std::memcpy(codes_dst, src, code_bytes);
                 if (scales_dst != nullptr && scale_bytes > 0) std::memcpy(scales_dst, src + code_bytes, scale_bytes);
                 return true;
@@ -642,7 +657,8 @@ public:
     void insert_split(uint64_t key, const uint8_t* codes_src, size_t code_bytes, const uint8_t* scales_src,
                       size_t scale_bytes) {
         if (!enabled() || code_bytes > entry_bytes_ || scale_bytes > entry_bytes_ - code_bytes) return;
-        const uint64_t set_idx = mix64(key) % n_sets_;
+        const uint64_t hash = mix64(key);
+        const uint64_t set_idx = hash % n_sets_;
         Stripe& st = stripes_[static_cast<size_t>(set_idx & (static_cast<uint64_t>(kStripes) - 1ULL))];
         std::lock_guard<std::mutex> lk(st.mu);
         SetMeta& m = sets_[static_cast<size_t>(set_idx)];
@@ -650,7 +666,7 @@ public:
             for (size_t w = 0; w < kWays; ++w) m.order[w] = static_cast<uint8_t>(w);
         } else {
             for (size_t w = 0; w < kWays; ++w) {
-                if (((m.valid & static_cast<uint8_t>(1u << w)) != 0u) && m.key[w] == key) {
+                if (matches(m, w, hash)) {
                     touch_lru(m, static_cast<uint8_t>(w));
                     return;
                 }
@@ -658,7 +674,9 @@ public:
         }
         const uint8_t victim = m.order[kWays - 1];
         const uint8_t vbit = static_cast<uint8_t>(1u << victim);
+        uint64_t row = st.entries;
         if ((m.valid & vbit) != 0u) {
+            row = m.key[victim] & slot_mask_;   // overwrite the evicted row in place
             ++st.evictions;
         } else {
             m.valid = static_cast<uint8_t>(m.valid | vbit);
@@ -666,9 +684,9 @@ public:
         }
         for (size_t i = kWays - 1; i > 0; --i) m.order[i] = m.order[i - 1];
         m.order[0] = victim;
-        m.key[victim] = key;
+        m.key[victim] = (hash & ~slot_mask_) | (row & slot_mask_);
 
-        uint8_t* slot = slot_ptr(set_idx, victim);
+        uint8_t* slot = slot_ptr(st, m, victim);
         if (codes_src != nullptr && code_bytes > 0) std::memcpy(slot, codes_src, code_bytes);
         if (scales_src != nullptr && scale_bytes > 0) std::memcpy(slot + code_bytes, scales_src, scale_bytes);
     }
@@ -693,6 +711,7 @@ private:
         uint64_t hits = 0;
         uint64_t evictions = 0;
         uint64_t entries = 0;
+        uint64_t offset = 0;
     };
 
     static inline void touch_lru(SetMeta& m, uint8_t way) {
@@ -703,8 +722,13 @@ private:
         m.order[0] = way;
     }
 
-    uint8_t* slot_ptr(uint64_t set_idx, size_t way) {
-        return payload_ + static_cast<size_t>(slot_byte_offset(set_idx, way, static_cast<uint64_t>(entry_bytes_)));
+    bool matches(const SetMeta& m, size_t way, uint64_t hash) const {
+        return (m.valid & (1u << way)) && ((m.key[way] ^ hash) & ~slot_mask_) == 0;
+    }
+
+    uint8_t* slot_ptr(const Stripe& st, const SetMeta& m, size_t way) {
+        const uint64_t row = slot_mask_ ? m.key[way] & slot_mask_ : way;
+        return payload_ + st.offset + row * entry_bytes_;
     }
 
     SetMeta* sets_ = nullptr;
@@ -712,6 +736,7 @@ private:
     size_t meta_bytes_ = 0;
     size_t payload_bytes_ = 0;
     uint64_t n_sets_ = 0;
+    uint64_t slot_mask_ = 0;
     size_t entry_bytes_ = 0;
     uint64_t budget_bytes_ = 0;
     Stripe stripes_[kStripes];

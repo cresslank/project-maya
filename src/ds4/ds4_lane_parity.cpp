@@ -429,8 +429,79 @@ PAR_AVX2 void rows_avx2_lpr(const uint8_t* w, int k, const void* const* act, int
     if (lpr == kGuLanes) rows_avx2_t<TYPE, kGuLanes>(w, k, act, nt, r0, r1, sums, rs);
     else rows_avx2_t<TYPE, kDnLanes>(w, k, act, nt, r0, r1, sums, rs);
 }
+#if !defined(_MSC_VER) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
+#define PAR_MX_VNNI __attribute__((target("avx2,fma,avx512f,avx512bw,avx512vnni")))
+// Four MX blocks. The low/high nibble planes meet the corresponding halves of each
+// signed activation. Subtract the LUT bias in integers; x = -128 is valid too.
+struct MxQuad { __m512i lo, hi; };
+PAR_MX_VNNI inline MxQuad mx_decode_quad(const uint8_t* p) {
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
+    const __m512i mask = _mm512_set1_epi8(15);
+    __m512i c = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*) (p + 1)));
+    c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (p + 18)), 1);
+    c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (p + 35)), 2);
+    c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (p + 52)), 3);
+    const __m512i lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(c, mask));
+    const __m512i hi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(c, 4), mask));
+    return {lo, hi};
+}
+PAR_MX_VNNI inline __m512i mx_quad_dot(MxQuad w, const int8_t* x) {
+    const __m512i bias = _mm512_set1_epi8(12);
+    const __m512i a = _mm512_loadu_si512(x), b = _mm512_loadu_si512(x + 64);
+    const __m512i xl = _mm512_shuffle_i64x2(a, b, 0x88), xh = _mm512_shuffle_i64x2(a, b, 0xdd);
+    const __m512i sum = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w.lo, xl), w.hi, xh);
+    const __m512i off = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), bias, xl), bias, xh);
+    const __m512i s = _mm512_sub_epi32(sum, off);
+    return _mm512_add_epi32(s, _mm512_shuffle_epi32(s, (_MM_PERM_ENUM) 0xb1));
+}
+
+// Whole 256-value groups only. Group b updates device lanes
+// (8*b + i) mod 32 in order, not the ordinary CPU kernel's eight accumulators.
+PAR_MX_VNNI void rows_mx_vnni(const uint8_t* w, int k, const void* const* act, int nt,
+                              int r0, int r1, float (*sums)[kMaxT], size_t rs) {
+    const __m512i pa = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m512i pb = _mm512_add_epi32(pa, _mm512_set1_epi32(2));
+    const size_t stride = rs ? rs : (size_t) (k / 32) * 17;
+    for (int r = r0; r < r1; ++r) {
+        __m256 acc[kMaxT][4];
+        for (int t = 0; t < nt; ++t)
+            for (auto& v : acc[t]) v = _mm256_setzero_ps();
+        const uint8_t* p = w + (size_t) r * stride;
+        for (int b = 0; b < k / 256; ++b, p += 136) {
+            const MxQuad u = mx_decode_quad(p), v = mx_decode_quad(p + 68);
+            const __m256 dw = _mm256_setr_ps(e8m0(p[0]), e8m0(p[17]), e8m0(p[34]), e8m0(p[51]),
+                                             e8m0(p[68]), e8m0(p[85]), e8m0(p[102]), e8m0(p[119]));
+            for (int t = 0; t < nt; ++t) {
+                const int8_t* x = act_q(act[t]) + b * 256;
+                const __m512i a = mx_quad_dot(u, x), c = mx_quad_dot(v, x + 128);
+                const __m256i i0 = _mm512_castsi512_si256(_mm512_permutex2var_epi32(a, pa, c));
+                const __m256i i1 = _mm512_castsi512_si256(_mm512_permutex2var_epi32(a, pb, c));
+                const __m256 dot = _mm256_cvtepi32_ps(_mm256_add_epi32(i0, i1));
+                const __m256 scale = _mm256_mul_ps(dw, _mm256_loadu_ps(act_d(act[t], k) + b * 8));
+                acc[t][b & 3] = _mm256_fmadd_ps(scale, dot, acc[t][b & 3]);
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            const auto& a = acc[t];
+            const __m256 v = _mm256_add_ps(_mm256_add_ps(a[0], a[2]), _mm256_add_ps(a[1], a[3]));
+            alignas(32) float lanes[8];
+            _mm256_store_ps(lanes, v);
+            sums[r - r0][t] = lanes_tree(lanes, 8);
+            // The compiler may commute adds, changing which NaN payload survives.
+            if (std::isnan(sums[r - r0][t]))
+                return rows_avx2_t<kMXFP4, kGuLanes>(w, k, act, nt, r0, r1, sums, rs);
+        }
+    }
+}
+#endif
+
 PAR_AVX2 void rows_avx2(int type, const uint8_t* w, int k, const void* const* act, int nt, int lpr, int r0, int r1,
                         float (*sums)[kMaxT], size_t rs) {
+#if defined(PAR_MX_VNNI)
+    if (type == kMXFP4 && lpr == kGuLanes && k % 256 == 0 &&
+        __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512f"))
+        return rows_mx_vnni(w, k, act, nt, r0, r1, sums, rs);
+#endif
     switch (type) {
         case kIQ2_XXS: return rows_avx2_lpr<kIQ2_XXS>(w, k, act, nt, lpr, r0, r1, sums, rs);
         case kIQ2_S: return rows_avx2_lpr<kIQ2_S>(w, k, act, nt, lpr, r0, r1, sums, rs);
@@ -493,6 +564,59 @@ std::vector<uint8_t> rand_rows(int type, int n, int k, std::mt19937& rng) {
         }
     return w;
 }
+void quant_mx_scalar(const float* x, int k, void* act) {
+    int8_t* q = (int8_t*) act;
+    float* d = (float*) ((uint8_t*) act + k);
+    for (int b = 0; b < k / 32; ++b) {
+        const float* xb = x + (size_t) b * 32;
+        float am = 0.0f;
+        for (int j = 0; j < 32; ++j) am = std::fmax(am, std::fabs(xb[j]));
+        const float sc = am / 127.0f;   // (the device's q8_quant: the same division and rounding)
+        for (int j = 0; j < 32; ++j) {
+            // A subnormal scale can round down enough to exceed int8, or to zero.
+            // Match x86's low byte after int conversion; invalid conversions yield zero.
+            const float v = am > 0.0f ? std::nearbyint(xb[j] / sc) : 0.0f;
+            q[(size_t) b * 32 + (size_t) j] = std::fabs(v) < 0x1p31f ? (int8_t) (int) v : 0;
+        }
+        d[b] = sc;
+    }
+}
+#if defined(PAR_X86)
+PAR_AVX2 void quant_mx_avx2(const float* x, int k, void* act) {
+    auto* q = (int8_t*) act;
+    auto* d = (float*) (q + k);
+    for (int b = 0; b < k / 32; ++b) {
+        __m256 v[4];
+        // Absolute IEEE binary32 bits sort like magnitudes. NaN and infinity
+        // sort above all finite values, so neither can hide in a max reduction.
+        __m256i m = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            v[j] = _mm256_loadu_ps(x + 32 * b + 8 * j);
+            m = _mm256_max_epi32(m, _mm256_and_si256(_mm256_castps_si256(v[j]), _mm256_set1_epi32(0x7fffffff)));
+        }
+        __m128i a = _mm_max_epi32(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+        a = _mm_max_epi32(a, _mm_shuffle_epi32(a, 0x4e));
+        a = _mm_max_epi32(a, _mm_shuffle_epi32(a, 0xb1));
+        const int bits = _mm_cvtsi128_si32(a);
+        if (!bits) {
+            _mm256_storeu_si256((__m256i*) (q + 32 * b), _mm256_setzero_si256());
+            d[b] = 0.0f;
+            continue;
+        }
+        // Keep the scalar path for non-finite inputs and potentially subnormal scales.
+        if (bits >= 0x7f800000 || bits < 0x04000000) return quant_mx_scalar(x, k, act);
+        const float sc = std::bit_cast<float>(bits) / 127.0f;
+        __m256i z[4];
+        for (int j = 0; j < 4; ++j) {
+            const __m256 r = _mm256_div_ps(v[j], _mm256_set1_ps(sc));
+            z[j] = _mm256_cvttps_epi32(_mm256_round_ps(r, _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC));
+        }
+        const __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(z[0], z[1]), _mm256_packs_epi32(z[2], z[3]));
+        _mm256_storeu_si256((__m256i*) (q + 32 * b), _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)));
+        d[b] = sc;
+    }
+}
+#endif
 void pick_form() {
 #if defined(PAR_X86)
     init_ksx();
@@ -524,7 +648,12 @@ void pick_form() {
             for (int t = 0; t < nt; ++t) {
                 std::vector<float> x((size_t) k);
                 for (auto& v : x) v = std::ldexp((float) ((int) (rng() % 20001u) - 10000), -12);
-                quant(type, x.data(), k, a[(size_t) t].data());
+                if (type == kMXFP4) {
+                    quant_mx_scalar(x.data(), k, a[(size_t) t].data());
+                    std::vector<uint8_t> check(act_bytes(k));
+                    quant_mx_avx2(x.data(), k, check.data());
+                    same = same && check == a[(size_t) t];
+                } else quant(x.data(), k, a[(size_t) t].data());
                 ap[t] = a[(size_t) t].data();
             }
             for (int lpr : {kGuLanes, kDnLanes}) {
@@ -609,17 +738,10 @@ int lane_lanes(int type, bool gate_up) {
 
 void quant(int type, const float* x, int k, void* act) {
     if (type != kMXFP4) return quant(x, k, act);
-    int8_t* q = (int8_t*) act;
-    float* d = (float*) ((uint8_t*) act + k);
-    for (int b = 0; b < k / 32; ++b) {
-        const float* xb = x + (size_t) b * 32;
-        float am = 0.0f;
-        for (int j = 0; j < 32; ++j) am = std::fmax(am, std::fabs(xb[j]));
-        const float sc = am / 127.0f;   // (the device's q8_quant: the same division and rounding)
-        for (int j = 0; j < 32; ++j)
-            q[(size_t) b * 32 + (size_t) j] = (int8_t) (am > 0.0f ? std::nearbyint(xb[j] / sc) : 0.0);
-        d[b] = sc;
-    }
+#if defined(PAR_X86)
+    if (rows_fn() == rows_avx2) return quant_mx_avx2(x, k, act);
+#endif
+    quant_mx_scalar(x, k, act);
 }
 
 void quant(const float* x, int k, void* act) {

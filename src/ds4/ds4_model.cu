@@ -2464,7 +2464,7 @@ struct Model::Impl {
     // stay, keyed by their entries, so the requests of a --parallel step do not upload theirs at each token
     const float* cur_bias = nullptr;
     struct BiasRow {
-        std::string key;
+        std::vector<std::pair<int, float>> entries;
         float* row = nullptr;
     };
     std::vector<BiasRow> bias_rows;
@@ -2873,6 +2873,9 @@ struct Model::Impl {
     // is a part a member (lane_nm: the widest group): each member sums its own FF band of the expert, as its kernels do,
     // so its own row of the picks buffer holds its member's part
     bool lane_par = false;
+    // Parity also permits moving experts. Preserve the solo reduction order when
+    // a concurrent request takes the combined decode window past 16 rows.
+    bool solo_norm_order() const { return o.repeatable || lane_par; }
     int lane_nm = 1;             // the most members a layer's picks hold (1: one part, as before)
     float* lane_picks = nullptr;
     float* lane_pick_rows(unsigned seq) const {
@@ -10215,7 +10218,10 @@ struct Model::Impl {
         else gg::rows(nc == m.n ? m : gg::view(m, c0, nc), dst, false, s);
         return true;
     }
-    static int fused_moe_acc_env() {
+    int fused_moe_acc_env() const {
+        // EXL3's fused scatter uses atomicAdd in completion order. Both the slab
+        // planner and the actual expert launch must see the same override.
+        if (o.repeatable) return 0;
         static const int v = [] {
             const char* e = std::getenv("DS4_FUSED_MOE_ACC");
             return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0);
@@ -17425,6 +17431,7 @@ struct Model::Impl {
         if (n_pos <= 0) return 0;
         if (use_ck) {
             for (size_t i = 0; i < L.size(); ++i) {
+                if (!checkpoint_local(L[i])) continue;
                 if (best_ck->win[i].size() != (size_t) g.win * win_rb()) return 0;
                 if (L[i].c_kv && (best_ck->comp[2 * i].size() != (size_t) L[i].ratio * g.hd ||
                                   best_ck->comp[2 * i + 1].size() != (size_t) L[i].ratio * g.hd)) return 0;
@@ -17433,18 +17440,27 @@ struct Model::Impl {
         // Under DS4_KV_ELASTIC=1, ensure destination slot's VMM KV range covers [0, n_pos) before any D2D copy.
         if (!ensure_kv_mapped(sq_bound, n_pos, err)) return 0;
         state_dirty = true;
+        taps_on_dev = false;
+        dtree.valid = false;
         n_logits = 0;
         logits_all = false;
         chunk_logits.clear();
         slot_held = false;
+        // A partial copy may replace compressed rows that no checkpoint stores.
+        // Invalidate the destination's restore points before the first write, on both halves.
+        ck[0].pos = ck[1].pos = ck[2].pos = -1;
+        mk.clear();
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                mark_drain_broken();
+                err = "seq_copy_prefix: failed to drain the destination stream";
+                return 0;
+            }
         }
         const size_t full_wb = (size_t) g.win * win_rb();
         const size_t copy_wb = n_pos < (int64_t) g.win ? (size_t) n_pos * win_rb() : full_wb;
         for (size_t i = 0; i < L.size(); ++i) {
-            if (away(L[i].il) || (front_only && L[i].mtp)) continue;
+            if (!checkpoint_local(L[i])) continue;
             for (int m = 0; m < L[i].nm; ++m) {
                 Layer& lm = member(L[i], m);
                 Dev& d = devs[(size_t) lm.dev];
@@ -17510,8 +17526,8 @@ struct Model::Impl {
             }
         }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            if (cudaStreamSynchronize(d.st) != cudaSuccess) {
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                mark_drain_broken();
                 err = "seq_copy_prefix: stream sync failed"; return 0;
             }
         }
@@ -17554,8 +17570,6 @@ struct Model::Impl {
         chunk_logits.clear();
         state_dirty = false;
         slot_held = false;
-        ck[0].pos = ck[1].pos = ck[2].pos = -1;
-        mk.clear();
         return n_pos;
     }
 
@@ -17820,6 +17834,7 @@ struct Model::Impl {
     void reset() {
         const bool skip_gpu = is_drain_broken();
         if (!skip_gpu && part_link()) part_mirror(part::kReset, part::Writer());
+        if (front_dead) return;
         pos = 0;
         toks.clear();
         ctoks.clear();
@@ -17836,7 +17851,7 @@ struct Model::Impl {
         mark_prio_hints.clear();
         if (skip_gpu) return;
         for (Layer& l0 : L) {
-            if (away(l0.il) || (front_only && l0.mtp)) continue;
+            if (!checkpoint_local(l0)) continue;
             for (int m = 0; m < l0.nm; ++m) {
                 Layer& l = member(l0, m);
                 Dev& d = devs[(size_t) l.dev];
@@ -17875,7 +17890,7 @@ struct Model::Impl {
         tmp.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
-            if (away(l.il) || (front_only && l.mtp)) continue;
+            if (!checkpoint_local(l)) continue;
             Dev& d = devs[(size_t) l.dev];
             if (cudaSetDevice(d.id) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -18037,14 +18052,14 @@ struct Model::Impl {
     }
 
     bool restore(int64_t limit) {
-        if (is_drain_broken()) return false;
+        if (front_dead || is_drain_broken()) return false;
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
         if (c.pos < 0 || (size_t) c.pos > toks.size() || c.win.size() != L.size() || c.comp.size() < L.size() * 2)
             return false;
         for (size_t i = 0; i < L.size(); ++i) {
-            if (away(L[i].il) || (front_only && L[i].mtp)) continue;
+            if (!checkpoint_local(L[i])) continue;
             if (c.win[i].size() != (size_t) g.win * win_rb()) return false;
             if (L[i].c_kv && (c.comp[2 * i].size() != (size_t) L[i].ratio * g.hd ||
                               c.comp[2 * i + 1].size() != (size_t) L[i].ratio * g.hd))
@@ -18059,7 +18074,7 @@ struct Model::Impl {
         slot_held = false;
         dtree.valid = false;
         for (size_t i = 0; i < L.size(); ++i) {
-            if (away(L[i].il) || (front_only && L[i].mtp)) continue;
+            if (!checkpoint_local(L[i])) continue;
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
@@ -23470,7 +23485,7 @@ struct Model::Impl {
                         if (ok) {   // the old path
                             hc_split(mixes, ffn ? l.hcf_scale : l.hca_scale, ffn ? l.hcf_base : l.hca_base, g.hc,
                                      g.sinkhorn, g.hc_eps, T, F(0, kPre), F(0, kPost), F(0, kComb), s);
-                            hc_pre_norm(h, lag, w, D, g.hc, T, g.eps, F(0, kX), s);
+                            hc_pre_norm(h, lag, w, D, g.hc, T, g.eps, F(0, kX), s, nullptr, solo_norm_order());
                             if (ffn)
                                 ok = cudaMemcpyAsync(F(0, kCopy), F(0, kPre), (size_t) 32 * T, cudaMemcpyDeviceToDevice,
                                                      s) == cudaSuccess;
@@ -25317,6 +25332,7 @@ struct Model::Impl {
                 wa.lay = l.lay;
                 if (l.n_cls > 1) wa.mix = l.mix;   // (a mixed layer: each expert's class's layout)
                 wa.T = T;
+                wa.repeatable = o.repeatable;
                 wa.k = l.k_exp;
                 wa.n_embd = g.dim;
                 wa.n_ff = g.ff;
@@ -28585,7 +28601,7 @@ struct Model::Impl {
         if (!ok_l) return false;
         // 4. Final norm (mtp.2.norm, eps = 1e-20) -> BF16 h_base
         p_mark(5);
-        hc_pre_norm(d.h, d.pre, d.d_norm, D, H, NR, g.eps, d.ao, s);
+        hc_pre_norm(d.h, d.pre, d.d_norm, D, H, NR, g.eps, d.ao, s, nullptr, solo_norm_order());
         dsp2::launch_f32_to_bf16(d.ao, sc.h_base_bf16, NR * D, s);
         // 5. Pass-1 Rowwise-FP8 lm_head -> Top-1024
         p_mark(6);
@@ -30130,6 +30146,7 @@ struct Model::Impl {
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
+        if (front_dead) return false;
         if (part_link()) {
             const int T = g.d_block;
             if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > 2 * kWin ||
@@ -30620,40 +30637,44 @@ struct Model::Impl {
         }
     }
 
-    void set_logit_bias(const std::vector<std::pair<int, float>>& e) {
+    bool set_logit_bias(const std::vector<std::pair<int, float>>& e) {
         cur_bias = nullptr;
-        if (e.empty()) return;
-        std::string key;
-        for (const auto& [id, b] : e) key += std::to_string(id) + ':' + std::to_string(b) + ',';
-        for (BiasRow& r : bias_rows)
-            if (r.key == key) {
+        if (e.empty()) return true;
+        for (const BiasRow& r : bias_rows)
+            if (r.entries == e) {
                 cur_bias = r.row;
-                return;
+                return true;
             }
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
-        BiasRow r;
-        if (bias_rows.size() >= 4) {   // (the oldest row again: its last pick is done before it is written)
-            r = bias_rows.front();
+        // Sampling may be about to resolve an open speculative window. Cancelling the
+        // request alone would leave unverified rows available to a subsequent request.
+        const auto failed = [&](const char* why) {
+            std::fprintf(stderr, "ds4: the logit_bias row: %s\n", why);
+            mark_drain_broken();
+            return false;
+        };
+        const cudaError_t selected = cudaSetDevice(d.id);
+        if (selected != cudaSuccess) return failed(cudaGetErrorString(selected));
+        float* row = nullptr;
+        if (bias_rows.size() >= 4) {
+            row = bias_rows.front().row;
             bias_rows.erase(bias_rows.begin());
-            cudaStreamSynchronize(d.st);
         } else {
             std::string err;
-            if (!dalloc(d, r.row, (size_t) g.vocab, err)) {
-                std::fprintf(stderr, "ds4: the logit_bias row: %s - this request's picks without it\n", err.c_str());
-                return;
-            }
+            if (!dalloc(d, row, (size_t) g.vocab, err, nullptr, DeviceInit::uninitialized)) return failed(err.c_str());
         }
         std::vector<float> h((size_t) g.vocab, 0.0f);
         for (const auto& [id, b] : e)
             if (id >= 0 && id < g.vocab) h[(size_t) id] = b;
-        if (cudaMemcpy(r.row, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-            std::fprintf(stderr, "ds4: the logit_bias row: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return;
-        }
-        r.key = std::move(key);
-        bias_rows.push_back(r);
-        cur_bias = r.row;
+        // A pageable H2D copy on the default stream can return after staging. The head
+        // stream is non-blocking: order the upload there, after the previous pick and
+        // before the next one, and finish reading h before releasing it.
+        cudaError_t status = cudaMemcpyAsync(row, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice, d.st);
+        if (status == cudaSuccess) status = cudaStreamSynchronize(d.st);
+        if (status != cudaSuccess) return failed(cudaGetErrorString(status));
+        bias_rows.push_back({e, row});
+        cur_bias = row;
+        return true;
     }
 
     // `hist_end`: the pick's penalty history ends there (toks[0 .. hist_end): the tokens up to its row's position)
@@ -30810,7 +30831,6 @@ struct Model::Impl {
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err,
                 std::vector<int>* accepted_out = nullptr, int max_out = 0) {
-        if (part_link()) return part_verify(y, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         const int64_t p0 = pos;
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
         const int max_depth = std::min(kWin - 1, max_out > 0 ? std::max(0, max_out - 1) : n);
@@ -30820,6 +30840,7 @@ struct Model::Impl {
         lk_alt_match = 0;
         last_vt = n + 1;
         last_was_tree = false;
+        if (part_link()) return part_verify(y, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         // Clean-room 100%-lossless EV-Optimal Compact Adaptive Markov Tree Speculative Verification (DS4_TREE_SPEC=1):
         // - T <= 0: exact greedy argmax tree (bit-identical to v1.2.40-kdesk.5)
         // - T > 0 + DS4_DICE=1: strictly lossless Gumbel-max DICE tree coupling (Proposition 1 & Algorithm 1)
@@ -38410,7 +38431,9 @@ struct Model::Impl {
             const char* e = std::getenv("DS4_EARLY_BORROW_RESTORE");
             return e == nullptr || std::atoi(e) != 0;
         }();
-        const bool will_keep_lend = !run_end && whole != nullptr && keep_lend_on() && lend_hold(fp.at, k1, per);
+        // Only inspect here: holding changes the slot tables. Repeatable decode needs its pinned
+        // experts back before another conversation can run between parts.
+        const bool will_keep_lend = !run_end && whole != nullptr && !o.repeatable && keep_lend_on() && lend_holdable();
         early_borrow_ok = early_borrow_cfg && lent && !will_keep_lend && !part_srv && !part_run &&
                           !L.empty() && L[0].lay.fmt != gg::kFmtMXFP4 && groups.size() > 1;
         borrow_dev_done.assign(devs.size(), 0);
@@ -38681,7 +38704,7 @@ struct Model::Impl {
         }
         // (before the cache looks at the slots again; no decode after a mismatch or a failure) - or, a part of a prompt
         // read in parts with more to come, its room kept for the next part (DS4_PROMPT_KEEP_LEND=0: handed back)
-        if (took == n && !run_end && whole != nullptr && keep_lend_on() && lend_hold(fp.at, k1, per)) {
+        if (took == n && will_keep_lend && lend_hold(fp.at, k1, per)) {
             lent_.keep = true;
             if (lend_broken) {
                 err = kLendBroken;
@@ -38899,7 +38922,7 @@ struct Model::Impl {
         const SeqState& q = sqs[(size_t) s];
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
-            if (away(l.il) || (front_only && l.mtp)) continue;
+            if (!checkpoint_local(l)) continue;
             Dev& dv = devs[(size_t) l.dev];
             CK(cudaSetDevice(dv.id));
             const bool kept = !l.mtp && ix >= 0 && l.snap_win[ix] != nullptr;
@@ -39313,7 +39336,7 @@ struct Model::Impl {
         tmp.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
-            if (away(l.il) || (front_only && l.mtp)) continue;
+            if (!checkpoint_local(l)) continue;
             Dev& dv = devs[(size_t) l.dev];
             CK(cudaSetDevice(dv.id));
             const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
@@ -39714,7 +39737,8 @@ struct Model::Impl {
         pp_mark(12);
         const int t0 = T - n_logits;
         if (phase_timer.on) phase_timer.stamp_extra(kExLmHead, false, d.st);
-        hc_pre_norm(d.h + (size_t) t0 * H * D, d.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, d.st);
+        hc_pre_norm(d.h + (size_t) t0 * H * D, d.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, d.st,
+                    nullptr, solo_norm_order());
         const bool ok = head_share(d, d.mi, d.x, n_logits, err);
         if (phase_timer.on) phase_timer.stamp_extra(kExLmHead, true, d.st);
         return ok;
@@ -40043,7 +40067,7 @@ struct Model::Impl {
             if (!layer(l, 0, p0, T, wplan, err)) return false;
             if (g.dsp2.active && il == g.nl - 1 && l.dev == head_dev) {
                 Dev& hd = devs[(size_t) head_dev];
-                hc_pre_norm(hd.h, hd.pre, hd.norm_w, D, H, T, g.eps, dsp2_sc.h_l40, hd.st);
+                hc_pre_norm(hd.h, hd.pre, hd.norm_w, D, H, T, g.eps, dsp2_sc.h_l40, hd.st, nullptr, solo_norm_order());
             }
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
                 Dev& dd = devs[(size_t) l.dev];
@@ -41655,7 +41679,7 @@ struct Model::Impl {
                 return false;
             }
             if (g.dsp2.active && il == g.nl - 1 && di == head_dev && mi == 0) {
-                hc_pre_norm(d.h, d.pre, d.norm_w, g.dim, g.hc, T, g.eps, dsp2_sc.h_l40, s);
+                hc_pre_norm(d.h, d.pre, d.norm_w, g.dim, g.hc, T, g.eps, dsp2_sc.h_l40, s, nullptr, solo_norm_order());
             }
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
@@ -42619,7 +42643,7 @@ struct Model::Impl {
             if (!ms)
                 hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, hcs);
             if (hs) CK(cudaEventRecord(d.hc_done, d.st2));
-            hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+            hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s, nullptr, solo_norm_order());
         }
         prof_mark(d, 8);   // (DS4_PROF: the hc entry / engram before the attention's inputs)
         {
@@ -42783,7 +42807,7 @@ struct Model::Impl {
             if (!ms)
                 hc_split(d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, d.f_pre, d.f_post, d.f_comb, hcs);
             if (hs) CK(cudaEventRecord(d.hc_done, d.st2));
-            hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+            hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s, nullptr, solo_norm_order());
         }
         const gg::PreQ8* ffn_q8 = fuse && hc_fuse_win && hc_q8 ? &xq8 : nullptr;   // (the shared expert's w1 / w3)
         if (wp.async) {
@@ -43043,6 +43067,7 @@ struct Model::Impl {
                 wa.lay = lay;
                 if (l.n_cls > 1) wa.mix = l.mix;
                 wa.T = T;
+                wa.repeatable = o.repeatable;
                 wa.k = l.k_exp;
                 wa.n_embd = D;
                 wa.n_ff = FF;
@@ -43908,7 +43933,7 @@ struct Model::Impl {
         }
         spec_win = false;
         st.layer_ms += now_ms() - tl;
-        if (spec) st.verify_ms += now_ms() - tl;
+        if (spec && !part_defer) st.verify_ms += now_ms() - tl;
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
         st.engram_ms += (double) (eg_wait_ns.load() - eg_w0) / 1e6;
@@ -44581,7 +44606,7 @@ template <class F> static bool pool_guard(Model::Impl& p, int64_t keep, bool log
     p.part_failed = false;
     if (f()) return true;
     if (!p.part_failed) return false;
-    std::fprintf(stderr, "ds4 pool: %s - the request goes on here\n", err.c_str());
+    if (p.front_dead) return false;
     std::string e2;
     if (!p.part_recover(keep, logits, e2)) {
         err = "pool fallback: " + e2;
@@ -44972,9 +44997,11 @@ void Model::set_penalties(int last_n, float repeat, float freq, float present) {
         p_->part_mirror(part::kPenalties, w);
     }
 }
-void Model::set_logit_bias(const std::vector<std::pair<int, float>>& entries) {
-    p_->set_logit_bias(entries);
-    if (p_->part_link()) {
+bool Model::set_logit_bias(const std::vector<std::pair<int, float>>& entries) {
+    // Only a full single-conversation front can fall back to a local pick.
+    const bool remote = p_->part_link();
+    if ((!remote || (!p_->front_only && p_->sqs.size() <= 1)) && !p_->set_logit_bias(entries)) return false;
+    if (remote) {
         part::Writer w;
         w.put<uint32_t>((uint32_t) entries.size());
         for (const auto& e : entries) {
@@ -44983,6 +45010,7 @@ void Model::set_logit_bias(const std::vector<std::pair<int, float>>& entries) {
         }
         p_->part_mirror(part::kBias, w);
     }
+    return !p_->front_dead;
 }
 void Model::set_logprobs(int k, int force) {
     p_->lp_k = k < 0 ? -1 : std::min(k, kTopLogprobs);
@@ -45113,7 +45141,7 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
 }
 void Model::reset() {
     p_->reset();
-    if (p_->part_pending) {   // (an empty conversation: nothing to read again - the part's layers stay here)
+    if (p_->part_pending && !p_->front_dead) {   // an empty conversation needs no replay
         p_->part_pending = false;
         p_->part_hi = 1 << 30;
     }
@@ -45140,10 +45168,12 @@ size_t Model::check_bytes() const { return p_->check_bytes(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
 uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics) {
+    if (p_->front_dead || p_->part_pending) { err = "pool: incomplete slot state"; return 0; }
     if (p_->part_link()) return p_->part_slot_save(out, err, pics);
     return p_->slot_save(out, err, pics);
 }
 bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
+    if (p_->front_dead) { err = "pool: cannot load a slot after losing the part"; return false; }
     if (p_->part_link()) return p_->part_slot_load(data, bytes, n_pos, err, pics);
     return p_->slot_load(data, bytes, n_pos, err, pics);
 }

@@ -329,6 +329,32 @@ void test_exact_8way_lru_and_64stripe_stress() {
     cache.close();
 }
 
+void test_uneven_stripe_payloads() {
+    // Stripe zero owns two sets, all others own one. The first two keys mix to 0 and 65:
+    // same set, differing only in the low seven bits. Neither can alias the other.
+    constexpr size_t sets = 65, ways = EngramLruCache::kWays;
+    EngramLruCache cache;
+    CHECK(cache.init(sets * (sizeof(EngramLruCache::SetMeta) + ways * sizeof(uint64_t)), sizeof(uint64_t)),
+          "init uneven stripes");
+    uint64_t keys[sets][ways + 1] = {};
+    size_t counts[sets] = {};
+    for (uint64_t i = 0; i < 4096; ++i) {
+        const uint64_t key = i == 1 ? 0xc4c91e71514ebd41ULL : i;
+        const size_t set = EngramLruCache::mix64(key) % sets;
+        if (counts[set] > ways) continue;
+        keys[set][counts[set]++] = key;
+        cache.insert(key, reinterpret_cast<const uint8_t*>(&key));
+    }
+    for (size_t set = 0; set < sets; ++set) {
+        CHECK(counts[set] == ways + 1, "exercised an eviction in each set");
+        uint64_t got = 0;
+        auto* bytes = reinterpret_cast<uint8_t*>(&got);
+        CHECK(!cache.lookup(keys[set][0], bytes), "oldest key gone");
+        for (size_t w = 1; w <= ways; ++w)
+            CHECK(cache.lookup(keys[set][w], bytes) && got == keys[set][w], "surviving row not overwritten");
+    }
+}
+
 void test_odirect_parity_pinned_scales_and_fallback() {
     bool has_odirect = false;
     const std::string dir = find_odirect_dir(has_odirect);
@@ -1771,6 +1797,7 @@ int main() {
     test_64bit_lru_sizing_48gb_and_beyond();
     test_zero_ram_lru_disabled();
     test_exact_8way_lru_and_64stripe_stress();
+    test_uneven_stripe_payloads();
     test_odirect_parity_pinned_scales_and_fallback();
     test_linux_uring_odirect_overlapping_and_fallbacks();
     test_linux_uring_fixed_buffers_parity_and_stress();
