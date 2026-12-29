@@ -19,12 +19,14 @@ class FlowTrace {
         int rows;
         cudaEvent_t ready, end;
         size_t waits;
+        int early;
     };
     std::vector<cudaEvent_t> pool, fill;
     std::vector<Wait> waits;
     std::vector<Stage> stages;
     size_t used = 0;
     cudaEvent_t start = nullptr, ready = nullptr;
+    int early = 0;
 
     cudaError_t stamp(cudaEvent_t& event, cudaStream_t stream) {
         if (used == pool.size()) {
@@ -43,6 +45,7 @@ public:
     }
     cudaError_t begin(cudaStream_t stream, size_t slots) {
         used = 0;
+        early = 0;
         ready = nullptr;
         stages.clear();
         waits.clear();
@@ -56,10 +59,12 @@ public:
         return stamp(waits.back().before, stream);
     }
     cudaError_t after_wait(cudaStream_t stream) { return stamp(waits.back().after, stream); }
+    void resident_first() { ++early; }
     cudaError_t input_ready(cudaStream_t stream) { return stamp(ready, stream); }
     cudaError_t finish(cudaStream_t stream, int64_t pos, int rows) {
-        stages.push_back({pos, rows, ready, nullptr, waits.size()});
+        stages.push_back({pos, rows, ready, nullptr, waits.size(), early});
         ready = nullptr;
+        early = 0;
         return stamp(stages.back().end, stream);
     }
     cudaError_t report(int dev) {
@@ -92,8 +97,8 @@ public:
                 }
             }
             std::fprintf(stderr, "ds4 flow: dev=%d p0=%lld rows=%d input_ms=%.3f stage_ms=%.3f ring_ms=%.3f "
-                                 "late_ms=%.3f waits=%zu late=%zu\n",
-                         dev, (long long) stage.pos, stage.rows, input, work, ring, late, stage.waits - first, count);
+                                 "late_ms=%.3f waits=%zu late=%zu early=%d\n",
+                         dev, (long long) stage.pos, stage.rows, input, work, ring, late, stage.waits - first, count, stage.early);
             first = stage.waits;
             prev = stage.end;
         }

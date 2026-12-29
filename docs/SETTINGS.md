@@ -1260,14 +1260,16 @@ done with a prompt run (50 ms, the progress line keeps its 50 ms).
 | `MAYA_TURN_TRACE` | off | `1`: a line a request with the server's clock marks |
 | `DS4_TURN_TRACE` | off | `1`: a line a request with the engine's clock marks |
 | `DS4_FLOW_TRACE` | off | `1`: time chunked DeepSeek expert streaming on each GPU. Use on both hosts with `MAYA_MIXED_TRACE=1` for pool runs. Diagnostic only; leave off when comparing speed. |
+| `DS4_FLOW_RESIDENT_FIRST` | off | `1`: run resident experts while streamed experts are still arriving. Applies to chunk-parallel `--repeatable` MXFP4 prompt work with fixed-point sums, one device per layer and no remote expert helper. |
 | `DS4_RUN_POLL_MS` | 50 | 1-50: how often the engine looks whether a prompt run's GPUs are done |
 
 Each `ds4 flow:` record covers one device and chunk (`p0`, `rows`). `input_ms` runs from the previous chunk's
 end (or the start of device work) through input readiness, including upstream waits, host scheduling and copies.
 `stage_ms` is the rest through the end of the chunk. A worker chunk with no local layers counts as input only.
 `ring_ms` brackets compute-stream waits on expert copies within the stage. `late_ms` counts only the portion
-before the corresponding copy completed. `waits` and `late` count those events; `lent_items` counts expert
-copies served by the pinned lending cache. These are stream intervals, not GPU utilization. Do not add overlapping
+before the corresponding copy completed. `waits` and `late` count those events. `early` counts resident shares
+issued ahead of the corresponding wait; `lent_items` counts expert copies served by the pinned lending cache.
+These are stream intervals, not GPU utilization. Do not add overlapping
 devices or count a wait again in its enclosing stage. Layer-major runs are not traced.
 
 ## DeepSeek: choosing the drafter GPU group (experimental)

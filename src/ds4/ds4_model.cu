@@ -11695,6 +11695,14 @@ struct Model::Impl {
         int k2 = 0, il2 = 0;
         if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
         const size_t R = (size_t) c.ring_n, bmax = std::max<size_t>(1, R / 2);
+        static const bool reorder = [] {
+            const char* v = std::getenv("DS4_FLOW_RESIDENT_FIRST");
+            return v && std::atoi(v) != 0;
+        }();
+        // Only exchange two existing sets, never split them or run them concurrently:
+        // both use the same scratch and update the same fixed-point accumulator.
+        const bool early = reorder && o.repeatable && c.acc64 && chunk_par() && !rh_vt &&
+                           L0.nm == 1 && vx.lay.fmt == gg::kFmtMXFP4 && !c.lm;
         int v_done = 0;
         while (c.n_comp < le) {
             if (any_run_abort_signal()) {
@@ -11735,6 +11743,11 @@ struct Model::Impl {
             // (the items' virtual slots ascend and the slots between them have no rows: their bounds side by side)
             for (int m = 0; m < n; ++m) bc[m] = b[(size_t) fit(c, i0 + (size_t) m).v];
             bc[n] = b[(size_t) fit(c, i1 - 1).v + 1];
+            const int v_to = (int) ((int64_t) L0.pv_n * (int64_t) (i1 - lb) / (int64_t) n_lay);
+            if (early && b[(size_t) v_to] > b[(size_t) v_done]) {
+                if (!run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)) return false;
+                if (c.flow_trace) c.flow_trace->resident_first();
+            }
             if (bc[n] > bc[0]) {
                 if (c.flow_trace) CK(c.flow_trace->before_wait(s, (i1 - 1) % R));
                 CK(cudaStreamWaitEvent(s, c.ring_fill[(i1 - 1) % R], 0));
@@ -11755,9 +11768,8 @@ struct Model::Impl {
             kick(s);
             c.n_comp = i1;
             if (!flow_pump(c, err)) return false;
-            const int v_to = (int) ((int64_t) L0.pv_n * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
-            if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err)
-                        : run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)))
+            if (!early && !(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err)
+                                  : run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)))
                 return false;
             v_done = v_to;
         }
