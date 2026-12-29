@@ -54,6 +54,7 @@
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_slot_check.hpp"
+#include "ds4_stream_plan.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_mtp_cache.hpp"
 #include "ds4_mtp_graph_policy.hpp"
@@ -34277,75 +34278,14 @@ struct Model::Impl {
         }();
         for (Layer& l : L) {
             if (l.mtp || l.vs_pin == nullptr) continue;
-            const bool use_hp = hp_on && l.hp_n > 0 && l.hp_base != nullptr && l.hp_vs_dev != nullptr && l.nm == 1 && l.n_cls == 1;
-            const bool use_el = kv_elastic && l.n_el_live > 0 && l.el_base != nullptr && !use_hp;
-            l.host_list.clear();
-            if (l.gp_cls >= 0) {
-                const GlobalPoolClass& gp = gp_classes[(size_t) l.gp_cls];
-                int nv = 0;
-                for (int e = 0; e < l.n_exp; ++e) {
-                    const int sl = l.slot[(size_t) e];
-                    const bool in_gp_vram =
-                        (sl >= 0 && sl < kGpElBase) || (sl >= kGpDynBase && (sl - kGpDynBase) < gp.dyn.pv_n);
-                    if (in_gp_vram) {
-                        l.gp_pf_eptr_pin[(size_t) nv] = (unsigned long long) sat(l, l, sl, unit(l));
-                        l.vs_pin[e] = nv++;
-                    } else if (use_hp && l.hp_slot[(size_t) e] >= 0) {
-                        continue;
-                    } else if (use_el && sl >= kGpElBase && sl < kGpElBase + l.n_el_live) {
-                        continue;
-                    } else {
-                        l.host_list.push_back(e);
-                    }
-                }
-                if (heat_ord && l.il >= 0 && (size_t) (l.il + 1) * (size_t) g.n_exp <= prof.size()) {
-                    const uint32_t* pr = prof.data() + (size_t) l.il * (size_t) g.n_exp;
-                    std::stable_sort(l.host_list.begin(), l.host_list.end(),
-                                     [&](int a, int b) { return pr[a] > pr[b]; });
-                }
-                l.pv_n = nv;
-                const int hp_v0 = l.pv_n + (int) l.host_list.size();
-                for (size_t j = 0; j < l.host_list.size(); ++j) l.vs_pin[l.host_list[j]] = l.pv_n + (int) j;
-                if (use_hp || use_el) {
-                    for (int e = 0; e < l.n_exp; ++e) {
-                        const int sl = l.slot[(size_t) e];
-                        if (use_hp && l.hp_slot[(size_t) e] >= 0) l.vs_pin[e] = hp_v0 + l.hp_slot[(size_t) e];
-                        else if (use_el && sl >= kGpElBase && sl < kGpElBase + l.n_el_live)
-                            l.vs_pin[e] = hp_v0 + (sl - kGpElBase);
-                    }
-                }
-                if (nv > 0) {
-                    cudaSetDevice(devs[(size_t) l.dev].id);
-                    CK(cudaMemcpyAsync(l.gp_pf_eptr_dev, l.gp_pf_eptr_pin, (size_t) nv * sizeof(unsigned long long),
-                                       cudaMemcpyHostToDevice, devs[(size_t) l.dev].st));
-                }
-                continue;
-            }
-            for (int e = 0; e < l.n_exp; ++e)
-                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) {
-                    if (use_hp && l.hp_slot[(size_t) e] >= 0) continue;
-                    if (use_el && l.slot[(size_t) e] >= l.n_slots && l.slot[(size_t) e] < l.n_slots + l.n_el_live) continue;
-                    l.host_list.push_back(e);
-                }
-            // (the experts' outputs are summed in the virtual slots' order: with --no-expert-cache by the profile as
-            //  loaded, not the hits this process added since - as flow_spec does - else a run does not repeat itself)
-            const std::vector<uint32_t>& hp = o.expert_cache ? prof : prof_load;
-            if (heat_ord && l.il >= 0 && (size_t) (l.il + 1) * (size_t) g.n_exp <= hp.size()) {
-                const uint32_t* pr = hp.data() + (size_t) l.il * (size_t) g.n_exp;
-                std::stable_sort(l.host_list.begin(), l.host_list.end(),
-                                 [&](int a, int b) { return pr[a] > pr[b]; });
-            }
-            const int hp_v0 = l.pv_n + (int) l.host_list.size();
-            for (int m = 0; m < l.nm; ++m) {   // (a group's members: each its own copy)
-                Layer& x = member(l, m);
-                for (int e = 0; e < l.n_exp; ++e) {
-                    if (l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n) x.vs_pin[e] = l.slot[(size_t) e];
-                    else if (use_hp && l.hp_slot[(size_t) e] >= 0) x.vs_pin[e] = hp_v0 + l.hp_slot[(size_t) e];
-                    else if (use_el && l.slot[(size_t) e] >= l.n_slots && l.slot[(size_t) e] < l.n_slots + l.n_el_live)
-                        x.vs_pin[e] = hp_v0 + (l.slot[(size_t) e] - l.n_slots);
-                }
-                for (size_t j = 0; j < l.host_list.size(); ++j)
-                    x.vs_pin[l.host_list[j]] = l.pv_n + (int) j;
+            const int dyn_live = l.gp_cls >= 0 ? gp_classes[(size_t) l.gp_cls].dyn.pv_n : 0;
+            plan_stream_layer(l, dyn_live, hp_on, kv_elastic, heat_ord, o.expert_cache, g.n_exp, prof, prof_load,
+                              [&](int v, int sl) { l.gp_pf_eptr_pin[v] = (unsigned long long) sat(l, l, sl, unit(l)); });
+            for (int m = 1; m < l.nm; ++m) std::copy_n(l.vs_pin, l.n_exp, member(l, m).vs_pin);
+            if (l.gp_cls >= 0 && l.pv_n > 0) {
+                cudaSetDevice(devs[(size_t) l.dev].id);
+                CK(cudaMemcpyAsync(l.gp_pf_eptr_dev, l.gp_pf_eptr_pin, (size_t) l.pv_n * sizeof(unsigned long long),
+                                   cudaMemcpyHostToDevice, devs[(size_t) l.dev].st));
             }
         }
         return true;
