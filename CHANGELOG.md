@@ -8,6 +8,8 @@ only what changed and starts; the model is not downloaded again.
 
 ### DeepSeek (`maya-ds4`)
 
+- `DS4_FLOW_TRACE=1` reports per-GPU prompt input delays and the time streamed experts held up computation.
+- `DS4_CHECK_LEND=1` verifies MXFP4 RAM copies and the restored GPU slots against the model files. A failed verification stops inference.
 - `--repeatable` keeps the same reduction order when other conversations join a decode batch and avoids unordered CUDA EXL3 prompt sums. On supported x86 CPUs, lane parity computes MXFP4 experts faster.
 - Large Engram row caches use less RAM while filling, without reducing how many rows they can hold.
 - A newly requested token bias takes effect on the first pick, including when the second engine samples for a pool.
