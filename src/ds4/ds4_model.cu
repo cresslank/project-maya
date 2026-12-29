@@ -27,6 +27,7 @@
 #endif
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "ds4_phase_timer.hpp"
+#include "ds4_flow_trace.cuh"
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
 #include "ds4_engram_check.hpp"
@@ -1225,6 +1226,7 @@ struct Chunk {
     int S = 0;                               // staging slots, stage_stride apart
     std::vector<int64_t> stage_item;         // staging slot -> the item last read into it (-1: none)
     std::vector<cudaEvent_t> stage_ev, ring_fill, ring_free;   // a staging slot's DMA out; a ring slot's DMA in, its use
+    std::unique_ptr<FlowTrace> flow_trace;
     int spec_k = -1, spec_il = -1, n_spec = 0;   // the likely items queued last: (chunk, layer), how many, from where
     size_t spec_begin = 0;
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
@@ -1235,6 +1237,7 @@ struct Chunk {
     uint64_t n_batch = 0;
     double wait_ms = 0;                      // the compute waiting for a read
     uint64_t it_file = 0, it_ram = 0, it_spec = 0, it_spec_unused = 0;
+    uint64_t it_lent = 0;
     uint64_t io_d0 = 0, io_b0 = 0;           // io's unbuffered / buffered bytes when the run started
     uint64_t it_helper = 0, io_h0 = 0;       // (DS4_FLOW_HELPER) items out of the helper's pool; io's bytes of
                                              // them when the run started
@@ -3770,6 +3773,10 @@ struct Model::Impl {
     // attention, after the routing and the shared expert, after the experts' gate / up, after the wait for the CPU
     // lane, after the down pass and the post - read after the token's sync, each the time since the mark before it
     bool prof_on = std::getenv("DS4_PROF") != nullptr && std::atoi(std::getenv("DS4_PROF")) != 0;
+    const bool trace_flow = [] {
+        const char* v = std::getenv("DS4_FLOW_TRACE");
+        return v && std::atoi(v) != 0;
+    }();
 #if defined(MAYA_USE_HIP)
     // Setup alone asks for stage times on the warm-up. Stop recording after one
     // window's worth of rows, before the answers used to choose a layout.
@@ -4050,6 +4057,7 @@ struct Model::Impl {
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i]) {
                 cudaSetDevice(devs[i].id);
+                chunks[i]->flow_trace.reset();
                 if (chunks[i]->blas) cublasDestroy(chunks[i]->blas);
                 if (chunks[i]->yc_restorer) chunks[i]->yc_restorer.reset();
                 if (chunks[i]->hand_in_ready) cudaEventDestroy(chunks[i]->hand_in_ready);
@@ -11310,6 +11318,7 @@ struct Model::Impl {
             const uint8_t* p = lc_arena + (size_t) l.lent_copy[(size_t) e] * lc_stride;
             for (int r = 0; r < 3; ++r) it.src[r] = p + l.lay.trellis[r] + mx_read_off(l, mi, r);
             ++c.it_ram;
+            ++c.it_lent;
             return;
         }
         if (in_ram)   // (copied into staging by io, then DMA'd; copy_mode: from its NH parts, flow_pump)
@@ -11663,6 +11672,7 @@ struct Model::Impl {
                       (e != cudaSuccess ? cudaGetErrorString(e) : "no down scratch for the uneven split's member");
                 return false;
             }
+            if (c.flow_trace) CK(c.flow_trace->copied(c.cs, r));
             CK(cudaEventRecord(c.ring_fill[r], c.cs));
             if (it.stage >= 0) CK(cudaEventRecord(c.stage_ev[(size_t) it.stage], c.cs));
             c.stream_bytes += (double) unit(member(l, it.mi));
@@ -11726,7 +11736,9 @@ struct Model::Impl {
             for (int m = 0; m < n; ++m) bc[m] = b[(size_t) fit(c, i0 + (size_t) m).v];
             bc[n] = b[(size_t) fit(c, i1 - 1).v + 1];
             if (bc[n] > bc[0]) {
+                if (c.flow_trace) CK(c.flow_trace->before_wait(s, (i1 - 1) % R));
                 CK(cudaStreamWaitEvent(s, c.ring_fill[(i1 - 1) % R], 0));
+                if (c.flow_trace) CK(c.flow_trace->after_wait(s));
                 if (n + 1 <= 64) {
                     // Write bcd via SM constant-parameter kernel instead of tiny H2D cudaMemcpyAsync on stream s:
                     // avoids WDDM copy-engine head-of-line serialization behind c.cs expert ring DMAs.
@@ -34741,6 +34753,12 @@ struct Model::Impl {
                 err = kDrainBroken;
                 return false;
             }
+            if (trace_flow && !c.lm) {
+                if (!c.flow_trace) c.flow_trace = std::make_unique<FlowTrace>();
+                CK(c.flow_trace->begin(s, c.ring_fill.size()));
+            } else if (c.flow_trace) {
+                c.flow_trace.reset();
+            }
             c.fl_layers.clear();
             for (int il = 0; il < g.nl; ++il)   // (a group's layers: on each member)
                 for (int m = 0; m < L[(size_t) il].nm; ++m)
@@ -34752,6 +34770,7 @@ struct Model::Impl {
             c.spec_k = c.spec_il = -1;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = c.it_helper = c.chk_n = 0;
+            c.it_lent = 0;
             c.lc_il = -1;
             c.lc_used = 0;
             c.lc_first = c.lc_chk = 0;
@@ -35340,6 +35359,7 @@ struct Model::Impl {
                             set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
                         }
                     }
+                    if (c.flow_trace && !L0.back) CK(c.flow_trace->input_ready(s));
                 }
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
                     if (sidx < 0 || got[(size_t) sidx]) continue;
@@ -35595,6 +35615,7 @@ struct Model::Impl {
                                 g.eps, dsp2_sc.c_hl40, s);
                 }
             }
+            if (c.flow_trace) CK(c.flow_trace->finish(s, p0, T));
         }
         if (!take_late(true)) return false;   // (a run that ends before its skip's cut - a part of a prompt: its last chunk's rows)
         if (trace && !c.flow) {
@@ -37371,11 +37392,6 @@ struct Model::Impl {
                 }
                 const Dev& dv = devs[(size_t) l.dev];
                 const uint8_t* src = lc_arena + (size_t) k * lc_stride;
-                if (lc_check) {   // (each copy against the file, before it goes back)
-                    std::vector<uint8_t> file(l.blob);
-                    if (!read_mx_file(l, j.e, file.data()) || std::memcmp(file.data(), src, l.blob) != 0)
-                        std::fprintf(stderr, "ds4 DS4_CHECK_LEND: MISMATCH: RAM copy of layer %d expert %d\n", l.il, j.e);
-                }
                 if (cudaSetDevice(dv.id) != cudaSuccess ||
                     cudaMemcpyAsync(sat(l, l, l.slot[(size_t) j.e], l.blob), src, l.blob, cudaMemcpyHostToDevice,
                                     dv.st) != cudaSuccess) {
@@ -37394,6 +37410,27 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: the prompt path's room: a copy back into a slot failed - the device's state "
                                      "unknown; no further request runs\n");
                 return false;
+            }
+            if (lc_check && !done.empty()) {
+                std::vector<uint8_t> file, restored;
+                for (const Job& j : done) {
+                    Layer& l = L[(size_t) j.layer];
+                    file.resize(l.blob);
+                    restored.resize(l.blob);
+                    const auto* src = lc_arena + (size_t) l.lent_copy[(size_t) j.e] * lc_stride;
+                    if (!read_mx_file(l, j.e, file.data()) || std::memcmp(file.data(), src, l.blob) != 0 ||
+                        cudaSetDevice(devs[(size_t) l.dev].id) != cudaSuccess ||
+                        cudaMemcpy(restored.data(), sat(l, l, l.slot[(size_t) j.e], l.blob), l.blob,
+                                   cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        std::memcmp(file.data(), restored.data(), l.blob) != 0) {
+                        lend_broken = true;
+                        std::fprintf(stderr, "ds4 DS4_CHECK_LEND: cannot verify RAM and VRAM layer %d expert %d\n",
+                                     l.il, j.e);
+                        return false;
+                    }
+                }
+                std::fprintf(stderr, "ds4 DS4_CHECK_LEND: %zu RAM and VRAM copies match files (%zu bytes)\n",
+                             done.size(), lc_bytes);
             }
             for (const Job& j : done) {   // (kept lent between a prompt's parts: its table entries were 0)
                 Layer& l = L[(size_t) j.layer];
@@ -38734,6 +38771,17 @@ struct Model::Impl {
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
+        if (trace_flow && !lm && !yielded) {
+            for (size_t di = 0; di < chunks.size(); ++di) {
+                if (!chunks[di] || !chunks[di]->flow_trace) continue;
+                CK(cudaSetDevice(devs[di].id));
+                CK(chunks[di]->flow_trace->report(devs[di].id));
+                if (chunks[di]->it_lent)
+                    std::fprintf(stderr, "ds4 flow: dev=%d lent_items=%llu\n", devs[di].id,
+                                 (unsigned long long) chunks[di]->it_lent);
+            }
+            CK(cudaSetDevice(d.id));
+        }
         if (prof_chunk) {   // DS4_PROF: the run's GPU time by stage, every device's summed
             for (Dev& dv : devs) {
                 cudaSetDevice(dv.id);
