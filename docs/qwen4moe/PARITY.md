@@ -12,14 +12,14 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 | | maya | ds4 | mm3 | hy4 | ik2 | ling | distinct |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| flags (this tool) | 129 | 56 | 57 | 59 | 24 | 63 | 270 |
+| flags (this tool) | 129 | 59 | 57 | 59 | 24 | 63 | 273 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
 | INFO / STAT keys | 46 | 84 | 39 | 46 | 42 | 48 | 140 |
 | GEN keys | 24 | 30 | 18 | 16 | 16 | 18 | 42 |
 
-- ds4: 56 flags here, 54 in the plan.
+- ds4: 59 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
-- distinct flags: 270 here, 264 in the plan.
+- distinct flags: 273 here, 264 in the plan.
 - docs/SETTINGS.md: 928 rows of its setting tables name a setting (ds4 280, hy4 142, ik2 85, ling 1, maya 241, mm3 45, shared 134); 1 more names none and is not an item (`Models page: Refusal ablation`). 819 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (819).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
@@ -134,7 +134,7 @@ Rows: 130 (done 32, partial 23, planned 35, open 2, n/a 38).
 | `restore-points` | Restore points inside a prompt and the restore positions the server sends (marks, tail, shared) | ds4, ling | done | `gen:marks`, `gen:tail`, `gen:shared` | `tests/qwen4moe/test_convo.cpp`, `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_shared.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `room-report` | A room report: where the memory goes (hy4 --room-report; INFO room_*) | hy4 | planned: GPU backend (G12), 3A (Windows: a room report, --room-report) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `sampling` | Sampling per request: temperature, top_p, top_k, min_p, the repeat / frequency / presence penalties over penalty_last_n, seed | maya, ds4, mm3, hy4, ik2, ling | done | `gen:temperature`, `gen:top_p`, `gen:top_k`, `gen:min_p`, `gen:penalty_repeat`, `gen:penalty_freq`, `gen:penalty_present`, `gen:penalty_last_n`, `gen:seed` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
-| `serve-own-protocol` | maya-ik2's second serve mode, its own protocol beside the server's | ik2 | n/a: maya-qwen4moe speaks only the server's protocol (docs/qwen4moe/PROTOCOL.md) | - | - | - | - | - | - | - |
+| `serve-own-protocol` | Dedicated engine protocols beside the chat server's (Inkling and the DeepSeek Spotlight worker) | ds4, ik2 | n/a: maya-qwen4moe speaks only the server's protocol (docs/qwen4moe/PROTOCOL.md) | - | - | - | - | - | - | - |
 | `serve-protocol` | The server's stdio protocol (--serve): INFO, READY, GEN, PP, T, STAT, DONE, ERR, STOP, PAUSE, WRAP and QUIT | maya, ds4, mm3, hy4, ik2, ling | done | `--serve` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `server-apis` | The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, stop and the loop guard | maya | done | `file:serve/qwen4moe_chat.py`, `file:serve/qwen4moe_fake_engine.py` | `serve/test_qwen4moe_api.py`, `serve/test_qwen4moe_api_engine.py`, `serve/test_qwen4moe_fragments.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `server-engine-timing` | The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair slices between conversations (PAUSE) | - | done | `code:serve/server.py:MAYA_ENGINE_QUIT_S`, `code:serve/server.py:MAYA_FAIR_SLICE_S`, `--serve` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
@@ -883,9 +883,9 @@ Sampling per request: temperature, top_p, top_k, min_p, the repeat / frequency /
 
 ### serve-own-protocol
 
-maya-ik2's second serve mode, its own protocol beside the server's
+Dedicated engine protocols beside the chat server's (Inkling and the DeepSeek Spotlight worker)
 
-- Flags: `--serve-ik2` (ik2)
+- Flags: `--serve-ik2` (ik2), `--spotlight-worker` (ds4)
 
 ### serve-protocol
 
@@ -1290,6 +1290,7 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 | `--spec-oracle` | maya | spec-follow |
 | `--spec-split` | maya | spec-follow |
 | `--split-device` | maya | layer-split |
+| `--spotlight-worker` | ds4 | serve-own-protocol |
 | `--ssd-cache` | ds4 | ssd-cache |
 | `--ssd-policy` | ds4 | ssd-cache |
 | `--stage-timing` | maya | maya-measure |

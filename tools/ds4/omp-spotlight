@@ -1,0 +1,72 @@
+#!/bin/sh
+# omp 19.9: `spot` reads PI_CONFIG_FILES, but does not accept --config.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: omp-spotlight spot [--json] [--query QUERY] [FILE]
+       omp-spotlight [-p] --model PROVIDER/ID [OMP OPTIONS] [PROMPT]
+
+Use Maya Spotlight on 127.0.0.1:18992 for this invocation only.
+Agent prompts and tool results still go to the model you select. Choose a
+local provider for private data. This is not a sandbox or offline mode.
+EOF
+}
+
+check_model() {
+    if [ "${1-}" = -p ]; then shift; fi
+    case ${1-} in
+        --model) model=${2-} ;;
+        --model=*) model=${1#--model=} ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    case $model in
+        stencil/*|omp/*|pass/*) echo 'The Stencil endpoint is reserved for local ranking.' >&2; exit 2 ;;
+        ?*/?*) ;;
+        *) usage >&2; exit 2 ;;
+    esac
+}
+
+endpoint=http://127.0.0.1:18992
+case ${1-} in
+    -h|--help) usage; exit 0 ;;
+    spot) ;;
+    *)
+        check_model "$@"
+        # Refuse to start a chat with unranked output if Maya is offline.
+        if [ "$(curl -q -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' \
+            "$endpoint/v1/spotlight")" != 204 ]; then
+            echo "Maya Spotlight is not ready at $endpoint/v1/spotlight" >&2
+            exit 1
+        fi
+        ;;
+esac
+
+# omp requires a bearer even for local Spotlight. Never forward a real one
+# or let the synthetic key enable requests to Stencil Cloud.
+export STENCIL_API_KEY=local-only
+export STENCIL_CLOUD_URL=$endpoint
+export STENCIL_SPOTLIGHT_URL=$endpoint/v1/spotlight
+exceptions=${no_proxy:-${NO_PROXY:-}}
+export NO_PROXY="${exceptions:+$exceptions,}127.0.0.1"
+export no_proxy="$NO_PROXY"
+export PI_SPOTLIGHT_EXPERIMENT=true PI_SPOTLIGHT_FIND=true
+export PI_SPOTLIGHT_HOLDOUT=0 PI_SPOTLIGHT_SCORE_FREE=0
+
+# If scoring fails, tools can still use omp's unranked shaping. Do not
+# substitute a cloud judge for find, or switch the selected chat model.
+overlay=$(mktemp "${TMPDIR:-/tmp}/maya-spotlight.XXXXXXXX")
+trap 'rm -f -- "$overlay"' EXIT
+cat >"$overlay" <<'EOF'
+spotlight:
+  model: maya-spotlight-1214
+  timeoutMs: 120000
+models:
+  noJudge: true
+modelRoles:
+  judge: []
+retry:
+  modelFallback: false
+EOF
+export PI_CONFIG_FILES="${PI_CONFIG_FILES:+$PI_CONFIG_FILES:}$overlay"
+omp "$@"

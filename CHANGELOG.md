@@ -8,7 +8,7 @@ only what changed and starts; the model is not downloaded again.
 
 ### DeepSeek (`maya-ds4`)
 
-- Rank lines across multiple source files with Spotlight in a single CUDA `--ids` run. The query can now find code outside the 128-token attention window. Recreate existing probes to use the new trace format.
+- Spotlight now ranks lines with the learned linear readout by default (`--pooling peak` retains the old heuristic). The optional Linux CUDA [local service](docs/SETTINGS.md#resident-spotlight-and-repository-search) scores multiple questions together, reuses unchanged repository prefixes across edits and restarts, and works with omp's native Spotlight client.
 - Compare 1214 weight overlays without rewriting the original model. CUDA `--ids` runs can also try a domain-gated text adapter or mark untrusted prompt spans. See [offline sidecar experiments](docs/SETTINGS.md#deepseek-offline-1214-sidecar-experiments).
 - `DS4_FLOW_TRACE=1` reports per-GPU prompt input delays and the time streamed experts held up computation.
 - `DS4_FLOW_RESIDENT_FIRST=1` lets repeatable MXFP4 prompts run resident experts before waiting for streamed ones.
