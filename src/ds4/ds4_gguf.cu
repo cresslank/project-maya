@@ -14,6 +14,9 @@
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
 #include <mma.h>
+#if CUDART_VERSION >= 13050
+#include <cuda_fp4.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -1449,7 +1452,7 @@ struct SetK {
     int ldo;
     int skip_le;          // the experts of at most this many rows left out (the light kernels took them; ds4_iq.cuh)
     int skip_ge;          // skip experts of at least this many rows (taken by the busy experts' FP16 GEMMs)
-    int xh_vec;           // (AMD's tiles) xh 16-byte aligned F16 rows - gate / up too when the caller gave them (x16, the
+    int xh_vec;           // xh 16-byte aligned F16 rows - gate / up too when the caller gave them (x16, the
                           // rows_f16 of xf: the same bits) - read 8 values a load
 };
 
@@ -1550,7 +1553,43 @@ __global__ void __launch_bounds__(kThreads) mx_set_kernel(const SetK a) {
 namespace wm = nvcuda::wmma;
 #endif
 constexpr int kLdT = 40;   // halves a tile row (32 + 8: WMMA wants a multiple of 8; the pad spreads the banks)
-template <bool GATE_UP>
+
+#if CUDART_VERSION >= 13050
+// Each thread expands four bytes to four low and four high halves, 16 columns apart.
+__device__ __forceinline__ void mx_set_unpack(const uint8_t* row, int kb, int tq, __half* dst) {
+    const uint8_t* q = row + (size_t) kb * kMxBytes;
+    unsigned bytes;
+    // Both ends of the qualified rows are word aligned unless the expert blob or
+    // matrix offset is unaligned. Never round a load outside such a row.
+    if (((uintptr_t) row & 3) == 0) {
+        const unsigned offset = (uintptr_t) q & 3;
+        const unsigned* p = reinterpret_cast<const unsigned*>(q - offset) + tq;
+        bytes = __funnelshift_rc(p[0], p[1], (offset + 1) * 8);
+    } else {
+        memcpy(&bytes, q + 1 + 4 * tq, sizeof(bytes));
+    }
+    // E2M1 is half the LUT value. Beyond these limits all nonzero codes round
+    // to signed zero or infinity. Split the power so the first product is exact
+    // and both scales stay finite and nonzero (including for signed zero).
+    const int exponent = max(-28, min(17, int(q[0]) - 127));
+    const int a = exponent >> 1;
+    const __half2 s1 = __half2half2(__ushort_as_half((a + 15) << 10));
+    const __half2 s2 = __half2half2(__ushort_as_half((exponent - a + 15) << 10));
+    __half2 z[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2 v = __nv_cvt_fp4x2_to_halfraw2(uint8_t(bytes >> (8 * i)), __NV_E2M1);
+        z[i] = __hmul2(__hmul2(v, s1), s2);
+    }
+    auto* out = reinterpret_cast<__half2*>(dst + 4 * tq);
+    out[0] = __lows2half2(z[0], z[1]);
+    out[1] = __lows2half2(z[2], z[3]);
+    out[8] = __highs2half2(z[0], z[1]);
+    out[9] = __highs2half2(z[2], z[3]);
+}
+#endif
+
+template <bool GATE_UP, bool PACKED = false>
 __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // (WMMA: sm_70+; Pascal builds keep an empty body - wmma_set() never launches it there)
     pdl_wait();
@@ -1566,7 +1605,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
     __shared__ int src[BM];
     Tiles& T = *reinterpret_cast<Tiles*>(smem);
     Out& O = *reinterpret_cast<Out*>(smem);
-    lut_init(lut);
+    if constexpr (!PACKED) lut_init(lut);
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
@@ -1587,6 +1626,19 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
     }
     const int tr = tid >> 2, tq = tid & 3;   // the thread's tile row, its 8 values [8 tq, 8 tq + 8)
     for (int kb = 0; kb < K / kMxBlock; ++kb) {
+#if CUDART_VERSION >= 13050
+        if constexpr (PACKED) {
+#pragma unroll
+            for (int m = 0; m < (GATE_UP ? 2 : 1); ++m) {
+                const uint8_t* row = blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb;
+                mx_set_unpack(row, kb, tq, m == 0 ? T.wg[tr] : T.wu[tr]);
+            }
+            const int sr = src[tr];
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (sr >= 0) v = *reinterpret_cast<const uint4*>(a.xh + (size_t) sr * a.ldx + kb * kMxBlock + tq * 8);
+            *reinterpret_cast<uint4*>(&T.x[tr][tq * 8]) = v;
+        } else
+#endif
         {   // the weights: row tr of the outputs, values 8 tq ..
             for (int m = 0; m < (GATE_UP ? 2 : 1); ++m) {
                 const uint8_t* q = blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb + (size_t) kb * kMxBytes;
@@ -1642,6 +1694,25 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
         else a.y[lr * a.ldo + c0 + c] = O.g[r][c];
     }
 #endif
+}
+
+template <bool GATE_UP>
+void mx_set_tc_launch(dim3 grid, cudaStream_t s, const SetK& k) {
+#if CUDART_VERSION >= 13050
+    static const bool enabled = [] {
+        const char* v = std::getenv("DS4_MX_SET_PACKED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (enabled && k.xh_vec && k.n_embd == 5120 && k.n_ff == 2304 && sm120_device()) {
+        if constexpr (GATE_UP) {
+            static const int logged = std::fprintf(stderr, "ds4 gguf: DS4_MX_SET_PACKED=1\n");
+            (void) logged;
+        }
+        pdl_launch(mx_set_tc_kernel<GATE_UP, true>, grid, kThreads, 0, s, k);
+        return;
+    }
+#endif
+    pdl_launch(mx_set_tc_kernel<GATE_UP>, grid, kThreads, 0, s, k);
 }
 #endif
 #if defined(MAYA_USE_HIP)
@@ -2499,16 +2570,51 @@ bool bf16_tc_ok(const BfJobs& J, int nj) {
     }
     return true;
 }
+// Measured SM120 BF16 projections only. Do not use the launch's maximum height
+// as a proxy for a shape: the same grid can cover different K and ragged jobs.
+template <int NC>
+int bf16_shape_rows(const BfJobs& jobs, int nj) {
+    if constexpr (NC != 1 && NC != 4 && NC != 8) return 0;
+    const BfJob& b = jobs.j[0];
+    const bool grouped = nj == 8 && b.n == 1024 && b.k == 4096;
+    const bool engram = nj == 1 && b.n == 25600 && b.k == 6144;
+    const bool query = nj == 1 && b.n == 32768 && b.k == 1280;
+    int rows = 0;
+    if (NC == 1 && (grouped || engram || query ||
+                    (nj == 1 && b.n == 5120 && (b.k == 8192 || b.k == 2304)) ||
+                    (nj == 2 && b.n == 2304 && b.k == 5120)))
+        rows = 2;
+    if (NC == 4 && (engram || query)) rows = engram ? 2 : 1;
+    if (NC >= 4 && grouped && b.ncol <= 6) rows = 4;
+    if (!rows) return 0;
+    for (int i = 1; i < nj; ++i) {
+        const BfJob& j = jobs.j[i];
+        if (j.k != b.k || j.n != b.n || j.ncol != b.ncol) return 0;
+    }
+    if (!sm120_device()) return 0;
+    static const int said = std::fprintf(stderr, "ds4: SM120 BF16 projection rows (DS4_BF16_SHAPE_ROWS=1, NC=%d)\n", NC);
+    (void) said;
+    return rows;
+}
+
 // MAYA_DS4_BF16_ROWS: rows a warp in a BF16 GEMV of 2+ columns (bf16_mv_rows_kernel, the same bits) - 1: one, the stock
 // kernel; 2 or 4; unset: 4 for 4+ columns (2 for 16) and 2 for two, halved while the launch would have fewer than two
-// CTAs an SM
+// CTAs an SM. A null jobs pointer selects the generic rule (also used for FP8).
 template <int NC>
-int bf16_rows(int max_n, int nj) {
+int bf16_rows(int max_n, int nj, const BfJobs* jobs = nullptr) {
     static const int want = [] {
         const char* v = std::getenv("MAYA_DS4_BF16_ROWS");
         if (v == nullptr) v = std::getenv("DS4_BF16_ROWS");
         return v != nullptr ? std::atoi(v) : 0;
     }();
+    static const bool by_shape = [] {
+        const char* v = std::getenv("DS4_BF16_SHAPE_ROWS");
+        return v && std::atoi(v) != 0;
+    }();
+    if (jobs && !want && by_shape) {
+        const int rows = bf16_shape_rows<NC>(*jobs, nj);
+        if (rows) return rows;
+    }
     static const int sms = [] {
         int dev = 0, n = 0;
         return cudaGetDevice(&dev) == cudaSuccess &&
@@ -2571,7 +2677,7 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
             else pdl_launch(bf16_tc_kernel<2>, grid, 256, 0, s, J);
             return;
         }
-        const int r = vec ? bf16_rows<NC>(max_n, nj) : 1;
+        const int r = vec ? bf16_rows<NC>(max_n, nj, &J) : 1;
         if (r == 4)
             pdl_launch(bf16_mv_rows_kernel<NC, 4>, dim3((unsigned) ((max_n + kWarps * 4 - 1) / (kWarps * 4)), (unsigned) nj),
                        kThreads, 0, s, J);
@@ -3140,7 +3246,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         }
     }
 #endif
-    if (tc_ok()) pdl_launch(mx_set_tc_kernel<true>, grid, kThreads, 0, s, k);
+    if (tc_ok()) mx_set_tc_launch<true>(grid, s, k);
 #else
     if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);
 #endif
@@ -3249,7 +3355,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         }
     }
 #endif
-    if (tc_ok()) pdl_launch(mx_set_tc_kernel<false>, grid, kThreads, 0, s, k);
+    if (tc_ok()) mx_set_tc_launch<false>(grid, s, k);
 #else
     if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);
 #endif

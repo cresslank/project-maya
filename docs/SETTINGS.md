@@ -1262,6 +1262,8 @@ done with a prompt run (50 ms, the progress line keeps its 50 ms).
 | `DS4_FLOW_TRACE` | off | `1`: time chunked DeepSeek expert streaming on each GPU. Use on both hosts with `MAYA_MIXED_TRACE=1` for pool runs. Diagnostic only; leave off when comparing speed. |
 | `DS4_FLOW_RESIDENT_FIRST` | off | `1`: run resident experts while streamed experts are still arriving. Applies to chunk-parallel `--repeatable` MXFP4 prompt work with fixed-point sums, one device per layer and no remote expert helper. |
 | `DS4_FLOW_PREFILL_PIPE` | on | On SM120A-enabled builds, a `--repeatable` pool front with fixed-point expert sums pipelines large local GPU transfers in eight slices. For MXFP4 flow layers with one device, the standard router and no helpers, routing and readback overlap the shared expert. Neither changes the prompt chunks or expert batches. `0`: use the previous four slices and serial routing. |
+| `DS4_MX_SET_PACKED` | on for supported SM120 prompt work | Unpack MXFP4 expert weights in pairs and reuse half-precision activation rows where available. Keeps the FP16 matrix products and reduction order. `0`: use the original unpacking path. |
+| `DS4_MOE_COMBINE_VEC` | on for supported SM120 prompt work | Gather four output columns together for the 5120-wide, six-expert fixed-point sum. Unaligned buffers use the scalar path. `0`: always gather one column at a time. |
 | `DS4_RUN_POLL_MS` | 50 | 1-50: how often the engine looks whether a prompt run's GPUs are done |
 
 Each `ds4 flow:` record covers one device and chunk (`p0`, `rows`). `input_ms` runs from the previous chunk's
@@ -1703,6 +1705,7 @@ closer to the exact sums. Compute capability 8.0 and newer, CUDA only.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_BF16_ROWS` | 4 rows a warp at 4+ columns (2 at 16 columns and for two) | `1`: the stock kernel, a warp a row; `2` / `4`: that many rows a warp. The same bits. 4x CMP 170HX, `--tp 2`, 8 conversations: +9.8% |
+| `DS4_BF16_SHAPE_ROWS` | off | `1`: on SM120, select rows per warp for measured DeepSeek 4.1 Flash BF16 projection shapes without changing the sums. Faster individual projections did not consistently speed up pooled decode. Explicit `MAYA_DS4_BF16_ROWS` or `DS4_BF16_ROWS` settings take precedence. |
 | `MAYA_DS4_BF16_TC` | off (0) | `2`: every BF16 GEMV on the tensor cores, so a row's sums never depend on its batch; `1`: 3+ columns only (where they are faster). The answers change: against FP64 sums the error is 0.022-0.046 (mean, in units of 2^-24 x sum\|w x\|) where the CUDA cores' is 0.055-0.062. 4x CMP 170HX, `--tp 4`, 8 conversations: the dense GEMVs 0.37 -> 0.17 ms and the layer step 1.80 -> 1.48 ms; perplexity on held-out text 7.3578 -> 7.3655 (decode path), unchanged on the prompt path |
 
 ## DeepSeek: tensor-parallel layers without the host
