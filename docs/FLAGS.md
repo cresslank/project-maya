@@ -287,7 +287,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
   - `MAYA_Q4_SLOT_KEEP=1` (plus `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, `MAYA_Q4_SLOT_FILE_MIB`): Park idle conversations in RAM/disk and persist across restarts.
   - `MAYA_Q4_SNAPSHOTS`, `MAYA_Q4_SNAPSHOT_MIB`, `MAYA_Q4_SNAPSHOT_EVERY`, `MAYA_Q4_SNAPSHOT_WRITTEN`: Prompt restore-point budget and cadence.
   - `MAYA_Q4_RES16`: CUDA prompt residual precision (`2`/`fp16` default, `1`/`bf16`, `0` FP32; ignored under `--repeatable`).
-  - `MAYA_Q4_GPU_PEER=0`: Disable direct GPU-to-GPU peer copies and stage through host RAM.
+  - `MAYA_Q4_GPU_PEER=0` or `off`: Skip peer access setup and probing; stage cross-GPU copies through host RAM.
   - `MAYA_Q4_POOL_SPIN_US`: CPU thread-pool spin-wait before sleep (`0` default).
   - `MAYA_Q4_WATCHDOG_S`: Watchdog timeout in seconds (default `1800`, `0` off).
 

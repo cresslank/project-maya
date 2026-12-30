@@ -69,6 +69,7 @@ struct q4_dev_info {
     double      measured_bw_gbps = 0.0;  // measured streaming read bandwidth in GB/s (heterogeneous multi-GPU; 0 when unmeasured)
     uint32_t    clock_khz        = 0;    // core boost clock in kHz (0 when unknown)
     q4_gpu_caps caps{};           // unified device capabilities and scaling switches
+    bool        host_staged_peer = false;  // cross-device transfers must use copy_peer, never a direct UVA copy
 };
 
 // The queue a call is ordered on: each device has two, in-order (CUDA/HIP streams, SYCL in-order queues).
@@ -109,7 +110,7 @@ class q4_dev_ops {
     virtual void copy(const q4_launch & l, void * dst, const void * src, size_t n) = 0;
     // Between two devices: after the work queued so far on the source device's compute queue, by peer access when
     // the pair has it, else staged through host memory; the destination device's compute queue waits for the copy
-    // (an event inside the call), so the work queued there afterwards sees the bytes. Not while either compute queue
+    // (an event or a synchronous transfer), so work queued there afterwards sees the bytes. Not while either queue
     // is being captured into a graph (throws q4::error): a split step copies between its devices' graphs.
     virtual void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) = 0;
     // memset (seq_clear zeroes a state); into pageable host memory: synchronous, as copy

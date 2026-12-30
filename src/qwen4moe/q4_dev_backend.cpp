@@ -2800,7 +2800,7 @@ class dev_backend final : public q4::backend {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         if (d + 1 < n_dev_ && hop_cap_ > 0 && parts_[(size_t) d].di.backend == "hip" &&
-            !parts_[(size_t) d].di.integrated) {
+            !parts_[(size_t) d].di.host_staged_peer && !parts_[(size_t) d].di.integrated) {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
@@ -2850,7 +2850,8 @@ class dev_backend final : public q4::backend {
         if (pt.dev > 0 && hop_cap_ > 0) {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
-        if (pt.dev + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip" && !pt.di.integrated) {
+        if (pt.dev + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip" && !pt.di.host_staged_peer &&
+            !pt.di.integrated) {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(pt.di);
@@ -4052,7 +4053,7 @@ class dev_backend final : public q4::backend {
                     pt.hop_in[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop buffer"));
                 }
             }
-            if (d + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip") {
+            if (d + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip" && !pt.di.host_staged_peer) {
                 const uint64_t hop_b = (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
                 pt.hop_out.resize((size_t) pipe_slots_, nullptr);
                 pt.hop_out_pinned = false;
@@ -6194,8 +6195,10 @@ class dev_backend final : public q4::backend {
     bool run_pipelined_segment(int32_t seq, seq_t & S, const q4::seq_input & in, const q4::append_options & opt,
                                int64_t & done, int64_t seg_end, int64_t mb, std::vector<float> & rows,
                                std::vector<int32_t> & argmax_rows, bool want_argmax, q4::append_result & res) {
-        const std::string & be = parts_[0].di.backend;
-        if (be == "cuda" || be == "hip") {
+        // Parallel workers issue direct cross-device UVA copies. The single submitter routes every hop through
+        // copy_peer, which also prevents host waits on a stream concurrently being captured by another worker.
+        const auto & di = parts_[0].di;
+        if ((di.backend == "cuda" || di.backend == "hip") && !di.host_staged_peer) {
             return run_pipelined_parallel(seq, S, in, opt, done, seg_end, mb, rows, argmax_rows, want_argmax, res);
         }
         return run_pipelined_single(seq, S, in, opt, done, seg_end, mb, rows, argmax_rows, want_argmax, res);

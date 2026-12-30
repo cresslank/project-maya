@@ -16,11 +16,70 @@
 //   families the kernel families are the derived class's (a stub here)
 //   igpu     q4g_integrated_free: GTT only (host bound), a known carve-out (carve-out + host part), an unknown one
 //            (bounded only while the runtime's total fits in RAM), a host without spare RAM
-// The emulation runs every copy when it is issued and its stream waits do nothing, so a missing wait between queues
-// or devices cannot fail here: tests/qwen4moe/sycl/test_ctx_sycl.cpp checks that ordering on an asynchronous runtime.
+// The emulation normally runs every copy immediately. For the forced host path, defer each leg until its stream
+// is synchronized, and count peer calls at the runtime boundary (even a successful probe is forbidden).
 // Usage: q4_gpu_test_ctx_w32 (and _w16, _w64).
 
+#include "gpu/q4_gpu_emu.h"
+
+#include <functional>
+
+namespace {
+int peer_calls = 0;
+bool fail_wait = false;
+struct staged_transfer {
+    hipStream_t src, dst;
+    int src_id, dst_id;
+    size_t downloaded = 0, uploaded = 0;
+    hipStream_t pending = nullptr;
+    std::function<hipError_t()> finish;
+};
+staged_transfer * transfer = nullptr;
+
+hipError_t copy_async(void * d, const void * s, size_t n, hipMemcpyKind kind, hipStream_t stream) {
+    if (!transfer) return hipMemcpyAsync(d, s, n, kind, stream);
+    auto & t = *transfer;
+    const bool read = kind == hipMemcpyDeviceToHost;
+    int dev = -1;
+    hipGetDevice(&dev);
+    if (t.pending || (!read && kind != hipMemcpyHostToDevice) || stream != (read ? t.src : t.dst) ||
+        dev != (read ? t.src_id : t.dst_id)) return hipErrorInvalidValue;
+    t.pending = stream;
+    t.finish = [=, &t] {
+        (read ? t.downloaded : t.uploaded) += n;
+        return hipMemcpyAsync(d, s, n, kind, stream);
+    };
+    return hipSuccess;
+}
+
+hipError_t sync_stream(hipStream_t stream) {
+    if (fail_wait) {
+        fail_wait = false;
+        return hipErrorInvalidValue;
+    }
+    if (transfer && transfer->pending == stream) {
+        transfer->pending = nullptr;
+        return transfer->finish();
+    }
+    return hipStreamSynchronize(stream);
+}
+}  // namespace
+
+#define hipDeviceCanAccessPeer(...) (++peer_calls, hipDeviceCanAccessPeer(__VA_ARGS__))
+#define hipDeviceEnablePeerAccess(...) (++peer_calls, hipDeviceEnablePeerAccess(__VA_ARGS__))
+#define hipDeviceDisablePeerAccess(...) (++peer_calls, hipDeviceDisablePeerAccess(__VA_ARGS__))
+#define hipMemcpyPeerAsync(...) (++peer_calls, hipMemcpyPeerAsync(__VA_ARGS__))
+#define hipMemcpyPeer(...) (++peer_calls, hipMemcpyPeer(__VA_ARGS__))
+#define hipMemcpyAsync copy_async
+#define hipStreamSynchronize sync_stream
 #include "gpu/q4g_ctx.cu"  // the context itself, compiled for the emulation in this translation unit
+#undef hipStreamSynchronize
+#undef hipMemcpyAsync
+#undef hipMemcpyPeer
+#undef hipMemcpyPeerAsync
+#undef hipDeviceDisablePeerAccess
+#undef hipDeviceEnablePeerAccess
+#undef hipDeviceCanAccessPeer
 
 #include <algorithm>
 #include <cstdio>
@@ -151,8 +210,8 @@ void test_memory(ctx_ops & ops) {
     std::printf("memory: device, pinned and mapped; out of memory refused cleanly; arena replays its addresses\n");
 }
 
-void test_copies(ctx_ops & ops) {
-    const size_t n  = 1 << 16;
+void test_copies(ctx_ops & ops, bool staged = false) {
+    const size_t n  = staged ? (2u << 20) + 37 : 1u << 16;
     auto *       h  = static_cast<uint8_t *>(ops.alloc(0, n, q4_mem::host_pinned));
     auto *       h2 = static_cast<uint8_t *>(ops.alloc(1, n, q4_mem::host_pinned));
     void *       d0 = ops.alloc(0, n, q4_mem::device);
@@ -163,7 +222,22 @@ void test_copies(ctx_ops & ops) {
     const int live0 = ops.live_events();
     ops.copy(on(0, q4_queue_copy), d0, h, n);
     ops.sync(on(0, q4_queue_copy));
-    ops.copy_peer(1, d1, 0, d0, n);
+    if (staged) {
+        staged_transfer t{static_cast<hipStream_t>(ops.stream(on(0, q4_queue_compute))),
+                          static_cast<hipStream_t>(ops.stream(on(1, q4_queue_compute))),
+                          ops.runtime_id(0), ops.runtime_id(1), 0, 0, nullptr, {}};
+        transfer = &t;
+        try {
+            ops.copy_peer(1, d1, 0, d0, n);
+        } catch (...) {
+            transfer = nullptr;
+            throw;
+        }
+        transfer = nullptr;
+        CHECK(!t.pending && t.downloaded == n && t.uploaded == n);
+    } else {
+        ops.copy_peer(1, d1, 0, d0, n);
+    }
     CHECK(ops.live_events() == live0);  // the event of the cross-device wait went back to the pool
     ops.fill(on(1, q4_queue_compute), static_cast<uint8_t *>(d1) + 100, 0xee, 50);
     ops.copy(on(1, q4_queue_compute), h2, d1, n);
@@ -530,12 +604,34 @@ int main() {
     setenv("Q4_EMU_DEVICES", "2", 1);
     setenv("Q4_EMU_MEM_MB", "64", 1);
     try {
+        unsetenv("MAYA_Q4_GPU_PEER");
         ctx_ops ops(std::vector<int>{});
+        CHECK(peer_calls > 0);
+        CHECK(!ops.info(0).host_staged_peer && !ops.info(1).host_staged_peer);
         test_start(ops);
         test_memory(ops);
         test_copies(ops);
         test_events(ops);
         test_graphs(ops);
+        for (const char * mode : {"0", "off"}) {
+            setenv("MAYA_Q4_GPU_PEER", mode, 1);
+            peer_calls = 0;
+            ctx_ops staged({1, 0});
+            unsetenv("MAYA_Q4_GPU_PEER");  // policy is fixed at context creation
+            CHECK(staged.info(0).host_staged_peer && staged.info(1).host_staged_peer);
+            test_copies(staged, true);
+            test_graphs(staged);
+            // An unsuccessful wait leaves the transfer's completion unknown. Never reuse its host storage.
+            void * a = staged.alloc(0, 64, q4_mem::device);
+            void * b = staged.alloc(1, 64, q4_mem::device);
+            fail_wait = true;
+            CHECK(throws([&] { staged.copy_peer(1, b, 0, a, 64); }));
+            CHECK(!fail_wait);
+            CHECK(throws([&] { staged.copy_peer(1, b, 0, a, 64); }));
+            staged.release(0, a, q4_mem::device);
+            staged.release(1, b, q4_mem::device);
+            CHECK(peer_calls == 0);
+        }
         test_igpu();
         test_caps();
         alignas(16) unsigned char none[64] = {};
