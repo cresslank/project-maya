@@ -1,4 +1,4 @@
-// Single CLI prompt only. Each layer writes [query, head, source token] in prompt order.
+// Single CLI prompt only. Each layer appends sparse records in query order.
 #pragma once
 
 #include <filesystem>
@@ -26,9 +26,11 @@ inline bool begin(const char* path, const std::vector<int>& ids, std::string& er
     std::filesystem::path root(path);
     std::ifstream input(root / "request.txt");
     // BOS, source, separator, query. Bind both boundaries and every ID to the trace.
-    if (!*path || ids.size() > 128 || !(input >> p.code >> p.query) || p.code < 1 || p.code > 125 ||
-        p.query <= p.code + 1 || p.query >= (int) ids.size()) {
-        err = "Spotlight: expected a prepared probe with at most 128 prompt tokens";
+    constexpr int max_tokens = 1 << 20;
+    if (!*path || ids.size() > max_tokens || !(input >> p.code >> p.query) || p.code < 1 ||
+        p.code > max_tokens - 3 || p.query <= p.code + 1 || p.query >= (int) ids.size() ||
+        (int) ids.size() - p.query > 128) {
+        err = "Spotlight: expected at most 1048576 prompt tokens including 1-128 query tokens";
         return false;
     }
     p.total = (int) ids.size();
@@ -65,7 +67,7 @@ inline bool end(std::string& err) {
             return false;
         }
     }
-    std::ofstream done(p.dir / "complete.txt");
+    std::ofstream done(p.dir / "complete.txt", std::ios::binary);
     done << p.request << '\n';
     done.close();
     if (!done) err = "Spotlight: cannot publish trace";

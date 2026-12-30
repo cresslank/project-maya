@@ -32595,7 +32595,7 @@ struct Model::Impl {
 #endif
                                                         );
 #if !defined(MAYA_USE_HIP)
-            if (spotlight::active && !spotlight::capture(l.il, NHL, HD, g.win, p0 + slab_a0, slab_na, ar, c.q,
+            if (spotlight::active && !spotlight::capture(l.il, l.ratio, NHL, HD, g.win, p0 + slab_a0, slab_na, ar, c.q,
                     c.ext, ckv, c.topk + (size_t) slab_a0 * topk_stride(), (int) topk_stride(), l.sink, s, err))
                 return false;
 #endif
@@ -37810,6 +37810,8 @@ struct Model::Impl {
     // little), 0 off
     static int yoco_mode() {
         static const int m = [] {
+            // A Spotlight trace needs contiguous coverage of every layer across chunks.
+            if (std::getenv("MAYA_DS4_SPOTLIGHT")) return 0;
             const char* v = std::getenv("DS4_YOCO");
             if (v == nullptr) v = std::getenv("MAYA_DS4_PROMPT_SKIP");
             return v != nullptr ? std::atoi(v) : 1;
@@ -42234,7 +42236,7 @@ struct Model::Impl {
                                                   : T >= (attn_wmma_dec >= 2 ? 1 : 2));
         const int sp_mode = wmma_ok ? kAttnWmma : 0;
 #if !defined(MAYA_USE_HIP)
-        if (spotlight::active && !spotlight::capture(l.il, NHL, HD, g.win, p0, T, ar, q, d.ext, ckv, topk_r,
+        if (spotlight::active && !spotlight::capture(l.il, l.ratio, NHL, HD, g.win, p0, T, ar, q, d.ext, ckv, topk_r,
                 (int) topk_stride(), l.sink, s, err)) return false;
 #endif
         sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
@@ -42372,7 +42374,7 @@ struct Model::Impl {
                                            o_r, s);
             } else {
 #if !defined(MAYA_USE_HIP)
-                if (spotlight::active && !spotlight::capture(l.il, NHL, HD, g.win, p0, T, ar, q, d.ext, ckv, topk_r,
+                if (spotlight::active && !spotlight::capture(l.il, l.ratio, NHL, HD, g.win, p0, T, ar, q, d.ext, ckv, topk_r,
                         (int) topk_stride(), l.sink, s, err)) return false;
 #endif
                 sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
