@@ -19315,7 +19315,7 @@ struct Model::Impl {
             eg_hits_n += hits + (int64_t) b.dups.size();
             eg_reads_n += (int64_t) b.reads.size();
         }
-        if (submit) eg_io.submit(b, low);
+        if (submit) eg_io.submit(b, low, dst ? li : -1);
     }
     // b's rows all in place (any thread; a group's members may ask at once: one finishes, the others wait for it)
     void eg_finish(EgBatch& b, bool account = true) {
@@ -34458,7 +34458,7 @@ struct Model::Impl {
                     const double t0 = now_ms();
                     p->eg_issue(run.p0[(size_t) start], total, li, scratch.data(), b, false, false, true);
                     const double t1 = now_ms();
-                    p->eg_io.submit_zones(b, zone);
+                    p->eg_io.submit_zones(b, zone, li);
                     const double t2 = now_ms();
                     p->eg_finish(b, false);
                     if (profile)
