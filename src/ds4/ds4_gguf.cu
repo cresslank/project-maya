@@ -2591,11 +2591,7 @@ int bf16_shape_rows(const BfJobs& jobs, int nj) {
         const BfJob& j = jobs.j[i];
         if (j.k != b.k || j.n != b.n || j.ncol != b.ncol) return 0;
     }
-    static const bool enabled = [] {
-        const char* v = std::getenv("DS4_BF16_SHAPE_ROWS");
-        return !v || std::atoi(v) != 0;
-    }();
-    if (!enabled || !sm120_device()) return 0;
+    if (!sm120_device()) return 0;
     static const int said = std::fprintf(stderr, "ds4: SM120 BF16 projection rows (DS4_BF16_SHAPE_ROWS=1, NC=%d)\n", NC);
     (void) said;
     return rows;
@@ -2611,7 +2607,11 @@ int bf16_rows(int max_n, int nj, const BfJobs* jobs = nullptr) {
         if (v == nullptr) v = std::getenv("DS4_BF16_ROWS");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    if (jobs && !want) {
+    static const bool by_shape = [] {
+        const char* v = std::getenv("DS4_BF16_SHAPE_ROWS");
+        return v && std::atoi(v) != 0;
+    }();
+    if (jobs && !want && by_shape) {
         const int rows = bf16_shape_rows<NC>(*jobs, nj);
         if (rows) return rows;
     }
