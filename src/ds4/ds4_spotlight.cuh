@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
-#include <mutex>
 #include <memory>
 
 namespace maya::ds4::spotlight {
@@ -136,12 +135,14 @@ struct Workspace {
     Record* rows = nullptr;
     double* mass = nullptr;
     cudaStream_t stream = nullptr;
+    cudaEvent_t handoff = nullptr;
+    bool used = false;
 };
 static std::map<int, Workspace> devices;
-static std::mutex devices_mutex;
 static HeadWeights linear_weights[40];
 
-bool begin_linear(int prefix, int skip, int query, const float* weights, std::string& err) {
+bool begin_linear(int prefix, int skip, int query, const float* weights, std::string& err,
+                  const std::vector<int>& gpus) {
     if (active) {
         err = "Spotlight: another capture is active";
         return false;
@@ -161,6 +162,40 @@ bool begin_linear(int prefix, int skip, int query, const float* weights, std::st
             }
         }
     }
+    // Allocate before the layer threads start: cudaMalloc can drain a device
+    // whose stream is already waiting on a different GPU's layer handoff.
+    int previous = 0, count = 0;
+    cudaError_t status = cudaGetDevice(&previous);
+    if (status == cudaSuccess) status = cudaGetDeviceCount(&count);
+    if (status != cudaSuccess) {
+        err = cudaGetErrorString(status);
+        return false;
+    }
+    const int capacity = std::min(tile, query);
+    for (int device = 0; device < count; ++device) {
+        if (!gpus.empty() && std::find(gpus.begin(), gpus.end(), device) == gpus.end()) continue;
+        Workspace& ws = devices[device];
+        status = cudaSetDevice(device);
+        if (status != cudaSuccess) break;
+        status = cudaMalloc((void**) &ws.rows, capacity * sizeof(Record) + (prefix + 1) * sizeof(double));
+        if (status != cudaSuccess) break;
+        ws.mass = reinterpret_cast<double*>(ws.rows + capacity);
+        status = cudaEventCreateWithFlags(&ws.handoff, cudaEventDisableTiming);
+        if (status != cudaSuccess) break;
+    }
+    const auto restored = cudaSetDevice(previous);
+    if (status == cudaSuccess) status = restored;
+    if (status != cudaSuccess) {
+        err = cudaGetErrorString(status);
+        for (const auto& [device, ws] : devices) {
+            if (cudaSetDevice(device) != cudaSuccess) continue;
+            if (ws.handoff) cudaEventDestroy(ws.handoff);
+            if (ws.rows) cudaFree(ws.rows);
+        }
+        devices.clear();
+        cudaSetDevice(previous);
+        return false;
+    }
     static Probe p;
     p.prefix = prefix;
     p.query = prefix + skip;
@@ -176,20 +211,23 @@ static cudaError_t linear_capture(int layer, int ratio, int pos, int count, cons
     int device;
     cudaError_t status = cudaGetDevice(&device);
     if (status != cudaSuccess) return status;
-    std::lock_guard<std::mutex> guard(devices_mutex);
-    Workspace& ws = devices[device];
+    // The map is immutable during dispatch. Each device has one submitting thread.
+    auto it = devices.find(device);
+    if (it == devices.end()) return cudaErrorInvalidValue;
+    Workspace& ws = it->second;
     const int prefix = active->prefix;
     const int capacity = std::min(tile, active->total - active->query);
-    if (!ws.rows) {
-        const size_t bytes = (prefix + 1) * sizeof(double);
-        status = cudaMalloc((void**) &ws.rows, capacity * sizeof(Record) + bytes);
-        if (status != cudaSuccess) return status;
-        ws.mass = reinterpret_cast<double*>(ws.rows + capacity);
-        status = cudaMemsetAsync(ws.mass, 0, bytes, stream);
+    if (!ws.used) {
+        ws.stream = stream;
+        ws.used = true;
+        status = cudaMemsetAsync(ws.mass, 0, (prefix + 1) * sizeof(double), stream);
     } else if (ws.stream != stream) {
-        status = cudaStreamSynchronize(ws.stream);
+        status = cudaEventRecord(ws.handoff, ws.stream);
+        if (status != cudaSuccess) return status;
+        status = cudaStreamWaitEvent(stream, ws.handoff, 0);
+        if (status != cudaSuccess) return status;
+        ws.stream = stream;
     }
-    ws.stream = stream;
     for (int t = 0; t < count && status == cudaSuccess; t += capacity) {
         const int n = std::min(capacity, count - t);
         locate<<<n, 256, 0, stream>>>(sel ? sel + (size_t) t * stride : nullptr, stride, pos + t, ratio, ws.rows);
@@ -233,12 +271,15 @@ bool end_linear(std::vector<float>& output, std::string& err) {
     const bool restore = check(cudaGetDevice(&previous));
     std::vector<double> sums, part;
     if (ok) sums.resize(p.prefix + 1);
+    bool first = true;
     for (auto& [device, ws] : devices) {
         if (!ws.rows || !check(cudaSetDevice(device))) continue;
-        if (ok && check(cudaStreamSynchronize(ws.stream))) {
+        check(cudaEventDestroy(ws.handoff));
+        if (ws.used && ok && check(cudaStreamSynchronize(ws.stream))) {
             // Merge devices in ordinal order, without copying any head rows.
-            if (&ws != &devices.begin()->second) part.resize(sums.size());
-            double* dst = part.empty() ? sums.data() : part.data();
+            if (!first) part.resize(sums.size());
+            double* dst = first ? sums.data() : part.data();
+            first = false;
             if (check(cudaMemcpy(dst, ws.mass, sums.size() * sizeof(double), cudaMemcpyDeviceToHost))) {
                 if (dst[p.prefix]) {
                     err = "Spotlight: invalid selection or non-finite attention";

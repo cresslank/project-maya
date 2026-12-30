@@ -1118,9 +1118,11 @@ curl -sS http://127.0.0.1:18992/v1/spotlight -H 'Content-Type: application/json'
 `answers.q.scores` contains one score per input item, in order. For omp 19.9 use the built-in Spotlight
 client via `tools/ds4/omp-spotlight spot --json --query 'What changed?' FILE` or
 `tools/ds4/omp-spotlight -p --model PROVIDER/ID 'Inspect the failing test'`. The wrapper targets port
-18992 for this invocation only. The chat model still sees agent messages and tool output; choose a
-separate local model for private work. Do not use `--offline` or `--no-spotlight` with a different
-provider. If ranking is unavailable mid-session, omp may show unranked output.
+18992 for this invocation only. It is not a sandbox. Even with a local `--model`, auxiliary providers
+(such as the title or step-summary model) and extensions may send content elsewhere. For private
+search use `spotlight_repo.py` directly or a fully isolated local-only agent configuration. Do not use
+`--offline` or `--no-spotlight` with a different provider. If ranking is unavailable mid-session,
+omp may show unranked output.
 
 ### Other offline 1214 adapters
 

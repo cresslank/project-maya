@@ -8,8 +8,9 @@ Usage: omp-spotlight spot [--json] [--query QUERY] [FILE]
        omp-spotlight [-p] --model PROVIDER/ID [OMP OPTIONS] [PROMPT]
 
 Use Maya Spotlight on 127.0.0.1:18992 for this invocation only.
-Agent prompts and tool results still go to the model you select. Choose a
-local provider for private data. This is not a sandbox or offline mode.
+Only ranking is local. Chat, auxiliary models and extensions may send content
+elsewhere, even with a local --model. For private search use spotlight_repo.py
+directly or a fully isolated local-only agent configuration.
 EOF
 }
 

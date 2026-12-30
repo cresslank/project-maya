@@ -6231,7 +6231,7 @@ int main(int argc, char** argv) {
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
 #if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    if (o.spotlight_worker) return maya::ds4::spotlight::worker(m);
+    if (o.spotlight_worker) return maya::ds4::spotlight::worker(m, o.gpus);
 #endif
     if (dspark_on_asked && !o.vision_only && !m.has_drafter())
         std::fprintf(stderr, "maya-ds4: warning: --dspark on, but this pack has no DSpark/DSpine2 drafter blocks "

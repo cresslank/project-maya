@@ -71,6 +71,7 @@ inline bool prepare(Model& m, const std::vector<int>& ids, uint32_t& reused, std
     // by restore(). Checkpoint zero is always the exact question boundary.
     const int cap = m.marks_cap();
     const int64_t last = boundary(n - 1);
+    if (reused && reused < n && cap > 0) m.mark();   // retain the old boundary across successive appends
     for (int64_t a = reused; a < n;) {
         int64_t end = (a / 4096 + 1) * 4096;
         for (int k : {16, 64, 256, 1024, 2048})
@@ -103,7 +104,7 @@ struct Question {
     std::vector<float> mass;
 };
 
-inline int score(Model& m, uint32_t context) {
+inline int score(Model& m, uint32_t context, const std::vector<int>& gpus) {
     uint32_t prefix, count;
     float weights[40 * 64];
     if (!read(&prefix, 4) || !read(&count, 4) || prefix < 2 || prefix >= context || count == 0 || count > 32)
@@ -127,7 +128,7 @@ inline int score(Model& m, uint32_t context) {
     uint32_t reused;
     if (!prepare(m, ids, reused, err)) return fail(err);
     for (auto& q : questions) {
-        if (!begin_linear(prefix, q.skip, q.count, weights, err)) return fail(err);
+        if (!begin_linear(prefix, q.skip, q.count, weights, err, gpus)) return fail(err);
         const bool fed = m.feed(q.ids.data(), (int) q.ids.size(), 0, err);
         std::string capture_err;
         const bool captured = end_linear(q.mass, capture_err);
@@ -173,7 +174,7 @@ inline int load(Model& m, uint32_t context) {
 
 }  // namespace pipe_io
 
-inline int worker(Model& m) try {
+inline int worker(Model& m, const std::vector<int>& gpus) try {
     const uint32_t context = (uint32_t) std::min<int64_t>(m.max_context(), 1 << 20);
     if (!pipe_io::write("RDY1", 4)) return 1;
     while (std::fflush(stdout) == 0) {
@@ -182,7 +183,7 @@ inline int worker(Model& m) try {
         if (!got && std::feof(stdin)) return 0;
         if (got != 4) return pipe_io::fail("truncated command");
         if (!std::memcmp(op, "SCR1", 4)) {
-            if (pipe_io::score(m, context)) return 1;
+            if (pipe_io::score(m, context, gpus)) return 1;
         } else if (!std::memcmp(op, "SAV1", 4)) {
             if (pipe_io::save(m)) return 1;
         } else if (!std::memcmp(op, "LOD1", 4)) {

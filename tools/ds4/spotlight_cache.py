@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 import stat
 import struct
 
@@ -114,17 +113,28 @@ class Snapshots:
             load(n, size, f)
             return True
 
+    def _owned(self, name):
+        if not self._existing(name):
+            return False
+        old = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        with os.fdopen(old, 'rb') as f:
+            st = os.fstat(old)
+            if (not _private(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
+                    f.read(len(MAGIC)) != MAGIC or
+                    not os.path.samestat(st, os.stat(name, dir_fd=self.fd, follow_symlinks=False))):
+                raise OSError('refusing to overwrite an unknown cache file')
+        return True
+
     def publish(self, key, n, size, read):
         if not 2 <= n < 1048576 or not 0 < size <= MAX_SLOT:
             raise ValueError('invalid native snapshot dimensions')
         name = self._name(key)
-        # Even in a private cache directory, never replace an unrelated file.
-        if self._existing(name):
-            old = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
-            with os.fdopen(old, 'rb') as f:
-                if f.read(len(MAGIC)) != MAGIC:
-                    raise OSError('refusing to overwrite an unknown cache file')
-        tmp = '.spotlight-' + secrets.token_hex(16)
+        self._owned(name)
+        # One writer owns the directory lock. A crash may leave at most
+        # one incomplete slot; never read it as a committed snapshot.
+        tmp = '.spotlight.pending'
+        if self._owned(tmp):
+            os.unlink(tmp, dir_fd=self.fd)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
         try:
             with os.fdopen(fd, 'wb') as f:

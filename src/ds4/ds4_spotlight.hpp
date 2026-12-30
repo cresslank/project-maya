@@ -20,7 +20,8 @@ inline Probe* active = nullptr;
 // Prefill exactly skip + query new tokens against the resident prefix. Pair
 // every successful begin with end, including on prefill failure. The result
 // is the uncalibrated sum over 40x64 heads, averaged over query rows.
-bool begin_linear(int prefix, int skip, int query, const float* weights, std::string& err);
+bool begin_linear(int prefix, int skip, int query, const float* weights, std::string& err,
+                  const std::vector<int>& gpus = {});
 bool end_linear(std::vector<float>& output, std::string& err);
 
 inline bool begin(const char* path, const std::vector<int>& ids, std::string& err) {
