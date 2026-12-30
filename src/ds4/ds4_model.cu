@@ -974,7 +974,9 @@ struct Chunk {
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *bounds = nullptr, *row_tok = nullptr, *pos = nullptr;
     float* row_w = nullptr;
     uint8_t* eg_rows = nullptr;
-    int* bounds_pin = nullptr;   // pinned: the sort's bounds, read back
+    static constexpr int kBounds = 4096;
+    int* bounds_pin = nullptr;   // pinned: sort bounds, then optional warm-up picks
+    bool route_pipe_reported = false;
     // the CPU lane's experts streamed in: ring_n VRAM slots of ring_stride bytes in ring_parts (<= kParts) parts,
     // a batch a part, ring_parts batches in flight on the copy stream (filled / freed: each part's last copy, last use)
     static constexpr int kParts = 8;
@@ -1001,6 +1003,8 @@ struct Chunk {
     bool fat_off = false;
     // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), two in flight (slot = chunk % 2), each
     // with its flag, and the next group's members' acknowledgements [slot][member] (32 apart)
+    static constexpr int kHandFlags = 8;
+    bool hand_pipe_reported = false;
     uint8_t* hand[2] = {nullptr, nullptr};
     unsigned* hand_flag[2] = {nullptr, nullptr};
     unsigned* hand_ack = nullptr;
@@ -9080,7 +9084,7 @@ struct Model::Impl {
             return e == nullptr || std::atoi(e) != 0;
         }();
         if (part & 1) {
-            put(c.bounds, 4096), put(c.w16, c.w16_elems);
+            put(c.bounds, Chunk::kBounds), put(c.w16, c.w16_elems);
             if (!alias_on) {
                 put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
                 put(c.oa16, A * OG * g.o_lora), put(c.iq, (size_t) c.AIM * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
@@ -9505,7 +9509,7 @@ struct Model::Impl {
                 lay_chunk(c, chunk, c.own, part);
                 c.room = c.own;
             }
-            if (!halloc(c.bounds_pin, 4096, err)) return false;
+            if (!halloc(c.bounds_pin, Chunk::kBounds, err)) return false;
             if (stride > 0) {   // slots in kParts batches: by this device's link (ring_slots, #609), or DS4_RING_MB
                 // (DS4_RING_MB=auto, opt-in until measured: from this device's VRAM room for experts, what is free now
                 // less --reserve-mib - 64 MB a GB of it, 400 to 1200 MB: the deeper ring lets a prompt queue more of
@@ -9589,7 +9593,8 @@ struct Model::Impl {
             // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
             const bool hands = d.mi == 0 && groups.size() > 1;
             for (int sl = 0; sl < 2; ++sl) {
-                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], (size_t) 8 * 32, err))) return false;
+                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) ||
+                              !hmap(c.hand_flag[sl], (size_t) Chunk::kHandFlags * 32, err))) return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
                 if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (ehd + ehd / 32), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
@@ -32231,6 +32236,18 @@ struct Model::Impl {
         return true;
     }
 
+    bool flow_prefill_pipe() const {
+#if defined(MAYA_DS4_HAS_SM120A)
+        static const bool enabled = [] {
+            const char* v = std::getenv("DS4_FLOW_PREFILL_PIPE");
+            return !v || std::atoi(v) != 0;
+        }();
+        return enabled && front_only && o.repeatable && chunk_par();
+#else
+        return false;
+#endif
+    }
+
     // layer L0 for a chunk of T tokens at p0 as group member mi: layer()'s arithmetic over the chunk's rows (the
     // projections as GEMMs, the attention and the indexer in slabs, the routed experts as sorted rows: the VRAM ones in
     // place, the CPU lane's streamed in batches).  kv_only (a long prompt's first pass, Run::stop): only what the layers
@@ -33566,6 +33583,11 @@ struct Model::Impl {
         std::vector<char> rh_vt;
         unsigned rh_sq = 0;
         bool hp_ran = false;
+        // The two branches consume the same normalized rows. Only route, sort
+        // and readback can run beside the shared expert: its sg aliases the
+        // routed experts' h16, so their GEMMs must stay on the main stream.
+        cudaStream_t route_stream = s;
+        int* warm_pin = nullptr;
         if (do_am_ov) {
             // Overlap Attention Slabs 2..N-1 AR on c.ar_s with MoE front [0, am_t_ready) hc_mix + hc_split +
             // router + route + shared expert on s! c.ar_own_free[1] guarantees Slabs 0..1 ArHcFused completed.
@@ -33794,6 +33816,18 @@ struct Model::Impl {
             CK(cudaEventRecord(cp.x16_ev[xsl][mi], c.ar_aux.s2));
             cp.sync.x16_rec_seq[xsl][mi].store(lseq, std::memory_order_release);
         }
+        if (flow_prefill_pipe() && part_link() && c.flow && !c.lm && nm == 1 &&
+            l.lay.fmt == gg::kFmtMXFP4 && xsum && !gate_blas && !moe_slab_on && !cpu_ok && !hpp && !rhp &&
+            c.ar_s && c.ar_go && c.ev_bounds && n_vs + 1 + kWarmRows * kPicks <= Chunk::kBounds) {
+            route_stream = c.ar_s;
+            CK(cudaEventRecord(c.ar_go, s));
+            CK(cudaStreamWaitEvent(route_stream, c.ar_go, 0));
+            if (wp.k + 1 == (int) c.fl_T.size()) warm_pin = c.bounds_pin + n_vs + 1;
+            if (o.verbose && !c.route_pipe_reported) {
+                std::fprintf(stderr, "ds4: CUDA%d pipelined prompt routing alongside the shared expert (DS4_FLOW_PREFILL_PIPE)\n", d.id);
+                c.route_pipe_reported = true;
+            }
+        }
         bool gate_done = false;
 #if defined(MAYA_USE_HIP)
         if (gate_gemm_on() && T >= kPromptFastMinT &&
@@ -33829,22 +33863,22 @@ struct Model::Impl {
             }
         }
         if (!gate_done) {
-            gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+            gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, route_stream);   // (F32 x: the token path's bits)
         }
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
             VlBits vb;
             const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
-                  c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
+                  c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, route_stream, l.gate_bias_vl, vl ? &vb : nullptr);
         }
         if (hpp && !side && !hp_ensure(*stage, d, c.C, err)) return false;
         if (l.n_exp <= 512) {
             VsPack512 vp{};
             std::memcpy(vp.v, l.vs_pin, (size_t) l.n_exp * 4);
-            write_vs512_kernel<<<1, 256, 0, s>>>(l.vs_dev, vp, l.n_exp);
+            write_vs512_kernel<<<1, 256, 0, route_stream>>>(l.vs_dev, vp, l.n_exp);
         } else {
-            CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
+            CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, route_stream));
         }
         if (moe_slab_on) {
             for (int si = 0; si < n_msl; ++si) {
@@ -33855,13 +33889,18 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) n_msl * (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         } else {
-            moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s, c.rw, c.row_w);
+            moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, route_stream, c.rw, c.row_w);
             if (side) {
                 CK(cudaEventRecord(d.ol_q, s));
                 CK(cudaStreamWaitEvent(d.st2, d.ol_q, 0));
             }
-            const cudaStream_t to_host = side ? d.st2 : s;
+            const cudaStream_t to_host = side ? d.st2 : route_stream;
             CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, to_host));
+            if (warm_pin) {
+                const int w = std::min(T, kWarmRows);
+                CK(cudaMemcpyAsync(warm_pin, c.ridx + (size_t) (T - w) * kPicks, (size_t) w * kPicks * sizeof(int),
+                                   cudaMemcpyDeviceToHost, route_stream));
+            }
             if (hpp) {
                 HelperPrompt& hp = *stage;
                 if (!side) {
@@ -33879,7 +33918,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(cp.ridx_host[xsl], c.ridx, (size_t) T * kPicks * sizeof(int), cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(cp.rw_host[xsl], c.rw, (size_t) T * kPicks * sizeof(float), cudaMemcpyDeviceToHost, s));
         }
-        if (c.ev_bounds != nullptr) CK(cudaEventRecord(c.ev_bounds, s));
+        if (c.ev_bounds != nullptr) CK(cudaEventRecord(c.ev_bounds, route_stream));
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)
         if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
         // the shared expert into acc while the host waits for the bounds
@@ -33921,6 +33960,8 @@ struct Model::Impl {
                 if (!flow_pump(c, err)) return false;
                 std::this_thread::yield();
             }
+        // Join before consuming either the pinned rows or the device sort.
+        // The run's abort path drains both s and ar_s on an earlier failure.
         if (c.ev_bounds != nullptr) CK(cudaEventSynchronize(c.ev_bounds));
         else CK(cudaStreamSynchronize(s));
         if (chunk_sig.is_aborted()) {
@@ -33975,8 +34016,9 @@ struct Model::Impl {
             if (c.flow && wp.k + 1 == (int) c.fl_T.size()) {   // (a run's last chunk: its last rows' picks, warm_after)
                 const int w = std::min(T, kWarmRows);
                 L0.last_picks.resize((size_t) w * kPicks);
-                CK(cudaMemcpy(L0.last_picks.data(), c.ridx + (size_t) (T - w) * kPicks, L0.last_picks.size() * 4,
-                              cudaMemcpyDeviceToHost));
+                if (warm_pin) std::copy_n(warm_pin, L0.last_picks.size(), L0.last_picks.data());
+                else CK(cudaMemcpy(L0.last_picks.data(), c.ridx + (size_t) (T - w) * kPicks,
+                                   L0.last_picks.size() * sizeof(int), cudaMemcpyDeviceToHost));
             }
         }
         if (c.flow) {
@@ -34364,6 +34406,10 @@ struct Model::Impl {
         std::vector<int64_t> p0;
         std::vector<int> T;
         std::vector<unsigned> seq;
+        // Both workers must use the same flag generation and row ranges,
+        // even if the link fails mid-run. This cuts copies, never compute.
+        bool fine_hand = false;
+        int hand_slices(int rows) const { return fine_hand && rows >= 2048 ? Chunk::kHandFlags : 4; }
         // the positions whose states before them the layers keep, in order, each into the layers' snapshot set of its
         // index: feed_marks' restore points inside the run, then feed_mark's position before the run's last row
         std::vector<int64_t> snap_pos;
@@ -35330,15 +35376,16 @@ struct Model::Impl {
                             }
                         } else if (hand_shard) {
                             if (nprev == 1 && hrows >= 256) {
-                                // Receive 4 pipelined slices so single-GPU sender D2H overlaps with receiver H2D.
+                                // H2D can consume each finished D2H slice; acknowledge only the whole hand-off.
                                 const uint8_t* hbase = a.hand[slot];
                                 const int nbuf = hcand ? 4 : 3;
-                                for (int seg = 0; seg < 4; ++seg) {
+                                const int slices = run.hand_slices(hrows);
+                                for (int seg = 0; seg < slices; ++seg) {
                                     unsigned* fp = a.hand_flag[slot] + (size_t) seg * 32;
                                     if (!ly_wait_flags(di, s, fp, 1, 32, wp.win, err)) return false;
                                     wait_flags_dma(fp, 1, 32, wp.win, s);
-                                    const int s0 = (int) ((int64_t) seg * hrows / 4);
-                                    const int s1 = (int) ((int64_t) (seg + 1) * hrows / 4);
+                                    const int s0 = (int) ((int64_t) seg * hrows / slices);
+                                    const int s1 = (int) ((int64_t) (seg + 1) * hrows / slices);
                                     const int sn = s1 - s0;
                                     if (sn <= 0) continue;
                                     void* dv[4] = {(uint8_t*) c.h + (size_t) (hr0 + s0) * hr,
@@ -35529,9 +35576,15 @@ struct Model::Impl {
                                 wait_flags_dma(ap, nnext, 32, wp.win - 2, s);
                             }
                             if (L0.nm == 1 && hrows >= 256) {
-                                for (int seg = 0; seg < 4; ++seg) {
-                                    const int s0 = (int) ((int64_t) seg * hrows / 4);
-                                    const int s1 = (int) ((int64_t) (seg + 1) * hrows / 4);
+                                const int slices = run.hand_slices(hrows);
+                                if (slices == Chunk::kHandFlags && o.verbose && !c.hand_pipe_reported) {
+                                    std::fprintf(stderr, "ds4: CUDA%d pipelined local hand-off: %d rows in %d slices\n",
+                                                 d.id, hrows, slices);
+                                    c.hand_pipe_reported = true;
+                                }
+                                for (int seg = 0; seg < slices; ++seg) {
+                                    const int s0 = (int) ((int64_t) seg * hrows / slices);
+                                    const int s1 = (int) ((int64_t) (seg + 1) * hrows / slices);
                                     const int sn = s1 - s0;
                                     if (sn > 0) {
                                         const void* dv[4] = {(const uint8_t*) c.h + (size_t) (hr0 + s0) * hr,
@@ -38421,6 +38474,8 @@ struct Model::Impl {
         }
         clear_need_chunk_reset();
         const bool part_run = part_link();
+        // Staged YOCO hand-offs have their own four-segment prefetch protocol.
+        run.fine_hand = part_run && !yc_active && !lm && flow_prefill_pipe();
         bool halting = false, stopping = false;
         run_yields = yield_to != nullptr && !lm && !logits_all && !part_run;
         ly_setup(lm || logits_all || part_run || part_srv || yc_active);

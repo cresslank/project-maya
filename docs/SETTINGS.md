@@ -1261,6 +1261,7 @@ done with a prompt run (50 ms, the progress line keeps its 50 ms).
 | `DS4_TURN_TRACE` | off | `1`: a line a request with the engine's clock marks |
 | `DS4_FLOW_TRACE` | off | `1`: time chunked DeepSeek expert streaming on each GPU. Use on both hosts with `MAYA_MIXED_TRACE=1` for pool runs. Diagnostic only; leave off when comparing speed. |
 | `DS4_FLOW_RESIDENT_FIRST` | off | `1`: run resident experts while streamed experts are still arriving. Applies to chunk-parallel `--repeatable` MXFP4 prompt work with fixed-point sums, one device per layer and no remote expert helper. |
+| `DS4_FLOW_PREFILL_PIPE` | on | On SM120A-enabled builds, a `--repeatable` pool front with fixed-point expert sums pipelines large local GPU transfers in eight slices. For MXFP4 flow layers with one device, the standard router and no helpers, routing and readback overlap the shared expert. Neither changes the prompt chunks or expert batches. `0`: use the previous four slices and serial routing. |
 | `DS4_RUN_POLL_MS` | 50 | 1-50: how often the engine looks whether a prompt run's GPUs are done |
 
 Each `ds4 flow:` record covers one device and chunk (`p0`, `rows`). `input_ms` runs from the previous chunk's
