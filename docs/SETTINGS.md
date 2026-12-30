@@ -1029,8 +1029,9 @@ downloads a model. Use local snapshots of the indicated revisions; the converter
 
 For one prompt on CUDA, use `maya-ds4 --pack PACK --ids @ids.txt --tp 1 --threads on --vision off
 --dspark none --suffix-draft 0 --repeatable --window 2048 --prefill-chunk 2048 --n 256`. Use one probe
-at a time, not `--serve`, prompt reuse, graphs, remote workers, or images. Put the following settings before
-the command. Omit them for the control. Token positions include BOS, chat markers and any instructions.
+at a time, not `--serve`, prompt reuse, graphs, remote workers, expert helpers, images or a static overlay.
+Put the following settings before the command. For the Authority control use `none` with the same adapter
+to keep the chunked prefill path identical. Token positions include BOS, chat markers and any instructions.
 
 | Setting | Default | Effect |
 | --- | --- | --- |

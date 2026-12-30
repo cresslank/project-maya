@@ -6083,6 +6083,7 @@ int main(int argc, char** argv) {
             !images.empty() || !prof_run.empty() || !spec_eval_path.empty() || sampler_n || graphs_check ||
             multi_check || yield_check || ragged_check || parts_check || marks_check || part_port ||
             !o.remote_part.empty() || o.part_from || o.seqs != 1 || o.tp != 1 || !o.threads ||
+            ds4_env("DS4_RHELPER") || ds4_env("DS4_RHELPER_SERVE") ||
             !o.ablate.empty() || o.experts || o.dspark || suffix_draft || o.vision ||
             (graphs && std::atoi(graphs)) || std::getenv("DS4_BENCH_REPEAT") ||
             (authority && o.prefill_chunk == 0)) {

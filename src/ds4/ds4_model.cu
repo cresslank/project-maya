@@ -6244,11 +6244,11 @@ struct Model::Impl {
         if (lt_store == nullptr) lt_store = std::getenv("DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "MAYA_DS4_LT_STORE");
         g.from(pk);
-        if (std::getenv("MAYA_DS4_SPOTLIGHT") || std::getenv("MAYA_DS4_AUTHORITY")) {
-            const auto name = pk.kv.find("model_name");
-            if (name == pk.kv.end() || name->second != "DeepSeek-V4.1-Flash-1214" ||
+        if (std::getenv("MAYA_DS4_SPOTLIGHT") || std::getenv("MAYA_DS4_AUTHORITY") ||
+            std::getenv("MAYA_DS4_DOMAIN")) {
+            if (pk.kv.count("overlay") || pk.str("model_name") != "DeepSeek-V4.1-Flash-1214" ||
                 g.nl != 40 || g.heads != 64 || g.dim != 5120 || g.hd != 512 || g.win != 128 || !pk.gguf) {
-                err = "attention and span probes require a DeepSeek-V4.1-Flash-1214 GGUF pack";
+                err = "sidecar probes require an unmodified DeepSeek-V4.1-Flash-1214 GGUF pack";
                 return false;
             }
         }
