@@ -35,11 +35,12 @@ class SnapshotsTest(unittest.TestCase):
             cache.publish(self.key, 80, 4, io.BytesIO(b'good').read)
             committed, = self.root.iterdir()
             pending = self.root / '.spotlight.pending'
-            pending.touch(mode=0o600)
-            pending.write_bytes(committed.read_bytes()[:24])
-            with self.assertRaises(OSError):
-                cache.publish(self.key, 85, 7, io.BytesIO(b'cut').read)
-            self.assertFalse(pending.exists())
+            for partial in (b'', b'MAY', committed.read_bytes()[:24]):
+                pending.touch(mode=0o600)
+                pending.write_bytes(partial)
+                with self.assertRaises(OSError):
+                    cache.publish(self.key, 85, 7, io.BytesIO(b'cut').read)
+                self.assertFalse(pending.exists())
             with self.assertRaises(BlockingIOError):
                 Snapshots(self.root, 1, self.model)
         finally:

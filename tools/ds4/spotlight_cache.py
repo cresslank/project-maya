@@ -13,6 +13,7 @@ import struct
 HEADER = struct.Struct('<8s32s32sIQ')
 MAGIC = b'MAYASPK1'
 MAX_SLOT = 4 << 30
+PENDING = '.spotlight.pending'
 BLOCK = 1 << 20
 
 
@@ -119,8 +120,11 @@ class Snapshots:
         old = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         with os.fdopen(old, 'rb') as f:
             st = os.fstat(old)
-            if (not _private(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
-                    f.read(len(MAGIC)) != MAGIC or
+            # A crash between O_EXCL and the first buffered write leaves an
+            # empty staging file. Only this reserved name may have a partial magic.
+            magic = f.read(len(MAGIC))
+            known = MAGIC.startswith(magic) if name == PENDING else magic == MAGIC
+            if (not _private(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not known or
                     not os.path.samestat(st, os.stat(name, dir_fd=self.fd, follow_symlinks=False))):
                 raise OSError('refusing to overwrite an unknown cache file')
         return True
@@ -132,7 +136,7 @@ class Snapshots:
         self._owned(name)
         # One writer owns the directory lock. A crash may leave at most
         # one incomplete slot; never read it as a committed snapshot.
-        tmp = '.spotlight.pending'
+        tmp = PENDING
         if self._owned(tmp):
             os.unlink(tmp, dir_fd=self.fd)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)

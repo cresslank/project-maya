@@ -6087,6 +6087,16 @@ int main(int argc, char** argv) {
         return 2;
 #else
         const char* graphs = ds4_env("MAYA_DS4_GRAPHS");
+        if (o.spotlight_worker) {
+            // Linear reduction has one submitting thread per CUDA ordinal.
+            std::unordered_set<int> devices;
+            for (int gpu : o.gpus) {
+                if (gpu < 0 || !devices.insert(gpu).second) {
+                    std::fprintf(stderr, "maya-ds4: --spotlight-worker requires distinct GPU ordinals\n");
+                    return 2;
+                }
+            }
+        }
         if ((spotlight != nullptr) + (domain != nullptr) + (authority != nullptr) + o.spotlight_worker != 1 ||
             (authority != nullptr) != (spans != nullptr) || (spans && !*spans) ||
             (domain && !*domain) || (spotlight && (!*spotlight || n != 0)) || (authority && !*authority) ||
