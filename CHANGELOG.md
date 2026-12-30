@@ -8,6 +8,7 @@ only what changed and starts; the model is not downloaded again.
 
 ### DeepSeek (`maya-ds4`)
 
+- Spotlight keeps answering queries when a disk snapshot cannot be saved, and reads the source again when a cache slot is unavailable.
 - Spotlight now ranks lines with the learned linear readout by default (`--pooling peak` retains the old heuristic). The optional Linux CUDA [local service](docs/SETTINGS.md#resident-spotlight-and-repository-search) scores multiple questions together, reuses unchanged repository prefixes across edits and restarts, and works with omp's native Spotlight client.
 - Compare 1214 weight overlays without rewriting the original model. CUDA `--ids` runs can also try a domain-gated text adapter or mark untrusted prompt spans. See [offline sidecar experiments](docs/SETTINGS.md#deepseek-offline-1214-sidecar-experiments).
 - `DS4_FLOW_TRACE=1` reports per-GPU prompt input delays and the time streamed experts held up computation.

@@ -1,4 +1,5 @@
 """Private, bounded DS4 source snapshots. No client-supplied file names."""
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -15,6 +16,10 @@ MAGIC = b'MAYASPK1'
 MAX_SLOT = 4 << 30
 PENDING = '.spotlight.pending'
 BLOCK = 1 << 20
+
+
+class UnsafeEntry(ValueError):
+    """A runtime slot is not a private, single-link regular file."""
 
 
 def _private(st):
@@ -80,7 +85,7 @@ class Snapshots:
         except FileNotFoundError:
             return False
         if not _private(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise ValueError('unsafe cache entry')
+            raise UnsafeEntry('unsafe cache entry')
         return True
 
     def restore(self, key, load):
@@ -91,7 +96,7 @@ class Snapshots:
         with os.fdopen(fd, 'rb') as f:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or not _private(st) or st.st_nlink != 1:
-                raise ValueError('unsafe cache file')
+                raise UnsafeEntry('unsafe cache file')
             header = f.read(HEADER.size)
             if len(header) != HEADER.size:
                 return False
@@ -129,19 +134,25 @@ class Snapshots:
                 raise OSError('refusing to overwrite an unknown cache file')
         return True
 
+    def check_target(self, key):
+        """Reject unsafe slots before asking the engine to serialize a prefix."""
+        self._owned(self._name(key))
+        self._owned(PENDING)
+
     def publish(self, key, n, size, read):
         if not 2 <= n < 1048576 or not 0 < size <= MAX_SLOT:
             raise ValueError('invalid native snapshot dimensions')
         name = self._name(key)
-        self._owned(name)
         # One writer owns the directory lock. A crash may leave at most
         # one incomplete slot; never read it as a committed snapshot.
         tmp = PENDING
         if self._owned(tmp):
             os.unlink(tmp, dir_fd=self.fd)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
+        staged = None
         try:
             with os.fdopen(fd, 'wb') as f:
+                staged = os.fstat(fd)
                 header = HEADER.pack(MAGIC, self.model, key, n, size)
                 f.write(header)
                 h = hashlib.sha256(header)
@@ -155,8 +166,17 @@ class Snapshots:
                 f.write(h.digest())
                 f.flush()
                 os.fsync(f.fileno())
+            # Serialization can take seconds. Never commit a staging file
+            # that was swapped out, or overwrite an unrelated destination.
+            current = os.stat(tmp, dir_fd=self.fd, follow_symlinks=False)
+            if not os.path.samestat(staged, current) or not _private(current) or current.st_nlink != 1:
+                raise UnsafeEntry('cache staging file changed')
+            self._owned(name)
             os.replace(tmp, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
         except BaseException:
-            os.unlink(tmp, dir_fd=self.fd)
+            # Preserve the original failure, especially a broken native pipe.
+            with contextlib.suppress(OSError):
+                if staged and os.path.samestat(staged, os.stat(tmp, dir_fd=self.fd, follow_symlinks=False)):
+                    os.unlink(tmp, dir_fd=self.fd)
             raise
         os.fsync(self.fd)
