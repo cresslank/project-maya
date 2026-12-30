@@ -1,5 +1,6 @@
 """A code token's attention must stay with the source bytes it covers."""
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -107,6 +108,17 @@ class LineAttribution(unittest.TestCase):
             prompt.write_bytes(prompt.read_bytes().replace(b'find', b'lost'))
             with self.assertRaisesRegex(ValueError, 'metadata changed'):
                 score(args)
+            if os.name == "posix":
+                other = base / 'other'
+                (other / 'sub').mkdir(parents=True)
+                (other / 'b.py').write_text('different file')
+                (base / 'link').symlink_to(other / 'sub')
+                (base / 'alias.py').symlink_to(b)
+                args.out = base / 'ambiguous'
+                for path in (base / 'link' / '..' / 'b.py', a.parent / '..' / 'alias.py'):
+                    args.code = [path]
+                    with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'symlink'):
+                        prepare(args)
 
     def test_untrusted_source(self):
         with TemporaryDirectory() as directory:

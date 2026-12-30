@@ -87,7 +87,15 @@ def prepare(args):
     separator = tok.encode("\n\nQuery:\n")
     ids = [tok.special_ids["bos"]]
     budget = MAX_TOKENS - len(separator) - len(query)
-    paths = [Path(os.path.abspath(p)) for p in args.code]
+    paths = []
+    for path in args.code:
+        # Resolving "link/.." can leave a different directory than removing
+        # both components. Check the original path before normalizing labels.
+        if ".." in path.parts:
+            if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+                raise ValueError(f"symlink in source path: {path}")
+            path = path.resolve(strict=True)
+        paths.append(path.absolute())
     if len(set(paths)) != len(paths):
         raise ValueError("duplicate source path")
     root = Path(os.path.commonpath([p.parent for p in paths]))
