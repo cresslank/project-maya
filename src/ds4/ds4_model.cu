@@ -137,6 +137,11 @@
 #include <tuple>
 #include <thread>
 #include <unordered_map>
+#include "ds4_domain.cuh"
+#include "ds4_authority.cuh"
+#if !defined(MAYA_USE_HIP)
+#include "ds4_spotlight.cuh"
+#endif
 
 #if defined(_MSC_VER)
 #define strtok_r strtok_s
@@ -1306,6 +1311,7 @@ struct Layer {
     uint16_t* i_wproj = nullptr;
     GateW gate_w;   // the router's weights: F32, or the pack's BF16 as it is (DeepSeek's inference computes the gate in
                     // F32: the kernels widen BF16 exactly, the same sums - gate())
+    domain::Weights* domain_w = nullptr;
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
     float *c_kv = nullptr, *c_score = nullptr;  // the compressor's partial group (ratio > 1)
     // a run of chunks' states on the way (feed_mark, feed_marks): the ring and the partial group as they were before a
@@ -1754,6 +1760,7 @@ struct Model::Impl {
     std::vector<uint8_t> abl_on;
     int sq_pt = 0;
     Pack pk;
+    std::unique_ptr<domain::Weights[]> domain_host;
     Geo g;
     std::vector<Dev> devs;
     std::vector<Layer> L;
@@ -6237,6 +6244,15 @@ struct Model::Impl {
         if (lt_store == nullptr) lt_store = std::getenv("DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "MAYA_DS4_LT_STORE");
         g.from(pk);
+        if (std::getenv("MAYA_DS4_SPOTLIGHT") || std::getenv("MAYA_DS4_AUTHORITY") ||
+            std::getenv("MAYA_DS4_DOMAIN")) {
+            if (pk.kv.count("overlay") || pk.str("model_name") != "DeepSeek-V4.1-Flash-1214" ||
+                g.nl != 40 || g.heads != 64 || g.dim != 5120 || g.hd != 512 || g.win != 128 || !pk.gguf) {
+                err = "sidecar probes require an unmodified DeepSeek-V4.1-Flash-1214 GGUF pack";
+                return false;
+            }
+        }
+        if (!domain::load(pk, g, domain_host, err)) return false;
         if (!o.dspark) g.n_mtp = 0;
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = o.pack + "/ds4.txt: incomplete geometry";
@@ -7953,6 +7969,7 @@ struct Model::Impl {
                     if (!load_dense((int) di, e)) errs[di] = e;
                 });
             for (auto& t : th) t.join();
+            domain_host.reset();
             for (auto& e : errs)
                 if (!e.empty()) {
                     err = e;
@@ -12090,6 +12107,11 @@ struct Model::Impl {
                 CK(cudaMemcpy(pbf16, b16.data(), b16.size() * 2, cudaMemcpyHostToDevice));
                 return true;
             };
+            if (domain_host && !l.mtp && l.il >= domain::first) {
+                if (!dalloc(d, l.domain_w, 1, err, acct, DeviceInit::uninitialized)) return false;
+                CK(cudaMemcpy(l.domain_w, &domain_host[l.il - domain::first], sizeof(domain::Weights), cudaMemcpyHostToDevice));
+                l.gate_bias = l.domain_w->gate_bias;
+            }
             bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) &&
                       (l.ahn == 0 || mat(d, A + "wq_b", l.wq_b, err, &sp, ha, na, true)) &&
                       mat(d, A + "wkv", l.wkv, err, acct) &&
@@ -12104,7 +12126,7 @@ struct Model::Impl {
                       f32(d, P + "hc_ffn_scale", l.hcf_scale, err, acct) &&
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
                       gate(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
-                      f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
+                      (l.domain_w || f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp)) &&
                       (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
                       mat(d, P + "ffn.shared_experts.w1", l.s1, err, &sp, mi, nm, true, l.tp_rot, sr0, l.ffn) &&
@@ -32262,6 +32284,13 @@ struct Model::Impl {
         prof_mark(d, 0, true);
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
+        const bool auth = authority::active();
+        if (auth && !authority::check_chunk(l.il, p0, T, nm == 1 && !kv_only && !ragged.active && !l.mtp &&
+                                            D == 5120 && HD == 512 && g.q_lora == 1280 && OG * g.o_lora == 8192 &&
+                                            FF == 2304, c.w16_elems, err)) return false;
+        auto span_lora = [&](authority::Projection proj, const uint16_t* x, float* y, int offset, int rows) {
+            return authority::apply(l.il, proj, p0 + offset, rows, x, y, c.w16, s, err);
+        };
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         auto sync_prev_moe = [&]() -> bool {
@@ -32565,6 +32594,11 @@ struct Model::Impl {
                                                          || (slab_na > kAttnScratchT && !woa_contig)
 #endif
                                                         );
+#if !defined(MAYA_USE_HIP)
+            if (spotlight::active && !spotlight::capture(l.il, NHL, HD, g.win, p0 + slab_a0, slab_na, ar, c.q,
+                    c.ext, ckv, c.topk + (size_t) slab_a0 * topk_stride(), (int) topk_stride(), l.sink, s, err))
+                return false;
+#endif
             sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) slab_a0 * topk_stride(), (int) topk_stride(), ar, l.sink,
                         NHL, HD, slab_na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4,
                         slab_na > kAttnScratchT ? kAttnWmma : 0, &d.attn_scr, try_fuse_o ? &fo : nullptr,
@@ -33061,6 +33095,8 @@ struct Model::Impl {
         if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
                          !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
             return false;
+        if (auth && (!span_lora(authority::Wqa, c.x16, c.qr, 0, T) ||
+                     !span_lora(authority::Wkv, c.x16, c.kvr, 0, T))) return false;
         if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
         prof_mark(d, 4, true);
@@ -33384,6 +33420,7 @@ struct Model::Impl {
                 } else {
                     if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
                 }
+                if (auth && !span_lora(authority::Wob, c.oa16, c.acc + (size_t) a0 * D, a0, na)) return false;
                 if (!wob_f16_direct) attn_all_wob_f16 = false;
                 prof_mark(d, 1, true);
                 if (slab_ar) {
@@ -33935,10 +33972,13 @@ struct Model::Impl {
             if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) ||
                 !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
                 return false;
+            if (auth && (!span_lora(authority::Gate, c.x16, c.sg, 0, T) ||
+                         !span_lora(authority::Up, c.x16, c.su, 0, T))) return false;
             swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
             x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         }
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        if (auth && !span_lora(authority::Down, c.sh16, c.acc, 0, T)) return false;
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2, true);
         if (side) {
@@ -34050,6 +34090,7 @@ struct Model::Impl {
                     allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
                 }
             }
+            if (l.domain_w) domain::apply(l.domain_w, c.x, c.glog, c.acc, T, s);
             ablate(d, c.acc, T, wp, s, mi);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s, h_inv_buf, g.eps);
             c.h_inv_valid = (h_inv_buf != nullptr && H == 4);
@@ -34110,7 +34151,7 @@ struct Model::Impl {
             if (L1.grp == L0.grp && L1.eg < 0 && !L1.back && mi < L1.nm && member(L1, mi).dev == l.dev)
                 nxt_norm = member(L1, mi).attn_norm;
         }
-        const bool moe_ar_hc = ar_fuse_hc && no_ablate && acc_dump == nullptr && H == 4 && D <= 8192 && (D & 3) == 0;
+        const bool moe_ar_hc = !l.domain_w && ar_fuse_hc && no_ablate && acc_dump == nullptr && H == 4 && D <= 8192 && (D & 3) == 0;
         bool moe_hc_fused = false;
         if (moe_slab_on) {
             int max_sl_na = 0;
@@ -34332,6 +34373,7 @@ struct Model::Impl {
         }
         }
         if (!moe_hc_fused) {
+            if (l.domain_w) domain::apply(l.domain_w, c.x, c.glog, c.acc, T, s);
             ablate(d, c.acc, T, wp, s, mi);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s, h_inv_buf, g.eps,
                             nxt_norm != nullptr ? c.f_pre : nullptr, nxt_norm,
@@ -42191,6 +42233,10 @@ struct Model::Impl {
                              (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                   : T >= (attn_wmma_dec >= 2 ? 1 : 2));
         const int sp_mode = wmma_ok ? kAttnWmma : 0;
+#if !defined(MAYA_USE_HIP)
+        if (spotlight::active && !spotlight::capture(l.il, NHL, HD, g.win, p0, T, ar, q, d.ext, ckv, topk_r,
+                (int) topk_stride(), l.sink, s, err)) return false;
+#endif
         sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                     1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr);
         Finish fo;
@@ -42325,6 +42371,10 @@ struct Model::Impl {
                                            dsp2_sc.mqa_part_o, dsp2_sc.mqa_part_m, dsp2_sc.mqa_part_l, 8,
                                            o_r, s);
             } else {
+#if !defined(MAYA_USE_HIP)
+                if (spotlight::active && !spotlight::capture(l.il, NHL, HD, g.win, p0, T, ar, q, d.ext, ckv, topk_r,
+                        (int) topk_stride(), l.sink, s, err)) return false;
+#endif
                 sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                             1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr,
                             (!ttree && fin_fold) ? &fo : nullptr, &fd);
@@ -43251,7 +43301,7 @@ struct Model::Impl {
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             bool fp = false;   // (DS4_AR_POST: MoE hc_post done in the all-reduce)
             if (nm > 1) {
-                if (ar_post && !late && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
+                if (!l.domain_w && ar_post && !late && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
                     HcPost hp;
                     hp.res = d.h;
                     hp.post = d.f_post;
@@ -43275,7 +43325,7 @@ struct Model::Impl {
             }
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = fp;
-            if (late && late_post_on && !hs && !abl_active(d, T, wp)) {
+            if (!l.domain_w && late && late_post_on && !hs && !abl_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.f_post;
@@ -43287,6 +43337,7 @@ struct Model::Impl {
             }
             if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+            if (l.domain_w) domain::apply(l.domain_w, d.x, d.glog, d.moe_out, T, s);
             ablate(d, d.moe_out, T, wp, s, mi);
             if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
@@ -43423,6 +43474,7 @@ struct Model::Impl {
         }
         combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+        if (l.domain_w) domain::apply(l.domain_w, d.x, d.glog, d.moe_out, T, s);
         ablate(d, d.moe_out, T, wp, s, mi);
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
@@ -44812,6 +44864,18 @@ bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, i
         p.slot_held = false;
         p.state_dirty = true;
     };
+    // A token-by-token fallback would silently omit the masked projections.
+    if (authority::active()) {
+        if (p.chunk <= 0) {
+            err = "Authority requires chunked prefill";
+            return false;
+        }
+        if (!p.forward_chunks(tokens, n, logits_rows, err, -1, nullptr, 0, 0, after)) {
+            fail_invalidate();
+            return false;
+        }
+        return true;
+    }
     if (p.chunk > 0 && n >= p.chunk_min) {   // a long run - or one the flow could take, if it is the faster path here
         const double t0 = now_ms();   // (every row's logits (tests): the chunked path, which keeps them all)
         const bool ok = logits_rows > kWin || p.pick_path(n) ? p.forward_chunks(tokens, n, logits_rows, err, -1, nullptr, 0, 0, after)

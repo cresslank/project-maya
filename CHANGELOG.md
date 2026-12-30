@@ -8,6 +8,7 @@ only what changed and starts; the model is not downloaded again.
 
 ### DeepSeek (`maya-ds4`)
 
+- Compare 1214 weight overlays without rewriting the original model. CUDA `--ids` runs can also rank a short source excerpt, try a domain-gated text adapter or mark untrusted prompt spans. See [offline sidecar experiments](docs/SETTINGS.md#deepseek-offline-1214-sidecar-experiments).
 - `DS4_FLOW_TRACE=1` reports per-GPU prompt input delays and the time streamed experts held up computation.
 - `DS4_FLOW_RESIDENT_FIRST=1` lets repeatable MXFP4 prompts run resident experts before waiting for streamed ones.
 - `DS4_CHECK_LEND=1` verifies MXFP4 RAM copies and the restored GPU slots against the model files. A failed verification stops inference.

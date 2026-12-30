@@ -27,6 +27,10 @@
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
 #include "ds4_admit.hpp"
+#if !defined(MAYA_USE_HIP)
+#include "ds4_authority.hpp"
+#include "ds4_spotlight.hpp"
+#endif
 #include "ds4_bgen.hpp"
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
@@ -6060,6 +6064,37 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // A probe owns one text prompt. In particular a cached prefix must never
+    // cross a change in trust spans, and a remote worker cannot infer them.
+    const char* spotlight = std::getenv("MAYA_DS4_SPOTLIGHT");
+    const char* domain = std::getenv("MAYA_DS4_DOMAIN");
+    const char* authority = std::getenv("MAYA_DS4_AUTHORITY");
+    const char* spans = std::getenv("MAYA_DS4_AUTHORITY_SPANS");
+    if (spotlight || domain || authority || spans) {
+#if defined(MAYA_USE_HIP)
+        std::fprintf(stderr, "maya-ds4: 1214 sidecar probes require CUDA\n");
+        return 2;
+#else
+        const char* graphs = ds4_env("MAYA_DS4_GRAPHS");
+        if ((spotlight != nullptr) + (domain != nullptr) + (authority != nullptr) != 1 ||
+            (authority != nullptr) != (spans != nullptr) || (spans && !*spans) ||
+            (domain && !*domain) || (spotlight && (!*spotlight || n != 0)) || (authority && !*authority) ||
+            ids_s.empty() || serve_mode || describe || mixed_plan || !ppl.empty() || !enc_rgb.empty() ||
+            !images.empty() || !prof_run.empty() || !spec_eval_path.empty() || sampler_n || graphs_check ||
+            multi_check || yield_check || ragged_check || parts_check || marks_check || part_port ||
+            !o.remote_part.empty() || o.part_from || o.seqs != 1 || o.tp != 1 || !o.threads ||
+            ds4_env("DS4_RHELPER") || ds4_env("DS4_RHELPER_SERVE") ||
+            !o.ablate.empty() || o.experts || o.dspark || suffix_draft || o.vision ||
+            (graphs && std::atoi(graphs)) || std::getenv("DS4_BENCH_REPEAT") ||
+            (authority && o.prefill_chunk == 0)) {
+            std::fprintf(stderr, "maya-ds4: use one 1214 text probe with --ids --tp 1 --threads on --vision off "
+                                 "--dspark none --suffix-draft 0, no graphs, repetition or other modes; "
+                                 "Spotlight needs --n 0; Authority needs prompt spans and chunked prefill\n");
+            return 2;
+        }
+        o.profile_readonly = true;
+#endif
+    }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
     if (o.repeatable)
         std::fprintf(stderr, "ds4: --repeatable: expert placement pinned (no cache swaps or PCIe lane split, "
@@ -6336,6 +6371,13 @@ int main(int argc, char** argv) {
         ids_s = all;
     }
     const std::vector<int> ids = parse_ids(ids_s);
+#if !defined(MAYA_USE_HIP)
+    if ((spotlight && !maya::ds4::spotlight::begin(spotlight, ids, err)) ||
+        (authority && !maya::ds4::authority::init((int) ids.size(), err))) {
+        std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+        return 1;
+    }
+#endif
     if (!images.empty()) {   // --images: a GENI file's pictures, for the prompt's spans
         std::vector<Pic> pics;
         if (!read_pics(images, pics, err)) {
@@ -6384,6 +6426,13 @@ int main(int argc, char** argv) {
         if (df != nullptr && m.logits(lg)) std::fwrite(lg.data(), 4, lg.size(), df);
         a += (size_t) T;
     }
+#if !defined(MAYA_USE_HIP)
+    if ((spotlight && !maya::ds4::spotlight::end(err)) ||
+        (authority && !maya::ds4::authority::complete(err))) {
+        std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+        return 1;
+    }
+#endif
     m.set_images({});
     const double t1 = now_ms();
     if (prof_prompt) cudaProfilerStop();
