@@ -32,6 +32,27 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
+// Hardware eligibility only: independent of the indexer's native FP4 and PDL switches.
+inline bool sm120_device() {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+    return false;
+#else
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static thread_local int last = -1;
+    static thread_local bool supported = false;
+    if (dev != last) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            return false;
+        supported = major == 12 && minor == 0;
+        last = dev;
+    }
+    return supported;
+#endif
+}
+
 /// Whether the current device takes programmatic launches: compute capability 9.0 or later, unless DS4_PDL=0.
 /// (MAYA_DS4_IQ_ONLY: ds4_iq.cu built into another engine without the rest of maya-ds4 - maya-mm3 and its tests: their
 /// launches as before)

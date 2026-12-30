@@ -7929,6 +7929,43 @@ __global__ void moe_combine_x_kernel(long long* acc, const float* __restrict__ y
     }
     if (any) acc[(size_t) t * dim + e] += a;
 }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+namespace {
+constexpr int kCombineDim = 5120, kCombinePicks = 6;
+static_assert(kCombineDim % (4 * kThreads) == 0);
+
+// One thread gathers four columns of the same token, sharing the route and weight loads.
+// Scaling either F32 operand by 2^32 and multiplying the two are exact in F64. Round each
+// product once as above; unsigned adds preserve the fixed-point bits even across overflow.
+__global__ void moe_combine_x_vec_kernel(ulonglong2* __restrict__ acc, const float4* __restrict__ y,
+                                         const int* __restrict__ pos, const float* __restrict__ w, int r0, int r1) {
+    pdl_wait();
+    pdl_trigger();
+    const int col = blockIdx.x * kThreads + threadIdx.x, t = blockIdx.y;
+    unsigned long long a = 0, b = 0, c = 0, d = 0;
+    bool any = false;
+    #pragma unroll
+    for (int i = 0; i < kCombinePicks; ++i) {
+        const size_t pick = (size_t) t * kPicks + i;
+        const int r = pos[pick];
+        if (r < r0 || r >= r1) continue;
+        const float4 z = y[((size_t) r - (size_t) r0) * (kCombineDim / 4) + col];
+        const double scale = (double) w[pick] * 4294967296.0;
+        a += __double2ll_rn(scale * (double) z.x);
+        b += __double2ll_rn(scale * (double) z.y);
+        c += __double2ll_rn(scale * (double) z.z);
+        d += __double2ll_rn(scale * (double) z.w);
+        any = true;
+    }
+    if (any) {
+        auto* dst = acc + (size_t) t * (kCombineDim / 2) + 2 * col;
+        const ulonglong2 u = dst[0], v = dst[1];
+        dst[0] = make_ulonglong2(u.x + a, u.y + b);
+        dst[1] = make_ulonglong2(v.x + c, v.y + d);
+    }
+}
+}  // namespace
+#endif
 __global__ void moe_x_finish_kernel(float* acc, const long long* __restrict__ acc64, size_t n) {
     pdl_wait();
     pdl_trigger();
@@ -7938,8 +7975,22 @@ __global__ void moe_x_finish_kernel(float* acc, const long long* __restrict__ ac
 }
 void moe_combine_x(long long* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1,
                    int dim, cudaStream_t s) {
-    if (r1 > r0 && T > 0)
-        pdl_launch(moe_combine_x_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim);
+    if (r1 <= r0 || T <= 0) return;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    static const bool vec = [] {
+        const char* e = std::getenv("DS4_MOE_COMBINE_VEC");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (vec && k == kCombinePicks && dim == kCombineDim && (((uintptr_t) acc | (uintptr_t) y) & 15u) == 0u &&
+        sm120_device()) {
+        static const int said = std::fprintf(stderr, "ds4: SM120 prompt MoE fixed-point vector gather (DS4_MOE_COMBINE_VEC=1)\n");
+        (void) said;
+        pdl_launch(moe_combine_x_vec_kernel, dim3(kCombineDim / (4 * kThreads), T), kThreads, 0, s,
+                   reinterpret_cast<ulonglong2*>(acc), reinterpret_cast<const float4*>(y), pos, w, r0, r1);
+        return;
+    }
+#endif
+    pdl_launch(moe_combine_x_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim);
 }
 void moe_x_finish(float* acc, const long long* acc64, size_t n, cudaStream_t s) {
     if (n > 0) pdl_launch(moe_x_finish_kernel, (unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, s, acc, acc64, n);
