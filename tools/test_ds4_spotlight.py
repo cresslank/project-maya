@@ -8,8 +8,9 @@ import unittest
 
 import numpy as np
 
-from tools.ds4.spotlight import ROW, accumulate, attribution, prepare, read_layer, score, source_text
-from tools.strata_tokenizer import BYTE_TO_UNICODE
+from tools.ds4.spotlight import (ROW, accumulate, attribution, calibrated, pack_stencil,
+                                 pool_trace, prepare, read_layer, score, source_text)
+from tools.strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
 
 
 def single(source, lengths):
@@ -51,6 +52,30 @@ class LineAttribution(unittest.TestCase):
                 accumulate(rows, ratio, weights, mapping, evidence, tokens)
                 np.testing.assert_allclose(tokens, expected)
                 np.testing.assert_allclose(np.expm1(evidence), pooled)
+
+    def test_short_trace_linear_includes_compressed_keys_but_peak_does_not(self):
+        meta = dict(single("a\nb", [1, 1, 1]), ids=list(range(7)), query_start=5)
+        weights = np.zeros((3, 64), dtype=np.float32)
+        weights[2, :2] = [2, 3]
+        rows = np.zeros(2, ROW)
+        rows["position"] = -1
+        for i in range(2):
+            rows["position"][i, :6+i] = np.arange(6+i)
+        with TemporaryDirectory() as directory:
+            trace = Path(directory)
+            for layer in (0, 1):
+                rows.tofile(trace / f"{layer}.sparse")
+            rows["position"][:, 128:131] = [0, 2, 4]
+            rows["prob"][0, 0, 129] = .4  # positions 2 and 3 split across lines
+            rows["prob"][1, 0, 1] = .2
+            rows["prob"][0, 1, 3] = .2
+            rows.tofile(trace / "2.sparse")
+            _, mass, tokens = pool_trace(trace, meta, weights, "linear", show_tokens=True)
+            np.testing.assert_allclose([t["weighted_mean_attention"] for t in tokens], [.2, .2, .5])
+            np.testing.assert_allclose(mass, [.4, .5])
+            np.testing.assert_allclose(calibrated(mass, 2, -1), [1 / (1 + np.exp(.2)), .5])
+            _, peak, _ = pool_trace(trace, meta, weights, "peak")
+            np.testing.assert_allclose(peak, np.log1p(.3) * np.array([2, 3]))
 
     def test_invalid_positions_and_mass_are_rejected(self):
         with TemporaryDirectory() as directory:
@@ -131,3 +156,56 @@ class LineAttribution(unittest.TestCase):
             file.write_bytes(b'abc\xff')
             with self.assertRaises(UnicodeDecodeError):
                 source_text(file, 100)
+
+
+class StencilPacking(unittest.TestCase):
+    def setUp(self):
+        lf = BYTE_TO_UNICODE[10]
+        tokens = [BYTE_TO_UNICODE[i] for i in range(256)] + [lf * 2, lf * 4, "<｜User｜>", "<think>"]
+        self.tok = Tokenizer(tokens, [f"{lf} {lf}", f"{lf*2} {lf*2}"], [1]*258 + [3, 4],
+                             pre="deepseek3", special_ids={"bos": 0})
+
+    def test_item_intersections_and_independent_question_tails(self):
+        items = ["é\n", "", "\nα", "<think>"]
+        state = {"task": "find", "said": "a", "commands": ["b", "c"], "intent": "inspect"}
+        probes = ["why", "<think>"]
+        prefix, tails, project = pack_stencil(self.tok, state, "src", items, probes, 512)
+        self.assertEqual(prefix[:2], [0, 258])
+        self.assertNotIn(259, prefix)
+        self.assertEqual(self.tok.decode(prefix[2:]),
+                         "[Task]\nfind\n\n[Said]\na\n\n[Intent]\ninspect\n\n[Commands]\nb\nc\n\n"
+                         "[Source]\nsrc\n\n[Items]\n" + "\n".join(items))
+        self.assertEqual(len(tails), 2)
+        for probe, (skip, ids) in zip(probes, tails):
+            self.assertNotIn(259, ids)
+            self.assertEqual(self.tok.decode(ids[:skip]), "\n\n[Question]\n")
+            self.assertEqual(self.tok.decode(ids[skip:]), probe)
+        # Each two-byte code point spans two tokens. Of one four-LF token,
+        # only its first and last bytes belong to items.
+        np.testing.assert_allclose(project(np.ones(len(prefix))), [2.25, 0, 2.25, 7])
+        mass = np.zeros(len(prefix))
+        mass[[0, prefix.index(257), -1]] = [1, .8, .1]
+        np.testing.assert_allclose(project(mass), [.2, 0, .2, .1])
+        with self.assertRaises(ValueError):
+            project(np.zeros(len(prefix) - 1))
+
+    def test_blank_items_and_probe_limits(self):
+        def pack(probes, limit=512, state=None):
+            return pack_stencil(self.tok, {} if state is None else state, "", [""], probes, limit, False)
+
+        probes = ["x", "é" * 64]
+        prefix, tails, project = pack(probes)
+        self.assertEqual(self.tok.decode(prefix[1:]), "[Items]\n")
+        np.testing.assert_array_equal(project(np.ones(len(prefix))), [0])
+        skip, ids = tails[-1]
+        self.assertEqual(len(ids) - skip, 128)
+        limit = len(prefix) + len(ids)
+        self.assertEqual(pack(probes, limit)[:2], (prefix, tails))
+        with self.assertRaises(ValueError):
+            pack(probes, limit - 1)
+        for invalid in ([], [" "], ["é" * 64 + "x"], ["\ud800"], ["x", 2], "query"):
+            with self.subTest(probes=invalid), self.assertRaises(ValueError):
+                pack(invalid)
+        for invalid in ({"commands": "ls"}, {"task": 5}, {"extra": ""}):
+            with self.subTest(state=invalid), self.assertRaises(ValueError):
+                pack(probes, state=invalid)

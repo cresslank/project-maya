@@ -48,9 +48,10 @@
   },
   {
    "id": "serve-own-protocol",
-   "feature": "maya-ik2's second serve mode, its own protocol beside the server's",
+   "feature": "Dedicated engine protocols beside the chat server's (Inkling and the DeepSeek Spotlight worker)",
    "covers": [
-    "flag:ik2/--serve-ik2"
+    "flag:ik2/--serve-ik2",
+    "flag:ds4/--spotlight-worker"
    ],
    "status": "n/a: maya-qwen4moe speaks only the server's protocol (docs/qwen4moe/PROTOCOL.md)"
   },

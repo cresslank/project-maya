@@ -1059,12 +1059,72 @@ query, must fit both `--max-context` and the model limit of 1,048,576 tokens. Th
 Start with a fresh, private run directory. It stores the source, query, token IDs and attention records
 (about 6.35 MiB per query token, independent of source length). Regenerate probes made with the old format.
 
-Spotlight reads the whole prompt without prompt skipping. For prompts up to 128 tokens it scores direct
-attention only. Beyond that it also credits the compressed groups selected by each layer, dividing each
-group's probability equally among its source positions. The model does not expose a unique per-token
-contribution within a pooled group. A low score can also mean that a line was not selected. Scores are
-experimental rankings, not calibrated probabilities. Use `--uniform` at scoring time to compare the same
-trace with equally weighted heads. By default long probes return 50 lines; short probes return all lines.
+Linear scoring is the default. Average over the question tokens, sum each head's attention with its learned
+weight, attribute that mass to source lines by byte overlap, then apply the saved scale, bias and sigmoid.
+This includes compressed keys even on short prompts. A pooled pair gives each position half of its mass;
+low scores can mean a key was never selected. The calibration comes from the published head, not a fit
+on this machine. `--pooling peak` selects the previous experimental log-mean-plus-peak ranking.
+Use `--uniform` to compare equally weighted heads. Long probes return 50 lines by default.
+
+### Resident Spotlight and repository search
+
+On Linux CUDA, start a dedicated worker on idle GPUs (Python 3.11+, NumPy and regex; use Python 3.14+
+for zstd and omp). This process holds the model until stopped. It is not a chat server, does not share
+a running chat process, and never takes a path from an HTTP client. Use a trusted single-user host:
+the service binds only `127.0.0.1` and is not authenticated. Do not proxy or expose it on a network.
+
+```sh
+mkdir -m 700 "$CACHE"
+python tools/ds4/spotlight_server.py --engine build/maya-ds4 --pack "$PACK" \
+  --adapter "$HEAD" --cache-dir "$CACHE" --port 18992
+```
+
+In another terminal, give the client the current set of regular UTF-8 source files. Paths are relative
+to `--repo`; the client sends contents in stable path order, not filesystem access. Repeat the command
+after edits, additions or deletions, specifying the updated file set. Each response contains ranked
+file/line locations and token usage.
+
+```sh
+python tools/ds4/spotlight_repo.py --repo . --query 'Which changes invalidate a prefix?' \
+  --query 'Where are partial groups restored?' src/ds4/ds4_model.hpp src/ds4/ds4_spotlight_worker.hpp
+```
+
+One prefix remains live between requests. A change reuses only a checkpoint within the identical token
+prefix; the causal suffix is read again. A change near the start can require a full read. Each question
+branches independently from that prefix. `usage.cached_tokens` is the number restored or kept from an
+earlier request, not a count of tokens shared within the batch. The worker performs no decoding.
+
+Omit `--cache-dir` for memory-only reuse. A dedicated existing private directory also enables recovery
+after restart. Snapshots include source tokens and KV; protect them like the source. A single process
+locks the directory. `--cache-slots` selects 1–16 direct-mapped entries (default 4, at most 4 GiB per
+entry plus headers and space for one atomic replacement). Labels can collide and evict each other.
+Slots are validated against model files, runtime settings, prefix tokens and integrity checks; keep
+the model files immutable while running. Stop the service before retiring its cache.
+
+`GET /v1/spotlight` returns 204 when ready. Send JSON to `POST /v1/spotlight` with `items` (1–262144
+strings) and `questions` (1–32 named probes of 1–128 tokens each). The optional `state` fields (`task`,
+`commands`, `said`, `intent`) and `source` label precede the items, so keep them stable for reuse.
+`model` and `thinking` are client metadata for this fixed linear head. `chat_template: false` omits the
+user tag. Explicit `heads` triples `[layer, head, weight]` select normalized attention rather than the
+learned calibration. Identity, gzip and zstd requests have a 32 MiB limit before and after decompression.
+Concurrent scoring returns 503 when busy. `--timeout` bounds a native transaction in seconds (default
+1800); an incomplete native response terminates the worker instead of reusing uncertain state.
+
+```sh
+curl -sS http://127.0.0.1:18992/v1/spotlight -H 'Content-Type: application/json' \
+  -d '{"source":"example","items":["connect()","retry()"],"questions":{"q":{"probe":"Retry logic?"}}}'
+```
+
+`answers.q.scores` contains one score per input item, in order. For omp 19.9 use the built-in Spotlight
+client via `tools/ds4/omp-spotlight spot --json --query 'What changed?' FILE` or
+`tools/ds4/omp-spotlight -p --model PROVIDER/ID 'Inspect the failing test'`. The wrapper targets port
+18992 for this invocation only. It is not a sandbox. Even with a local `--model`, auxiliary providers
+(such as the title or step-summary model) and extensions may send content elsewhere. For private
+search use `spotlight_repo.py` directly or a fully isolated local-only agent configuration. Do not use
+`--offline` or `--no-spotlight` with a different provider. If ranking is unavailable mid-session,
+omp may show unranked output.
+
+### Other offline 1214 adapters
 
 **Convert a runtime adapter.** With NumPy, run `python tools/ds4/pack_domain.py CORE domain.bin` on
 `sidecars/001_core_v6_champion_moe4.safetensors` from

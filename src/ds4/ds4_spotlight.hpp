@@ -1,4 +1,4 @@
-// Single CLI prompt only. Each layer appends sparse records in query order.
+// One active prompt at a time: offline sparse trace or in-memory linear pooling.
 #pragma once
 
 #include <filesystem>
@@ -11,10 +11,18 @@ namespace maya::ds4::spotlight {
 struct Probe {
     std::filesystem::path dir;
     int code = 0, query = 0, total = 0;
+    int prefix = 0;  // linear mode: number of output tokens, including BOS
     int next[40] = {};
     std::string request;
 };
 inline Probe* active = nullptr;
+
+// Prefill exactly skip + query new tokens against the resident prefix. Pair
+// every successful begin with end, including on prefill failure. The result
+// is the uncalibrated sum over 40x64 heads, averaged over query rows.
+bool begin_linear(int prefix, int skip, int query, const float* weights, std::string& err,
+                  const std::vector<int>& gpus = {});
+bool end_linear(std::vector<float>& output, std::string& err);
 
 inline bool begin(const char* path, const std::vector<int>& ids, std::string& err) {
     if (active) {

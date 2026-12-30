@@ -93,6 +93,7 @@ struct Options {
     // drafter (Model::part_serve)
     std::string remote_part;
     int part_from = 0;
+    bool spotlight_worker = false;   // resident, text-only prefix scorer; never the chat protocol
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]

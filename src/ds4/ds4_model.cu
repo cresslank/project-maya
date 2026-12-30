@@ -6244,7 +6244,7 @@ struct Model::Impl {
         if (lt_store == nullptr) lt_store = std::getenv("DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "MAYA_DS4_LT_STORE");
         g.from(pk);
-        if (std::getenv("MAYA_DS4_SPOTLIGHT") || std::getenv("MAYA_DS4_AUTHORITY") ||
+        if (o.spotlight_worker || std::getenv("MAYA_DS4_SPOTLIGHT") || std::getenv("MAYA_DS4_AUTHORITY") ||
             std::getenv("MAYA_DS4_DOMAIN")) {
             if (pk.kv.count("overlay") || pk.str("model_name") != "DeepSeek-V4.1-Flash-1214" ||
                 g.nl != 40 || g.heads != 64 || g.dim != 5120 || g.hd != 512 || g.win != 128 || !pk.gguf) {
@@ -37808,7 +37808,8 @@ struct Model::Impl {
     // The settings' MAYA_DS4_PROMPT_SKIP (DS4_YOCO for tests):
     // 1 (the default) the exact skip, 2 DeepSeek's own serving's (the last 128 rows only: faster, the answers shift a
     // little), 0 off
-    static int yoco_mode() {
+    int yoco_mode() const {
+        if (o.spotlight_worker) return 0;
         static const int m = [] {
             // A Spotlight trace needs contiguous coverage of every layer across chunks.
             if (std::getenv("MAYA_DS4_SPOTLIGHT")) return 0;

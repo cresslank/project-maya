@@ -30,6 +30,9 @@
 #if !defined(MAYA_USE_HIP)
 #include "ds4_authority.hpp"
 #include "ds4_spotlight.hpp"
+#if defined(__linux__) && !defined(MAYA_USE_SYCL)
+#include "ds4_spotlight_worker.hpp"
+#endif
 #endif
 #include "ds4_bgen.hpp"
 #include "ds4_evt.hpp"
@@ -155,6 +158,7 @@ void usage() {
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT)\n"
+                 "maya-ds4 --pack ... --spotlight-worker   private CUDA scoring protocol (tools/ds4/spotlight_server.py)\n"
                  "maya-ds4 --pack <model>/maya-ds4 --pack-info [--expert-profile FILE]   the pack described: no GPU, no "
                  "weights read\n"
                  "maya-ds4 --version   the release and the commit it was built from\n"
@@ -6038,6 +6042,7 @@ int main(int argc, char** argv) {
             o.ablate_default = v == "on" || v == "1";
         }
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--spotlight-worker") o.spotlight_worker = true;
         else if (a == "--remote-part") o.remote_part = val("--remote-part");   // the pool: host:port of the part server
         else if (a == "--part-from") o.part_from = (int) num("--part-from", 1, 1000, true);   // the pool: a part's first layer
         else if (a == "--part-serve") part_port = (int) num("--part-serve", 1, 65535, true);  // the pool: serve as a part
@@ -6064,22 +6069,40 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    // A probe owns one text prompt. In particular a cached prefix must never
-    // cross a change in trust spans, and a remote worker cannot infer them.
+    // Only the dedicated worker may retain a prefix. It must never share
+    // that state with generation, trust masks, or a remote helper.
     const char* spotlight = std::getenv("MAYA_DS4_SPOTLIGHT");
     const char* domain = std::getenv("MAYA_DS4_DOMAIN");
     const char* authority = std::getenv("MAYA_DS4_AUTHORITY");
     const char* spans = std::getenv("MAYA_DS4_AUTHORITY_SPANS");
-    if (spotlight || domain || authority || spans) {
+#if !defined(__linux__) || defined(MAYA_USE_SYCL)
+    if (o.spotlight_worker) {
+        std::fprintf(stderr, "maya-ds4: --spotlight-worker requires Linux CUDA\n");
+        return 2;
+    }
+#endif
+    if (spotlight || domain || authority || spans || o.spotlight_worker) {
 #if defined(MAYA_USE_HIP)
         std::fprintf(stderr, "maya-ds4: 1214 sidecar probes require CUDA\n");
         return 2;
 #else
         const char* graphs = ds4_env("MAYA_DS4_GRAPHS");
-        if ((spotlight != nullptr) + (domain != nullptr) + (authority != nullptr) != 1 ||
+        if (o.spotlight_worker) {
+            // Linear reduction has one submitting thread per CUDA ordinal.
+            std::unordered_set<int> devices;
+            for (int gpu : o.gpus) {
+                if (gpu < 0 || !devices.insert(gpu).second) {
+                    std::fprintf(stderr, "maya-ds4: --spotlight-worker requires distinct GPU ordinals\n");
+                    return 2;
+                }
+            }
+        }
+        if ((spotlight != nullptr) + (domain != nullptr) + (authority != nullptr) + o.spotlight_worker != 1 ||
             (authority != nullptr) != (spans != nullptr) || (spans && !*spans) ||
             (domain && !*domain) || (spotlight && (!*spotlight || n != 0)) || (authority && !*authority) ||
-            ids_s.empty() || serve_mode || describe || mixed_plan || !ppl.empty() || !enc_rgb.empty() ||
+            (o.spotlight_worker ? (!ids_s.empty() || n || !dump.empty() || !o.repeatable ||
+                                   o.max_context > 1048576 || !prof_out.empty()) : ids_s.empty()) ||
+            serve_mode || describe || mixed_plan || !ppl.empty() || !enc_rgb.empty() ||
             !images.empty() || !prof_run.empty() || !spec_eval_path.empty() || sampler_n || graphs_check ||
             multi_check || yield_check || ragged_check || parts_check || marks_check || part_port ||
             !o.remote_part.empty() || o.part_from || o.seqs != 1 || o.tp != 1 || !o.threads ||
@@ -6087,7 +6110,8 @@ int main(int argc, char** argv) {
             !o.ablate.empty() || o.experts || o.dspark || suffix_draft || o.vision ||
             (graphs && std::atoi(graphs)) || std::getenv("DS4_BENCH_REPEAT") ||
             (authority && o.prefill_chunk == 0)) {
-            std::fprintf(stderr, "maya-ds4: use one 1214 text probe with --ids --tp 1 --threads on --vision off "
+            std::fprintf(stderr, "maya-ds4: use one 1214 text probe with --ids or --spotlight-worker --repeatable; "
+                                 "requires --tp 1 --threads on --vision off "
                                  "--dspark none --suffix-draft 0, no graphs, repetition or other modes; "
                                  "Spotlight needs --n 0; Authority needs prompt spans and chunked prefill\n");
             return 2;
@@ -6142,7 +6166,7 @@ int main(int argc, char** argv) {
         std::printf("MIXED_PLAN %d %s\n", k, msg.c_str());
         return 0;
     }
-    if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
+    if (o.pack.empty() || (!serve_mode && !o.spotlight_worker && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
                            spec_eval_path.empty())) {
         usage();
         return 2;
@@ -6216,6 +6240,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (o.spotlight_worker) return maya::ds4::spotlight::worker(m, o.gpus);
+#endif
     if (dspark_on_asked && !o.vision_only && !m.has_drafter())
         std::fprintf(stderr, "maya-ds4: warning: --dspark on, but this pack has no DSpark/DSpine2 drafter blocks "
                              "(mtp.* tensors): decoding with prompt lookup only (no drafter)\n");
