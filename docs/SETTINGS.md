@@ -1100,6 +1100,10 @@ locks the directory. `--cache-slots` selects 1–16 direct-mapped entries (defau
 entry plus headers and space for one atomic replacement). Labels can collide and evict each other.
 Slots are validated against model files, runtime settings, prefix tokens and integrity checks; keep
 the model files immutable while running. Stop the service before retiring its cache.
+If a slot is unreadable or unsafe, Spotlight reads the source instead. If a disk write fails (for
+example, the disk is full), it logs a warning, returns the scores and keeps the prefix in memory.
+It tries to save again on the next request. Invalid cache directories still prevent startup, and
+an interrupted transfer that leaves the engine out of sync still stops the worker.
 
 `GET /v1/spotlight` returns 204 when ready. Send JSON to `POST /v1/spotlight` with `items` (1–262144
 strings) and `questions` (1–32 named probes of 1–128 tokens each). The optional `state` fields (`task`,

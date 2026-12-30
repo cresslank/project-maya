@@ -24,6 +24,12 @@ else:
     from strata_tokenizer import Tokenizer
 
 
+def cache_warning(operation, error):
+    # Do not include source labels, paths or arbitrary exception messages.
+    reason = f'errno={error.errno}' if isinstance(error, OSError) and error.errno else type(error).__name__
+    print(f'Spotlight: disk cache {operation} failed ({reason}); continuing in memory', file=sys.stderr)
+
+
 class Worker:
     """One synchronous pipe. On interruption discard the process, never resume a partial frame."""
     def __init__(self, cmd, env, timeout):
@@ -93,12 +99,42 @@ class Worker:
         self.ack()
 
     def save(self, cache, key, prefix_size):
+        try:
+            cache.check_target(key)
+        except (OSError, spotlight_cache.UnsafeEntry) as exc:
+            cache_warning('save', exc)
+            return False
         self.send(b'SAV1')
         self.ack()
         n, size = struct.unpack('<IQ', self.read(12))
         if n != prefix_size:
             raise RuntimeError('worker snapshot is not at the source boundary')
-        cache.publish(key, n, size, self.read)
+        if not 0 < size <= spotlight_cache.MAX_SLOT:
+            raise RuntimeError('invalid worker snapshot size')
+
+        # SAV1 is already in flight. Only a disk failure is recoverable, and
+        # only after consuming the exact remainder of this response.
+        remaining = size
+        reading = False
+
+        def read(amount):
+            nonlocal remaining, reading
+            reading = True
+            data = self.read(amount)
+            remaining -= len(data)
+            reading = False
+            return data
+
+        try:
+            cache.publish(key, n, size, read)
+        except (OSError, spotlight_cache.UnsafeEntry) as exc:
+            if reading:
+                raise
+            while remaining:
+                read(min(remaining, spotlight_cache.BLOCK))
+            cache_warning('save', exc)
+            return False
+        return True
 
     def score(self, prefix, tails, weights):
         self.send(struct.pack('<4sII', b'SCR1', len(prefix), len(tails)))
@@ -150,10 +186,21 @@ class Scorer:
                     worker.send(b'RST1')
                     worker.ack()
                 if self.cache:
+                    loading = False
+
                     def load(count, size, f):
+                        nonlocal loading
+                        loading = True
                         worker.load(count, size, f)
+                        loading = False
                         self.prefix_size = count
-                    restored = self.cache.restore(key, load)
+
+                    try:
+                        restored = self.cache.restore(key, load)
+                    except (OSError, spotlight_cache.UnsafeEntry) as exc:
+                        if loading:  # A partial LOD1 cannot be rolled back.
+                            raise
+                        cache_warning('restore', exc)
             reused = worker.score(prefix, tails, weights)
             for qid in req['questions']:
                 mass = np.frombuffer(worker.read(len(prefix) * 4), dtype='<f4')
@@ -165,8 +212,9 @@ class Scorer:
                     scores = spotlight.calibrated(sums, self.scale, self.bias)
                 answers[qid] = {'scores': scores.tolist()}
             if self.cache and (reused != len(prefix) or self.prefix_size != len(prefix)):
-                worker.save(self.cache, key, len(prefix))
-            self.active, self.prefix_size = key, len(prefix)
+                saved = worker.save(self.cache, key, len(prefix))
+                self.prefix_size = len(prefix) if saved else 0
+            self.active = key
         usage = {'input_tokens': len(prefix) + sum(len(ids) for _, ids in tails),
                  'prefix_tokens': len(prefix), 'cached_tokens': reused}
         print(f'Spotlight: questions={len(probes)} prefix={len(prefix)} reused={reused} disk={int(restored)}',
