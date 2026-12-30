@@ -729,8 +729,8 @@ void test_linux_uring_odirect_overlapping_and_fallbacks() {
     const std::string spath = make_temp_path(probe_dir, "uring_test.bin");
 
     // Layout: non-4KiB weight start (off=664), 256 B rows crossing 4 KiB boundaries,
-    // unaligned scale tensor at off=664 + 128*256 = 33432, and unaligned EOF (total % 4096 != 0).
-    constexpr uint64_t kRows = 256;
+    // unaligned scale tensor and unaligned EOF (total % 4096 != 0).
+    constexpr uint64_t kRows = 2 * EgReader::kUringEntries + 53u;
     constexpr uint64_t kWeightOff = 664ULL;
     constexpr size_t kWeightBytes = 256;
     constexpr size_t kScaleBytes = 8;
@@ -743,7 +743,7 @@ void test_linux_uring_odirect_overlapping_and_fallbacks() {
     std::vector<uint8_t> raw(static_cast<size_t>(kFileTotal), 0xA5);
     for (uint64_t r = 0; r < kRows; ++r) {
         for (size_t j = 0; j < kWeightBytes; ++j)
-            raw[static_cast<size_t>(kWeightOff + r * kWeightBytes + j)] = weight_byte(r, j);
+            raw[static_cast<size_t>(kWeightOff + r * kWeightBytes + j)] = weight_byte(r ^ (r >> 8), j);
         for (size_t j = 0; j < kScaleBytes; ++j)
             raw[static_cast<size_t>(kScaleOff + r * kScaleBytes + j)] = scale_byte(r, j);
     }
@@ -821,32 +821,114 @@ void test_linux_uring_odirect_overlapping_and_fallbacks() {
         CHECK(std::memcmp(tdst.data(), raw.data() + kTailOff, kWeightBytes) == 0, "EOF tail read byte-exact");
     }
 
-    // 3. Overflow batch (> kUringEntries = 2048) falls back cleanly to pread worker pool.
-    {
-        constexpr size_t kBig = EgReader::kUringEntries + 52u;
-        std::vector<uint8_t> bdst(kBig * kWeightBytes, 0);
-        std::vector<uint8_t> bsc(kBig * kScaleBytes, 0);
-        EgBatch big;
-        for (size_t i = 0; i < kBig; ++i) {
-            const uint64_t r = i % kRows;
-            EgRead q;
+    // 3. Cross multiple ring windows, including a short last window. Check each batch
+    //    as soon as its own wait returns, without relying on another wait to drain it.
+    struct Rows {
+        EgBatch batch;
+        std::vector<uint8_t> codes, scales;
+    };
+    auto prepare = [&](Rows& rows, size_t n, uint64_t seed) {
+        rows.batch.reads.resize(n);
+        rows.codes.resize(n * kWeightBytes);
+        rows.scales.resize(n * kScaleBytes);
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t r = (i * 19ULL + seed) % kRows;
+            EgRead& q = rows.batch.reads[i];
             q.file = 0; q.off = kWeightOff + r * kWeightBytes; q.n = kWeightBytes;
             q.file2 = 0; q.off2 = kScaleOff + r * kScaleBytes; q.n2 = kScaleBytes;
-            q.dst = bdst.data() + i * kWeightBytes; q.scales = bsc.data() + i * kScaleBytes;
-            big.reads.push_back(q);
+            q.dst = rows.codes.data() + i * kWeightBytes;
+            q.scales = rows.scales.data() + i * kScaleBytes;
         }
-        rd.submit(big);
-        rd.wait(big);
-        CHECK(!big.uring, "batch > kUringEntries fell back cleanly to pread pool");
-        for (size_t i = 0; i < kBig; ++i) {
-            const uint64_t r = i % kRows;
-            CHECK(big.ok[i] == 1, "overflow read ok");
-            CHECK(std::memcmp(bdst.data() + i * kWeightBytes, raw.data() + kWeightOff + r * kWeightBytes, kWeightBytes) == 0,
-                  "overflow weight exact");
+    };
+    auto finish = [&](EgReader& reader, Rows& rows, bool expect_ring) {
+        reader.wait(rows.batch);
+        CHECK(rows.batch.uring == expect_ring, "batch used expected reader");
+        for (size_t i = 0; i < rows.batch.reads.size(); ++i) {
+            const EgRead& q = rows.batch.reads[i];
+            CHECK(rows.batch.ok[i] == 1, "windowed read ok");
+            CHECK(std::memcmp(rows.codes.data() + i * kWeightBytes, raw.data() + q.off, kWeightBytes) == 0,
+                  "windowed weight byte-exact");
+            CHECK(std::memcmp(rows.scales.data() + i * kScaleBytes, raw.data() + q.off2, kScaleBytes) == 0,
+                  "windowed scale byte-exact");
+        }
+    };
+    constexpr size_t kBig = EgReader::kUringEntries + 52u;
+    {
+        constexpr size_t kDecode = 32 * 24;
+        Rows big, first, later, decode1, decode2;
+        prepare(big, kBig, 3);
+        prepare(first, kRows, 7);
+        prepare(later, kBig, 23);
+        prepare(decode1, kDecode, 31);
+        prepare(decode2, kDecode, 37);
+        const auto before = rd.uring_reads();
+        const auto fallbacks = rd.uring_fallbacks();
+        rd.submit(big.batch);
+        finish(rd, big, uring_ok);
+        // Issue the later layer first. The next prompt window belongs to
+        // the first table, even when both producers are low priority.
+        rd.submit(later.batch, true, 1);
+        rd.submit(first.batch, true, 0);
+        rd.submit(decode1.batch);
+        rd.submit(decode2.batch);
+        finish(rd, decode2, uring_ok);
+        finish(rd, decode1, uring_ok);
+        finish(rd, later, uring_ok);
+        finish(rd, first, uring_ok);
+        if (uring_ok) {
+            CHECK(first.batch.t1.load() <= later.batch.t1.load(), "earliest table finished before later backlog");
+            CHECK(rd.uring_reads() - before == 2 * kBig + kRows + 2 * kDecode && rd.uring_fallbacks() == fallbacks,
+                  "all prompt and decode rows served by io_uring without fallback");
         }
     }
 
-    rd.stop();
+    // Zone planning falls back to individual reads below 4096 rows. Even
+    // though this fits in the ring, it must not bypass prompt priority.
+    if (uring_ok) {
+        Rows zone, first;
+        prepare(zone, 1536, 17);
+        prepare(first, kBig, 19);
+        rd.submit_zones(zone.batch, 65536, 1);
+        rd.submit(first.batch, false, 0);
+        std::thread other([&] { rd.wait(zone.batch); });
+        finish(rd, first, true);
+        other.join();
+        finish(rd, zone, true);
+        CHECK(first.batch.t1.load() <= zone.batch.t1.load(), "zone fallback preserved table priority");
+    }
+
+    // A valid but unpinned final scale disqualifies the whole batch before any ring issue.
+    {
+        Rows mixed;
+        prepare(mixed, kBig, 11);
+        mixed.batch.reads.back().off2 = kScaleOff + kScaleTotal;
+        const auto before = rd.uring_reads();
+        rd.submit(mixed.batch);
+        finish(rd, mixed, false);
+        CHECK(rd.uring_reads() == before, "no eligible prefix served by io_uring");
+    }
+
+    {
+        Rows pending;
+        prepare(pending, kRows, 13);
+        rd.submit(pending.batch, false, 0);
+        rd.stop();
+        CHECK(pending.batch.left.load() == 0, "shutdown drained unsubmitted windows");
+        finish(rd, pending, uring_ok);
+    }
+
+    // Exercise the worker path even on hosts where io_uring is available.
+    {
+        EgReader workers;
+        CHECK(workers.pin_scale_range(spath, 0, kScaleOff, kScaleTotal, kScaleBytes, true, perr),
+              "worker test: pin_scale_range succeeds");
+        workers.start({spath}, 4);
+        Rows big;
+        prepare(big, kBig, 13);
+        workers.submit(big.batch);
+        finish(workers, big, false);
+        workers.stop();
+    }
 
     // 4. Env parser check for DS4_ENGRAM_IOURING.
     CHECK(EngramIo::parse_bool_env(nullptr, true) == true, "DS4_ENGRAM_IOURING default true when O_DIRECT on");

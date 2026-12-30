@@ -22,6 +22,7 @@
 #if __has_include(<linux/io_uring.h>) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && \
     defined(__NR_io_uring_register)
 #include <linux/io_uring.h>
+#include <poll.h>
 #define MAYA_HAVE_IO_URING 1
 #endif
 #endif
@@ -2153,7 +2154,8 @@ public:
     }
     int threads() const { return (int) th_.size(); }
     bool ram_only() const { return ram_only_; }
-    void submit(EgBatch& b, bool low = false) {
+    // prompt_table is the table's ordinal in execution order, or -1 for decode.
+    void submit(EgBatch& b, bool low = false, int prompt_table = -1) {
         b.io_reads = (int) b.reads.size();
         b.ok.assign(b.reads.size(), 0);
         b.post.store(0);
@@ -2170,10 +2172,12 @@ public:
         }
 #if MAYA_HAVE_IO_URING
         static const bool eg_check = std::getenv("DS4_EG_CHECK") != nullptr;
-        if (!low && !ram_only_ && !eg_check && uring_active_.load(std::memory_order_acquire) &&
-            try_submit_uring(b)) {
+        if ((!low || prompt_table >= 0) && !ram_only_ && !eg_check && uring_active_.load(std::memory_order_acquire) &&
+            try_submit_uring(b, prompt_table, low)) {
             return;
         }
+#else
+        (void) prompt_table;
 #endif
         // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
         const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
@@ -2193,24 +2197,24 @@ public:
         else
             for (int i = 0; i < jobs; ++i) cv_.notify_one();
     }
-    void submit_zones(EgBatch& b, size_t zone) {
+    void submit_zones(EgBatch& b, size_t zone, int prompt_table = 0) {
         const uint64_t align = direct_active_files() > 0 ? kEngramDirectAlign : 512ULL;
         constexpr uint64_t max_zone = 64ull << 20;
         zone = std::min<size_t>(zone, (size_t) max_zone);
         if (th_.empty() || ram_only_ || zone == 0 || b.reads.size() < 4096) {
-            submit(b);
+            submit(b, false, prompt_table);
             return;
         }
         for (const EgRead& r : b.reads) {
             const bool scale_ok = (r.n2 == 0) || has_pinned_scale(r.file2, r.off2, r.n2);
             if (r.mx8 || !scale_ok || r.n == 0 || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
-                submit(b);
+                submit(b, false, prompt_table);
                 return;
             }
             const uint64_t a0 = r.off - r.off % align;
             const uint64_t a1 = (r.off + r.n + align - 1) / align * align;
             if (a1 - a0 > max_zone || a1 - a0 > UINT32_MAX) {   // (one oversized row: buffered reads, no zone)
-                submit(b);
+                submit(b, false, prompt_table);
                 return;
             }
         }
@@ -2415,6 +2419,7 @@ private:
         uint32_t len = 0;
         uint8_t used_fixed = 0;
         uint8_t retries = 0;
+        bool prompt = false;
     };
     std::mutex uring_mu_;
     std::atomic<bool> uring_active_{false};
@@ -2427,6 +2432,18 @@ private:
     bool uring_fixed_registered_ = false;
     uint32_t uring_fixed_slots_per_iov_ = 1u;
     size_t uring_in_flight_ = 0u;
+    // One prompt window across all producers. Leave room for both tables of a
+    // 32-token DS4 decode (32 * 24 reads each). A cursor borrows the batch
+    // until its last row completes; left includes the unsubmitted suffix.
+    static constexpr size_t kPromptWindow = kUringEntries / 4u;
+    size_t prompt_in_flight_ = 0;
+    struct Pending {
+        EgBatch* batch;
+        size_t next;
+    };
+    // Keep the first table ahead of the others even in layer-yield mode,
+    // where the prompt helper marks both batches low to favor decode.
+    std::deque<Pending> pending_[2][2];  // [low priority][later table]
     int uring_fd_ = -1;
     void* uring_sq_ptr_ = nullptr;
     size_t uring_sq_sz_ = 0;
@@ -2486,22 +2503,13 @@ private:
 
     void close_linux_uring() {
         std::lock_guard<std::mutex> lk(uring_mu_);
+        // stop() also owns any submitted batch the caller hasn't waited on.
+        while (uring_fd_ >= 0 && (uring_in_flight_ || prompts_pending_locked())) progress_uring_locked();
         uring_active_.store(false, std::memory_order_release);
         uring_fixed_active_.store(false, std::memory_order_release);
-        if (uring_fd_ >= 0) {
-            // Reap any remaining in-flight CQEs before unregistering buffers or freeing pool memory.
-            while (uring_in_flight_ > 0u) {
-                const size_t drained = drain_uring_cqes_locked();
-                if (uring_in_flight_ == 0u) break;
-                if (drained > 0u) continue;
-                const long ret = ::syscall(__NR_io_uring_enter, uring_fd_, 0u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
-                if (ret < 0 && errno == EINTR) continue;
-                if (ret < 0) break;
-            }
-            if (uring_fixed_registered_) {
-                (void) ::syscall(__NR_io_uring_register, uring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
-                uring_fixed_registered_ = false;
-            }
+        if (uring_fd_ >= 0 && uring_fixed_registered_) {
+            (void) ::syscall(__NR_io_uring_register, uring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+            uring_fixed_registered_ = false;
         }
         uring_fixed_bytes_.store(0u, std::memory_order_relaxed);
         uring_fixed_slots_.store(0u, std::memory_order_relaxed);
@@ -2673,12 +2681,17 @@ private:
             uring_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             ok = complete_uring_buffered_locked(r);
         }
-        tb->ok[ri] = ok ? 1 : 0;
-        const int64_t t = now_ns();
-        for (int64_t prev = tb->t1.load(); t > prev && !tb->t1.compare_exchange_weak(prev, t);) {
-        }
+        if (meta.prompt) --prompt_in_flight_;
         push_free_slot_locked(slot);
-        tb->left.fetch_sub(1, std::memory_order_acq_rel);
+        finish_row(*tb, ri, ok);
+    }
+
+    static void finish_row(EgBatch& b, size_t ri, bool ok) {
+        b.ok[ri] = ok ? 1 : 0;
+        const int64_t t = now_ns();
+        for (int64_t prev = b.t1.load(); t > prev && !b.t1.compare_exchange_weak(prev, t);) {
+        }
+        b.left.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     size_t drain_uring_cqes_locked() {
@@ -2699,9 +2712,9 @@ private:
         return drained;
     }
 
-    bool try_submit_uring(EgBatch& b) {
+    bool try_submit_uring(EgBatch& b, int prompt_table, bool low) {
         const size_t cnt = b.reads.size();
-        if (cnt == 0 || cnt > kUringEntries) return false;
+        // Validate the whole request before publishing even its first SQE.
         const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
         for (const EgRead& r : b.reads) {
             if (r.file < 0 || !file_direct_active(static_cast<size_t>(r.file))) return false;
@@ -2718,21 +2731,70 @@ private:
         std::lock_guard<std::mutex> lk(uring_mu_);
         if (!uring_active_.load(std::memory_order_acquire) || uring_fd_ < 0) return false;
         (void) drain_uring_cqes_locked();
-        if (uring_free_fixed_.size() + uring_free_unfixed_.size() < cnt) return false;
-        if (uring_sq_head_ != nullptr) {
-            const unsigned sq_head = __atomic_load_n(uring_sq_head_, __ATOMIC_ACQUIRE);
-            if ((uring_sq_entries_ - (*uring_sq_tail_ - sq_head)) < cnt) return false;
+        if (prompt_table >= 0 || cnt > kUringEntries) {
+            pending_[low][prompt_table > 0].push_back({&b, 0});
+            b.uring = true;
+            refill_prompt_locked();
+            return true;
         }
+        if (available_locked() < cnt) return false;
+        b.uring = true;
+        submit_range_locked(b, 0, cnt, false);
+        return true;
+    }
 
+    size_t available_locked() const {
+        const unsigned head = __atomic_load_n(uring_sq_head_, __ATOMIC_ACQUIRE);
+        const size_t sq = uring_sq_entries_ - (*uring_sq_tail_ - head);
+        return std::min(sq, uring_free_fixed_.size() + uring_free_unfixed_.size());
+    }
+
+    bool prompts_pending_locked() const {
+        for (const auto& priority : pending_)
+            for (const auto& queue : priority)
+                if (!queue.empty()) return true;
+        return false;
+    }
+
+    void refill_prompt_locked() {
+        // Decode bypasses these queues. At a window boundary choose again,
+        // even if a different table's waiter happened to reap the completions.
+        if (prompt_in_flight_) return;
+        for (auto& priority : pending_) for (auto& queue : priority) {
+            while (!queue.empty()) {
+                auto& p = queue.front();
+                EgBatch& b = *p.batch;
+                const size_t begin = p.next;
+                const size_t remaining = b.reads.size() - begin;
+                if (!uring_active_.load(std::memory_order_relaxed)) {
+                    queue.pop_front();
+                    for (size_t i = begin; i < begin + remaining; ++i) {
+                        uring_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                        finish_row(b, i, complete_uring_buffered_locked(b.reads[i]));
+                    }
+                    continue;
+                }
+                const size_t count = std::min(remaining, std::min(kPromptWindow, available_locked()));
+                if (!count) return;
+                prompt_in_flight_ = count;
+                p.next += count;
+                if (count == remaining) queue.pop_front();
+                submit_range_locked(b, begin, count, true);
+                return;
+            }
+        }
+    }
+
+    void submit_range_locked(EgBatch& b, size_t begin, size_t cnt, bool prompt) {
         const bool fixed_enabled =
             uring_fixed_registered_ && !uring_fixed_runtime_off_.load(std::memory_order_acquire);
         const uint32_t fixed_slots = uring_fixed_slots_.load(std::memory_order_relaxed);
         unsigned tail = *uring_sq_tail_;
         const unsigned mask = *uring_sq_mask_;
-        std::vector<uint32_t> slots;
-        slots.reserve(cnt);
+        // The SQEs themselves retain the slot IDs until the next producer
+        // takes uring_mu_, including the unaccepted tail of a short submit.
         for (size_t i = 0; i < cnt; ++i) {
-            const EgRead& r = b.reads[i];
+            const EgRead& r = b.reads[begin + i];
             const uint64_t lo = r.off & ~(kEngramDirectAlign - 1ULL);
             const uint64_t delta = r.off - lo;
             const uint64_t hi = (r.off + static_cast<uint64_t>(r.n) + kEngramDirectAlign - 1ULL) &
@@ -2740,15 +2802,14 @@ private:
             const uint32_t span = static_cast<uint32_t>(hi - lo);
             const uint32_t slot = pop_free_slot_locked();
             const bool use_fixed = fixed_enabled && slot < fixed_slots;
-            slots.push_back(slot);
             uring_meta_[slot] = UringSlotMeta{
-                &b, i, lo, static_cast<size_t>(delta), 0u, span, r.n, static_cast<uint8_t>(use_fixed ? 1u : 0u), 0u};
+                &b, begin + i, lo, static_cast<size_t>(delta), 0u, span, r.n,
+                static_cast<uint8_t>(use_fixed ? 1u : 0u), 0u, prompt};
             const unsigned idx = (tail + static_cast<unsigned>(i)) & mask;
             fill_uring_sqe_locked(uring_sqes_[idx], slot, linux_dfds_[static_cast<size_t>(r.file)], lo, 0u, span,
                                   use_fixed);
             uring_sq_array_[idx] = idx;
         }
-        b.uring = true;
         __atomic_store_n(uring_sq_tail_, tail + static_cast<unsigned>(cnt), __ATOMIC_RELEASE);
 
         unsigned to_submit = static_cast<unsigned>(cnt);
@@ -2759,8 +2820,9 @@ private:
             if (ret <= 0) {
                 // Disable future io_uring submissions; drain anything accepted and finish the rest buffered.
                 uring_active_.store(false, std::memory_order_release);
+                __atomic_store_n(uring_sq_tail_, tail + static_cast<unsigned>(submitted), __ATOMIC_RELEASE);
                 for (size_t i = submitted; i < cnt; ++i) {
-                    const uint32_t slot = slots[i];
+                    const auto slot = static_cast<uint32_t>(uring_sqes_[(tail + i) & mask].user_data);
                     if (uring_meta_[slot].batch == &b) {
                         finish_uring_slot_locked(uring_meta_[slot], slot, -EIO, /*from_cqe=*/false);
                     }
@@ -2772,37 +2834,29 @@ private:
             to_submit -= adv;
         }
         uring_in_flight_ += submitted;
-        return true;
+    }
+
+    void progress_uring_locked() {
+        const size_t drained = drain_uring_cqes_locked();
+        if (!prompt_in_flight_ && prompts_pending_locked()) refill_prompt_locked();
+        if (drained || !uring_in_flight_) return;
+        if (uring_active_.load(std::memory_order_relaxed)) {
+            const long ret = ::syscall(__NR_io_uring_enter, uring_fd_, 0u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
+            if (ret >= 0 || errno == EINTR) return;
+            uring_active_.store(false, std::memory_order_release);
+        }
+        // Failed enter does not cancel accepted reads. Only a CQE releases
+        // their destination and slot, including on shutdown with unfixed I/O.
+        // The ring is pollable even when more enter calls are unavailable.
+        pollfd fd{uring_fd_, POLLIN, 0};
+        (void) ::poll(&fd, 1, -1);
     }
 
     void wait_uring(EgBatch& b) {
-        std::lock_guard<std::mutex> lk(uring_mu_);
         while (b.left.load(std::memory_order_acquire) > 0) {
-            const size_t drained = drain_uring_cqes_locked();
-            if (b.left.load(std::memory_order_acquire) == 0) break;
-            if (drained > 0) continue;
-            if (uring_fd_ < 0) {
-                // Emergency fallback: complete any remaining slots belonging to b via buffered pread.
-                for (uint32_t slot = 0; slot < kUringEntries; ++slot) {
-                    if (uring_meta_[slot].batch == &b) {
-                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO, /*from_cqe=*/false);
-                    }
-                }
-                break;
-            }
-            const long ret =
-                ::syscall(__NR_io_uring_enter, uring_fd_, 0u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
-            if (ret < 0 && errno == EINTR) continue;
-            if (ret < 0) {
-                uring_active_.store(false, std::memory_order_release);
-                (void) drain_uring_cqes_locked();
-                for (uint32_t slot = 0; slot < kUringEntries; ++slot) {
-                    if (uring_meta_[slot].batch == &b) {
-                        finish_uring_slot_locked(uring_meta_[slot], slot, -EIO, /*from_cqe=*/false);
-                    }
-                }
-                break;
-            }
+            // Let decode and earlier tables enter between completions.
+            std::lock_guard<std::mutex> lk(uring_mu_);
+            if (b.left.load(std::memory_order_acquire) > 0) progress_uring_locked();
         }
     }
 #else
