@@ -133,6 +133,12 @@ struct q4g_ops_base::impl {
     std::vector<int>                 graph_idle;
     std::map<uintptr_t, alloc_entry> allocs;  // start address -> what alloc returned there, until release
 
+    // Forced host staging: one portable pinned buffer per context, shared by the split's worker threads.
+    static constexpr size_t stage_bytes = 1u << 20;
+    void *                  stage = nullptr;
+    std::mutex              stage_mu;
+    bool                    stage_busy = false;  // a failed stream wait must not let another copy reuse the buffer
+
     // the allocation that holds p; nullptr for any other address (pageable host memory)
     const alloc_entry * owner(const void * p) const {
         std::lock_guard<std::mutex> lk(mu);
@@ -207,6 +213,9 @@ struct q4g_ops_base::impl {
                     (void) Q4G(StreamSynchronize)(s);
                 }
             }
+        }
+        if (stage != nullptr) {
+            (void) q4g_free_host(stage);
         }
         for (graph_entry & g : graphs) {
             if (g.x != nullptr) {
@@ -418,8 +427,17 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
         // copies off peer access - copy_peer stages them through the host without it.
         if (ids.size() > 1) {
             const char * peer_env = std::getenv("MAYA_Q4_GPU_PEER");
-            const bool   force_fail =
-                peer_env != nullptr && (std::strcmp(peer_env, "0") == 0 || std::strcmp(peer_env, "off") == 0);
+            if (peer_env != nullptr && (std::strcmp(peer_env, "0") == 0 || std::strcmp(peer_env, "off") == 0)) {
+                Q4G_CTX(q4g_malloc_host(&p_->stage, impl::stage_bytes));
+                for (auto & d : p_->devs) {
+                    d.info.host_staged_peer = true;
+                }
+                std::fprintf(stderr,
+                             "maya-qwen4moe: MAYA_Q4_GPU_PEER=%s: host-staged copies; peer access and probe skipped\n",
+                             peer_env);
+                return;
+            }
+            std::fprintf(stderr, "maya-qwen4moe: peer copies: auto (probing supported GPU pairs)\n");
             constexpr size_t k_probe_bytes = (size_t) 1u << 20;
             constexpr size_t k_probe_n     = k_probe_bytes / sizeof(float);
             std::vector<float> h(k_probe_n);
@@ -512,9 +530,6 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                         ok       = false;
                         all_zero = false;
                     }
-                    if (force_fail) {
-                        ok = false;
-                    }
                     if (!ok) {
                         disable_peer_dir(i, j);
                         disable_peer_dir(j, i);
@@ -523,9 +538,8 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                                      "maya-qwen4moe: peer copies between GPU %d and GPU %d fail the round-trip probe "
                                      "(%s); the split's copies go through the host\n",
                                      ids[i], ids[j],
-                                     force_fail ? "forced by MAYA_Q4_GPU_PEER"
-                                     : all_zero ? "every read is zero - the PCIe fabric does not carry peer traffic"
-                                                : "read-back mismatch or peer copy error");
+                                     all_zero ? "every read is zero - the PCIe fabric does not carry peer traffic"
+                                              : "read-back mismatch or peer copy error");
                     }
                 }
             }
@@ -712,20 +726,50 @@ void q4g_ops_base::copy_peer(int dst_dev, void * dst, int src_dev, const void * 
                         std::to_string(impl::capturing(ss) ? src_dev : dst_dev) +
                         " is being captured into a graph (copy between the graphs)");
     }
+    if (dst_dev == src_dev) {
+        Q4G_CTX(Q4G(MemcpyAsync)(dst, src, n, Q4G(MemcpyDeviceToDevice), ss));
+        return;
+    }
+    if (p_->stage != nullptr) {
+        // Never rely on the runtime's peer-copy fallback: peer access may already be enabled by another context.
+        // Wait for each leg on its own compute stream before consuming or reusing the staging bytes.
+        std::lock_guard<std::mutex> lk(p_->stage_mu);
+        if (p_->stage_busy) {
+            throw q4::error("q4g_ctx: host staging unavailable after a failed stream wait");
+        }
+        const auto wait = [&](q4g_stream_t stream) {
+            p_->stage_busy = true;
+            Q4G_CTX(Q4G(StreamSynchronize)(stream));
+            p_->stage_busy = false;
+        };
+        for (size_t off = 0; off < n;) {
+            const size_t bytes = std::min(n - off, impl::stage_bytes);
+            if (off != 0) {
+                p_->use(src_dev);
+            }
+            Q4G_CTX(Q4G(MemcpyAsync)(p_->stage, static_cast<const uint8_t *>(src) + off, bytes,
+                                     Q4G(MemcpyDeviceToHost), ss));
+            wait(ss);
+            p_->use(dst_dev);
+            Q4G_CTX(Q4G(MemcpyAsync)(static_cast<uint8_t *>(dst) + off, p_->stage, bytes,
+                                     Q4G(MemcpyHostToDevice), sd));
+            wait(sd);
+            off += bytes;
+        }
+        return;
+    }
     // without peer access between the pair the runtime stages the copy through host memory
     Q4G_CTX(Q4G(MemcpyPeerAsync)(dst, p_->devs[(size_t) dst_dev].rt, src, p_->devs[(size_t) src_dev].rt, n, ss));
-    if (dst_dev != src_dev) {
-        // the destination's compute queue waits for the copy (the wait holds the event's state at this call, so the
-        // event goes straight back to the pool)
-        const int ev = event_record(ls);
-        try {
-            event_wait(ld, ev);
-        } catch (...) {
-            event_free(ev);
-            throw;
-        }
+    // The destination's compute queue waits for the copy (the wait holds the event's state at this call, so the
+    // event goes straight back to the pool).
+    const int ev = event_record(ls);
+    try {
+        event_wait(ld, ev);
+    } catch (...) {
         event_free(ev);
+        throw;
     }
+    event_free(ev);
 }
 
 void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {

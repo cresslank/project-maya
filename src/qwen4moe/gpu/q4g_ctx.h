@@ -10,9 +10,9 @@
 //
 // Copies keep q4_dev.h's contract: a host address that alloc did not return is pageable memory, and a copy or fill
 // that touches it returns only when it is done (CUDA's own rule for copies; a stream wait on HIP and for fills);
-// copy_peer makes the destination's compute queue wait for the copy through an event, and refuses to run while
-// either compute queue is being captured. The CPU emulation runs every copy at once and its stream waits do nothing,
-// so the tests under it cannot see a missing wait between queues (the SYCL test on the CPU device can).
+// copy_peer orders the destination's compute queue via an event (synchronous host staging with MAYA_Q4_GPU_PEER=0
+// or off), and refuses to run while either compute queue is being captured. The CPU emulation normally runs every
+// copy at once; the context test defers staged copies until the stream wait.
 //
 // Errors throw q4::error naming the runtime call and its message.
 
@@ -29,7 +29,7 @@ class q4g_ops_base : public q4_dev_ops {
   public:
     // devices: the runtime's device ids to use, in q4_dev order (empty: every device the runtime reports). Each device
     // is probed (the warp width the kernels were compiled for must be the device's, design 3.2), gets a compute and a
-    // copy queue, and peer access to the others where the runtime offers it. Throws q4::error.
+    // copy queue, and by default peer access to the others where the runtime offers it. Throws q4::error.
     explicit q4g_ops_base(const std::vector<int> & devices);
     ~q4g_ops_base() override;
 
