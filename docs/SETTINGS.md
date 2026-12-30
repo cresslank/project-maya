@@ -1040,14 +1040,31 @@ to keep the chunked prefill path identical. Token positions include BOS, chat ma
 | `MAYA_DS4_AUTHORITY` | unset | Path to a converted Authority adapter. Requires the span list below; applies only during prompt ingestion. |
 | `MAYA_DS4_AUTHORITY_SPANS` | unset | Sorted non-overlapping untrusted token intervals, zero-based and end-exclusive, e.g. `5:10,23:34`. Use `none` as an all-trusted control. Never take this mask from the document being processed. |
 
-**Localize code** (Python with NumPy and regex). `HEAD` is `BlivionIaG/DeepSeek-V4.1-Flash-1214-Spotlight`
-at `c56a64fb`. Run `python tools/ds4/spotlight.py prepare --pack PACK --code example.py --query 'Where is
-the timeout checked?' --out RUN`, the Spotlight command above with `MAYA_DS4_SPOTLIGHT=RUN` and
-`--ids @RUN/ids.txt`, then `python tools/ds4/spotlight.py score --probe RUN --adapter HEAD`.
-Source plus query and delimiters must fit the 128-token direct attention window. Compressed keys and the
-attention sink affect normalization; only direct attention is credited to source lines. The line pooling
-is experimental, not calibrated probability or a reproduction of the publisher's long-context benchmark.
-Keep the probe directory private: it contains source text, query, token IDs and raw scores.
+**Localize code across files** (Python with NumPy and regex). Use the local `HEAD` snapshot of
+`BlivionIaG/DeepSeek-V4.1-Flash-1214-Spotlight` at `c56a64fb`. For example:
+
+```sh
+python tools/ds4/spotlight.py prepare --pack "$PACK" --out "$RUN" \
+  --code src/client.py --code src/retry.py --query 'Where is the timeout checked?'
+MAYA_DS4_SPOTLIGHT="$RUN" maya-ds4 --pack "$PACK" --ids "@$RUN/ids.txt" --n 0 \
+  --tp 1 --threads on --vision off --dspark none --suffix-draft 0 --repeatable \
+  --window 4096 --prefill-chunk 4096 --max-context 1048576
+python tools/ds4/spotlight.py score --probe "$RUN" --adapter "$HEAD" --top-k 10
+```
+
+Repeat `--code` in the order the model should read the files. Use regular UTF-8 files, not symlinks.
+The ranking identifies paths relative to their common parent and one-based line numbers within each file.
+File headings are not results. The query must fit 1–128 tokens. The entire prompt, including headings and
+query, must fit both `--max-context` and the model limit of 1,048,576 tokens. The tool never truncates it.
+Start with a fresh, private run directory. It stores the source, query, token IDs and attention records
+(about 6.35 MiB per query token, independent of source length). Regenerate probes made with the old format.
+
+Spotlight reads the whole prompt without prompt skipping. For prompts up to 128 tokens it scores direct
+attention only. Beyond that it also credits the compressed groups selected by each layer, dividing each
+group's probability equally among its source positions. The model does not expose a unique per-token
+contribution within a pooled group. A low score can also mean that a line was not selected. Scores are
+experimental rankings, not calibrated probabilities. Use `--uniform` at scoring time to compare the same
+trace with equally weighted heads. By default long probes return 50 lines; short probes return all lines.
 
 **Convert a runtime adapter.** With NumPy, run `python tools/ds4/pack_domain.py CORE domain.bin` on
 `sidecars/001_core_v6_champion_moe4.safetensors` from
