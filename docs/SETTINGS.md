@@ -1021,6 +1021,49 @@ desktop's (at most 1.5 GiB a GPU), with a warning that says how much: a GPU that
 itself, and it used to be read as another model still loaded (#794). It still refuses when another Maya model is
 loaded on those GPUs (a Maya engine in the GPU's process list) or more memory is in use: stop that first.
 
+## DeepSeek: offline 1214 sidecar experiments
+
+Use a local DeepSeek-V4.1-Flash-1214 GGUF pack (`PACK`) with BF16 dense weights. Start from the same
+unmodified pack for each comparison. These are opt-in experiments, not default serving profiles. No command
+downloads a model. Use local snapshots of the indicated revisions; the converters check the input hashes.
+
+For one prompt on CUDA, use `maya-ds4 --pack PACK --ids @ids.txt --tp 1 --threads on --vision off
+--dspark none --suffix-draft 0 --repeatable --window 2048 --prefill-chunk 2048 --n 256`. Use one probe
+at a time, not `--serve`, prompt reuse, graphs, remote workers, or images. Put the following settings before
+the command. Omit them for the control. Token positions include BOS, chat markers and any instructions.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `MAYA_DS4_SPOTLIGHT` | unset | A fresh probe directory. Use its `ids.txt` and `--n 0`. Records attention to the source, not a generated answer. |
+| `MAYA_DS4_DOMAIN` | unset | Path to a converted Antigravity v6 text core. Routes among four low-rank heads at layers 20–39 and replaces their text expert biases. Does not include the EXL3 checkpoint edits or vision adapter. |
+| `MAYA_DS4_AUTHORITY` | unset | Path to a converted Authority adapter. Requires the span list below; applies only during prompt ingestion. |
+| `MAYA_DS4_AUTHORITY_SPANS` | unset | Sorted non-overlapping untrusted token intervals, zero-based and end-exclusive, e.g. `5:10,23:34`. Use `none` as an all-trusted control. Never take this mask from the document being processed. |
+
+**Localize code** (Python with NumPy and regex). `HEAD` is `BlivionIaG/DeepSeek-V4.1-Flash-1214-Spotlight`
+at `c56a64fb`. Run `python tools/ds4/spotlight.py prepare --pack PACK --code example.py --query 'Where is
+the timeout checked?' --out RUN`, the Spotlight command above with `MAYA_DS4_SPOTLIGHT=RUN` and
+`--ids @RUN/ids.txt`, then `python tools/ds4/spotlight.py score --probe RUN --adapter HEAD`.
+Source plus query and delimiters must fit the 128-token direct attention window. Compressed keys and the
+attention sink affect normalization; only direct attention is credited to source lines. The line pooling
+is experimental, not calibrated probability or a reproduction of the publisher's long-context benchmark.
+Keep the probe directory private: it contains source text, query, token IDs and raw scores.
+
+**Convert a runtime adapter.** With NumPy, run `python tools/ds4/pack_domain.py CORE domain.bin` on
+`sidecars/001_core_v6_champion_moe4.safetensors` from
+`catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6` (`d0709825`).
+For Authority use `python tools/ds4/pack_authority.py SNAPSHOT authority.bin` on
+`dangermoose/DeepSeek-V4.1-Flash-1214-Authority-Span-LoRA` (`bc4602e7`). Supply spans from the trusted
+renderer after tokenization. The adapter modifies the context seen by subsequent tokens, even though it
+does not run on those tokens. It cannot enforce permissions. Keep tool authorization outside the model.
+
+**Compare a static overlay.** With Python 3.11+, PyTorch, NumPy and safetensors, run
+`python tools/ds4/pack_overlay.py --pack PACK --adapter SNAPSHOT --out NEW_PACK` and change `--pack`
+to `NEW_PACK`. Use the root snapshot of `tomcupr/DeepSeek-V4.1-Flash-1214-Surgical-Code-Patch`
+(`1bf29b9d`), `JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC5` (`d1345078`) or
+`soumyarupsarkar/DeepSeek-V4.1-Flash-1214-DERISKED-Penance` (`0b5b3256`). Keep the original shards
+in place: the new pack references them for unchanged weights. Merging rounds to the pack's dense types,
+not an FP8 export. Penance on stock is a transfer experiment, not the Blackfrost checkpoint it trained on.
+
 ## DeepSeek: small-prompt path selection
 
 DeepSeek can read a small prompt through the streamed GPU flow or through repeated 16-token windows. It measures
