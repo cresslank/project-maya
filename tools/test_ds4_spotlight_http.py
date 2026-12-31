@@ -112,8 +112,10 @@ class SpotlightHTTP(unittest.TestCase):
         for data in (b'\xff', b'[]', b'{', b'{"items":["x"],"items":["y"],"questions":{"q":{"probe":"p"}}}',
                      b'{"items":["\\ud800"],"questions":{"q":{"probe":"p"}}}'):
             self.request(400, data)
+        self.request(400, dict(REQUEST, heads=[[0, 1]], ranker='hybrid'))
         for field, values in {
             'items': [[], [''] * 262145, [None], 'path'],
+            'ranker': [None, 'unknown', 'bm25', []],
             'questions': [{}, {'q': {'probe': ' '}}, {'q': 'abc'}, {str(i): {'probe': 'p'} for i in range(33)}],
             'state': [[], {'task': False}, {'commands': 'ls'}, {'commands': [1]}],
             'model': [None], 'source': [{}], 'chat_template': [1], 'thinking': ['off'], 'file': ['/etc/passwd'],

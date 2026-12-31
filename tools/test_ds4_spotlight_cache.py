@@ -176,18 +176,30 @@ class ScoringWithSnapshots(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         return worker
 
-    def query(self, status=200):
-        body = {'chat_template': False, 'items': ['a', 'b'], 'questions': {'q': {'probe': 'which?'}}}
+    def query(self, status=200, **fields):
+        body = {'chat_template': False, 'items': ['a', 'b'], 'questions': {'q': {'probe': 'which?'}}, **fields}
         with closing(HTTPConnection(*self.server.server_address, timeout=5)) as client:
             client.request('POST', '/v1/spotlight', json.dumps(body), {'Content-Type': 'application/json'})
             response = client.getresponse()
             result = json.load(response)
             self.assertEqual(response.status, status, result)
-            if status == 200:
+            if status == 200 and not fields:
                 a, b = result['answers']['q']['scores']
                 self.assertEqual(a, 0.5)
                 self.assertGreater(b, a)
             return result
+
+    def test_hybrid_keeps_question_alignment_and_shares_the_raw_prefix(self):
+        self.start()
+        probes = {'first': {'probe': 'a'}, 'second': {'probe': 'b'}}
+        fused = self.query(ranker='hybrid', questions=probes)
+        raw = self.query(ranker='spotlight', questions=probes)
+        self.assertEqual(raw['usage']['cached_tokens'], fused['usage']['prefix_tokens'])
+        a, b = fused['answers']['first']['scores']
+        self.assertGreater(a, b)
+        for result in [fused['answers']['second'], raw['answers']['first'], raw['answers']['second']]:
+            a, b = result['scores']
+            self.assertGreater(b, a)
 
     def test_full_disk_mid_frame_preserves_scores_prefix_and_retry(self):
         self.start()

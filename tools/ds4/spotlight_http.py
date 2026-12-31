@@ -64,7 +64,7 @@ def _unique(pairs):
 def _request(data):
     req = json.loads(data.decode('utf-8'), object_pairs_hook=_unique)
     if not isinstance(req, dict) or req.keys() - {
-        'items', 'questions', 'state', 'model', 'source', 'thinking', 'chat_template', 'heads'
+        'items', 'questions', 'state', 'model', 'source', 'thinking', 'chat_template', 'heads', 'ranker'
     }:
         raise ValueError
     items, questions = req.get('items'), req.get('questions')
@@ -87,6 +87,10 @@ def _request(data):
     if req.get('thinking', 'med') not in ('low', 'med', 'medium', 'high', 'max'):
         raise ValueError
     if not isinstance(req.get('chat_template', True), bool):
+        raise ValueError
+    if req.get('ranker', 'spotlight') not in ('spotlight', 'hybrid'):
+        raise ValueError
+    if 'heads' in req and req.get('ranker') == 'hybrid':
         raise ValueError
     if 'heads' in req:
         heads = req['heads']

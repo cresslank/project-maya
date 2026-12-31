@@ -1089,6 +1089,27 @@ python tools/ds4/spotlight_repo.py --repo . --query 'Which changes invalidate a 
   --query 'Where are partial groups restored?' src/ds4/ds4_model.hpp src/ds4/ds4_spotlight_worker.hpp
 ```
 
+For repositories larger than the model context, use `--ranker hybrid`. The client scans all supplied
+files with BM25, then sends only the best matching passages to Spotlight. It indexes both intact code
+identifiers and their snake_case and camelCase components, including paths. For example:
+
+```sh
+python tools/ds4/spotlight_repo.py --repo . --ranker hybrid --candidates 32 --top-k 5 \
+  --query 'Where does the engine restore a checkpoint?' src/ds4/*.hpp src/ds4/*.cu
+```
+
+`--ranker bm25` searches the same passages locally without a worker. Both modes report the passage
+text and its one-based start line, column and end line. Passages contain at most 1,024 characters;
+long lines are split. The 32 MiB source limit applies per file in these modes. Hybrid sends up to
+`--candidates` passages per question (default 32, at least `--top-k`, at most 512). Matching shortlists
+share one request. When the whole set fits, Spotlight can find matches without shared terms. Otherwise
+only lexical matches enter the shortlist: no overlap means no results. A service failure is reported,
+not silently replaced with lexical results.
+
+Hybrid hits include the raw `bm25` and `spotlight` scores. The combined `score` favors lexical margins
+(two parts normalized BM25 to one part reciprocal Spotlight rank); it is not a probability. The default
+`--ranker spotlight` still scores all lines in one context and returns individual source lines.
+
 One prefix remains live between requests. A change reuses only a checkpoint within the identical token
 prefix; the causal suffix is read again. A change near the start can require a full read. Each question
 branches independently from that prefix. `usage.cached_tokens` is the number restored or kept from an
@@ -1113,6 +1134,11 @@ user tag. Explicit `heads` triples `[layer, head, weight]` select normalized att
 learned calibration. Identity, gzip and zstd requests have a 32 MiB limit before and after decompression.
 Concurrent scoring returns 503 when busy. `--timeout` bounds a native transaction in seconds (default
 1800); an incomplete native response terminates the worker instead of reusing uncertain state.
+
+For clients that already supply a set of items, including omp, start the worker with `--ranker hybrid`
+to fuse scores across **all supplied items**. This does not shortlist or extend the context. A request
+may override the server default with `"ranker": "spotlight"` or `"ranker": "hybrid"`. Explicit `heads`
+always request unfused attention and cannot be combined with an explicit hybrid request.
 
 ```sh
 curl -sS http://127.0.0.1:18992/v1/spotlight -H 'Content-Type: application/json' \
