@@ -29,6 +29,17 @@ class RepositorySearch(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_port
 
+    def test_default_line_search_still_works_with_a_pre_hybrid_server(self):
+        self.add('a.py', 'first\nsecond')
+
+        def legacy(req):
+            if req.keys() - {'source', 'questions', 'items'}:
+                raise ValueError('unsupported request')
+            return {'answers': {'0': {'scores': [1, 0.1, 0.7]}}, 'usage': {'input_tokens': 12}}
+
+        result = query(self.root, self.paths, ['target'], 1, self.peer(legacy))
+        self.assertEqual(result['answers'][0]['ranking'][0]['text'], 'second')
+
     def test_local_identifier_and_source_coordinates(self):
         self.add('a.py', 'def http_reader(): pass')
         self.add('b.py', '\n' + 'x' * 1024 + ' HTTPReader()\n')
@@ -72,6 +83,7 @@ class RepositorySearch(unittest.TestCase):
                     'usage': {'input_tokens': 12, 'prefix_tokens': 7, 'cached_tokens': 0}}
 
         port = self.peer(score)
+
         def first():
             answers = query(self.root, self.paths, ['reload_catalog'], 1, port, 'hybrid')['answers']
             return answers[0]['ranking'][0]['path']

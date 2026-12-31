@@ -49,10 +49,12 @@ def items_for(root, paths):
     return items, locations
 
 
-def _score(port, key, items, probes):
+def _score(port, key, items, probes, ranker):
     questions = {str(i): {'probe': probe} for i, probe in enumerate(probes)}
-    body = json.dumps(dict(items=items, source=key, questions=questions, ranker='spotlight'),
-                      ensure_ascii=False).encode()
+    request = dict(items=items, source=key, questions=questions)
+    if ranker is not None:  # Older resident servers reject unknown fields.
+        request['ranker'] = ranker
+    body = json.dumps(request, ensure_ascii=False).encode()
     if len(body) > LIMIT:
         raise ValueError('request exceeds 32 MiB; select fewer files')
     client = http.client.HTTPConnection('127.0.0.1', port, timeout=1800)
@@ -122,7 +124,7 @@ def _search(root, paths, probes, top_k, port, key, ranker, candidates):
     for selected, group in groups.items():
         if ranker == 'hybrid':
             batch = [passages[i][0] + '\n' + passages[i][3] for i in selected]
-            response = _score(port, key, batch, [probes[i] for i, _ in group])
+            response = _score(port, key, batch, [probes[i] for i, _ in group], 'spotlight')
             for field in usage:
                 usage[field] += response['usage'][field]
         for q, (index, lexical) in enumerate(group):
@@ -138,17 +140,17 @@ def _search(root, paths, probes, top_k, port, key, ranker, candidates):
     return {'ranker': ranker, 'usage': usage, 'answers': answers}
 
 
-def query(root, paths, probes, top_k, port, ranker='spotlight', candidates=32):
-    if ranker not in ('spotlight', 'bm25', 'hybrid') or not 1 <= len(probes) <= 32 or not all(p.strip() for p in probes):
+def query(root, paths, probes, top_k, port, ranker=None, candidates=32):
+    if ranker not in (None, 'spotlight', 'bm25', 'hybrid') or not 1 <= len(probes) <= 32 or not all(p.strip() for p in probes):
         raise ValueError('provide a valid ranker and 1–32 nonblank queries')
     if top_k < 1 or (ranker == 'hybrid' and not top_k <= candidates <= 512):
         raise ValueError('hybrid requires 1 <= top-k <= candidates <= 512')
     # A stable label, never a server-side path. The worker checks actual tokens.
     key = 'repo:' + hashlib.sha256(bytes(root.resolve())).hexdigest()[:24]
-    if ranker != 'spotlight':
+    if ranker in ('bm25', 'hybrid'):
         return _search(root, paths, probes, top_k, port, key, ranker, candidates)
     items, locations = items_for(root, paths)
-    result = _score(port, key, items, probes)
+    result = _score(port, key, items, probes, ranker)
     answers = []
     for i, probe in enumerate(probes):
         scores = result['answers'][str(i)]['scores']
@@ -164,8 +166,8 @@ def main():
     parser.add_argument('--query', action='append', required=True, help='repeat up to 32 times')
     parser.add_argument('--port', type=int, default=18992)
     parser.add_argument('--top-k', type=int, default=10)
-    parser.add_argument('--ranker', choices=('spotlight', 'bm25', 'hybrid'), default='spotlight',
-                        help='full-context line scoring, local lexical passages, or reranked passages')
+    parser.add_argument('--ranker', choices=('spotlight', 'bm25', 'hybrid'),
+                        help='raw line scores, local lexical passages, or reranked passages (default: server line ranking)')
     parser.add_argument('--candidates', type=int, help='maximum passages to rerank per query (default 32, max 512)')
     parser.add_argument('files', nargs='+', type=Path, help='UTF-8 files relative to --repo')
     a = parser.parse_args()

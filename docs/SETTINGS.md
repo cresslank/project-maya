@@ -1107,8 +1107,9 @@ only lexical matches enter the shortlist: no overlap means no results. A service
 not silently replaced with lexical results.
 
 Hybrid hits include the raw `bm25` and `spotlight` scores. The combined `score` favors lexical margins
-(two parts normalized BM25 to one part reciprocal Spotlight rank); it is not a probability. The default
-`--ranker spotlight` still scores all lines in one context and returns individual source lines.
+(two parts normalized BM25 to one part reciprocal Spotlight rank); it is not a probability. Without a
+ranker the client still requests individual lines using the server default. Use `--ranker spotlight` to
+force unfused line scores on a hybrid server. Restart older workers before using the new ranking options.
 
 One prefix remains live between requests. A change reuses only a checkpoint within the identical token
 prefix; the causal suffix is read again. A change near the start can require a full read. Each question
