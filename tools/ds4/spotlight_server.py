@@ -14,12 +14,13 @@ import threading
 import numpy as np
 
 if __package__:
-    from . import spotlight, spotlight_cache, spotlight_http
+    from . import spotlight, spotlight_cache, spotlight_http, spotlight_rank
     from ..strata_tokenizer import Tokenizer
 else:
     import spotlight
     import spotlight_cache
     import spotlight_http
+    import spotlight_rank
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from strata_tokenizer import Tokenizer
 
@@ -151,12 +152,13 @@ class Worker:
 
 
 class Scorer:
-    def __init__(self, worker, tokenizer, head, context, cache):
+    def __init__(self, worker, tokenizer, head, context, cache, ranker='spotlight'):
         self.worker = worker
         self.tokenizer = tokenizer
         self.weights, self.scale, self.bias = head
         self.context = context
         self.cache = cache
+        self.ranker = ranker
         self.active = None
         self.prefix_size = 0
 
@@ -215,6 +217,11 @@ class Scorer:
                 saved = worker.save(self.cache, key, len(prefix))
                 self.prefix_size = len(prefix) if saved else 0
             self.active = key
+        if 'heads' not in req and req.get('ranker', self.ranker) == 'hybrid':
+            # Fuse after completing the wire transaction. Lexical work cannot
+            # change the cached prefix or leave any native frames outstanding.
+            for answer, lexical in zip(answers.values(), spotlight_rank.bm25(req['items'], probes), strict=True):
+                answer['scores'] = spotlight_rank.hybrid(lexical, answer['scores'])
         usage = {'input_tokens': len(prefix) + sum(len(ids) for _, ids in tails),
                  'prefix_tokens': len(prefix), 'cached_tokens': reused}
         print(f'Spotlight: questions={len(probes)} prefix={len(prefix)} reused={reused} disk={int(restored)}',
@@ -234,6 +241,8 @@ def main():
     parser.add_argument('--cache-dir', type=Path, help='existing private directory for opt-in persistent KV slots')
     parser.add_argument('--cache-slots', type=int, default=4, help='bounded disk slots (1-16, default 4)')
     parser.add_argument('--timeout', type=int, default=1800, help='worker startup and request deadline in seconds')
+    parser.add_argument('--ranker', choices=('spotlight', 'hybrid'), default='spotlight',
+                        help='default for clients without an explicit ranker, including omp')
     args = parser.parse_args()
     if not sys.platform.startswith('linux') or sys.byteorder != 'little':
         parser.error('the Spotlight worker requires little-endian Linux and CUDA')
@@ -267,7 +276,7 @@ def main():
             model = spotlight_cache.identity(engine, pack, profile, cmd, env)
             cache = stack.enter_context(contextlib.closing(spotlight_cache.Snapshots(args.cache_dir, args.cache_slots, model)))
         worker = stack.enter_context(contextlib.closing(Worker(cmd, env, args.timeout)))
-        scorer = Scorer(worker, tokenizer, head, args.max_context, cache)
+        scorer = Scorer(worker, tokenizer, head, args.max_context, cache, args.ranker)
         server = stack.enter_context(spotlight_http.make_server(args.port, scorer, worker.ready))
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
